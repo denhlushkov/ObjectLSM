@@ -11,7 +11,7 @@
 #include <string>
 #include <string_view>
 
-#include "db/dbformat.h"
+#include "format/dbformat.h"
 
 namespace lsm {
 
@@ -31,8 +31,11 @@ std::string ManifestFileName(const std::string& dbname, FileNumber number);
 std::string CurrentFileName(const std::string& dbname);
 std::string LockFileName(const std::string& dbname);
 
-// Parses a file name (without directory). Returns false for foreign files.
-// CURRENT and LOCK get number 0.
+// Parses a file name (without directory). Accepts exactly the names that the
+// functions above make, for the numbers 1..kMaxFileNumber: at least six
+// digits, and no leading zero beyond six. Returns false for every other name,
+// e.g. "9.log" or "0000012.sst": such a file belongs to someone else, and the
+// engine neither reads nor deletes it. CURRENT and LOCK get number 0.
 bool ParseFileName(std::string_view filename, FileNumber* number,
                    FileType* type);
 

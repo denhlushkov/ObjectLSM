@@ -1,5 +1,5 @@
-// VersionEdit: one change to the set of live files, as stored in the
-// manifest (design doc, section 2.3 "File Manifest"; 9.2).
+// VersionEdit: one change to the state that the manifest records: the live
+// tables, the live logs and the counters (design doc, sections 9.2 and 9.3).
 //
 // Encoding: a sequence of fields, each a varint32 tag followed by its value:
 //   1 comparator name    length-prefixed string
@@ -9,8 +9,11 @@
 //   5 deleted file       varint32 level | varint64 number
 //   6 new file           varint32 level | varint64 number | varint64 size |
 //                        varint64 entries | lp smallest | lp largest
-// An unknown tag, a truncated field or a level outside [0, kNumLevels) is
-// Corruption.
+//   7 new log            varint64 number
+//   8 closed log         varint64 number | varint64 size in bytes
+// Corruption: an unknown tag, a truncated field, a level outside
+// [0, kNumLevels), a file number above kMaxFileNumber, or a smallest or
+// largest key that is not an internal key.
 #pragma once
 
 #include <cstdint>
@@ -22,12 +25,17 @@
 #include <vector>
 
 #include "db/builder.h"
-#include "db/dbformat.h"
+#include "format/dbformat.h"
 #include "lsm/status.h"
 
 namespace lsm {
 
 inline constexpr int kNumLevels = 2;  // Level 0 (flushes) and Level 1
+
+// The manifest is a log whose values are edits. One edit may describe all
+// tables, each with two keys, so it may be larger than a value of the user: as
+// large as the length field of the format allows.
+inline constexpr EntryLimits kManifestLimits{kMaxKeySize, UINT32_MAX};
 
 class VersionEdit {
  public:
@@ -37,6 +45,10 @@ class VersionEdit {
   std::optional<SequenceNumber> last_sequence;
   std::set<std::pair<int, FileNumber>> deleted_files;
   std::vector<std::pair<int, FileMetaData>> new_files;
+  // A log is recorded when its file exists, before any record goes into it,
+  // and again, with its final size, when the next log takes over.
+  std::vector<FileNumber> new_logs;
+  std::vector<std::pair<FileNumber, uint64_t>> closed_logs;
 
   void AddFile(int level, FileMetaData meta) {
     new_files.emplace_back(level, std::move(meta));

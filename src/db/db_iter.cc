@@ -8,15 +8,16 @@ namespace {
 
 class DBIterator final : public Iterator {
  public:
-  DBIterator(std::unique_ptr<Iterator> internal, const Comparator* ucmp,
+  DBIterator(std::shared_ptr<const void> pin,
+             std::unique_ptr<Iterator> internal, const Comparator* ucmp,
              SequenceNumber snapshot, std::optional<std::string> lower,
-             std::optional<std::string> upper, std::shared_ptr<const void> pin)
-      : internal_(std::move(internal)),
+             std::optional<std::string> upper)
+      : pin_(std::move(pin)),
+        internal_(std::move(internal)),
         ucmp_(ucmp),
         snapshot_(snapshot),
         lower_(std::move(lower)),
-        upper_(std::move(upper)),
-        pin_(std::move(pin)) {}
+        upper_(std::move(upper)) {}
 
   bool Valid() const override { return valid_; }
   std::string_view key() const override {
@@ -34,17 +35,11 @@ class DBIterator final : public Iterator {
       Seek(*lower_);
       return;
     }
-    if (!status_.ok()) {
-      return;
-    }
     internal_->SeekToFirst();
     FindNextVisible(/*skip_current=*/false);
   }
 
   void Seek(std::string_view target) override {
-    if (!status_.ok()) {
-      return;
-    }
     if (lower_ && ucmp_->Compare(target, *lower_) < 0) {
       target = *lower_;
     }
@@ -62,8 +57,13 @@ class DBIterator final : public Iterator {
  private:
   // Moves internal_ to the newest visible version of the next user key
   // that has a value. With skip_current, entries of key_ are skipped first.
+  // After an error there is none, wherever internal_ stands (sticky errors,
+  // lsm/iterator.h).
   void FindNextVisible(bool skip_current) {
     valid_ = false;
+    if (!status_.ok()) {
+      return;
+    }
     bool skipping = skip_current;
     while (internal_->Valid()) {
       ParsedInternalKey parsed;
@@ -72,7 +72,7 @@ class DBIterator final : public Iterator {
         return;
       }
       if (upper_ && ucmp_->Compare(parsed.user_key, *upper_) >= 0) {
-        break;
+        return;
       }
       const bool hidden = parsed.sequence > snapshot_;
       const bool shadowed =
@@ -87,17 +87,17 @@ class DBIterator final : public Iterator {
       }
       internal_->Next();
     }
-    if (!internal_->status().ok()) {
-      status_ = internal_->status();
-    }
+    status_ = internal_->status();
   }
 
-  std::unique_ptr<Iterator> internal_;
+  // Declared first, so destroyed last: the tables must not be let go (and
+  // deleted, if they are obsolete) while internal_ still has them open.
+  const std::shared_ptr<const void> pin_;
+  const std::unique_ptr<Iterator> internal_;
   const Comparator* const ucmp_;
   const SequenceNumber snapshot_;
   const std::optional<std::string> lower_;
   const std::optional<std::string> upper_;
-  std::shared_ptr<const void> pin_;
   bool valid_ = false;
   std::string key_;
   Status status_;
@@ -105,15 +105,15 @@ class DBIterator final : public Iterator {
 
 }  // namespace
 
-std::unique_ptr<Iterator> NewDBIterator(std::unique_ptr<Iterator> internal,
+std::unique_ptr<Iterator> NewDBIterator(std::shared_ptr<const void> pin,
+                                        std::unique_ptr<Iterator> internal,
                                         const Comparator* user_comparator,
                                         SequenceNumber snapshot,
                                         std::optional<std::string> lower,
-                                        std::optional<std::string> upper,
-                                        std::shared_ptr<const void> pin) {
-  return std::make_unique<DBIterator>(std::move(internal), user_comparator,
-                                      snapshot, std::move(lower),
-                                      std::move(upper), std::move(pin));
+                                        std::optional<std::string> upper) {
+  return std::make_unique<DBIterator>(std::move(pin), std::move(internal),
+                                      user_comparator, snapshot,
+                                      std::move(lower), std::move(upper));
 }
 
 }  // namespace lsm

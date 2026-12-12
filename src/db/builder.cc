@@ -71,6 +71,8 @@ Status VerifyTableFile(Env& env, const std::string& fname,
     const std::string_view key = it->key();
     if (count == 0) {
       first.assign(key.data(), key.size());
+    } else if (table_options.comparator->Compare(last, key) >= 0) {
+      return Status::Corruption("table keys are not in increasing order");
     }
     last.assign(key.data(), key.size());
     if (!table->KeyMayMatch(key)) {
@@ -146,9 +148,9 @@ Status FlushMemTable(Env& env, const std::string& dbname,
                      const Options& options, const MemTable& mem,
                      FileNumber number, std::optional<FileMetaData>* meta) {
   auto iter = mem.NewIterator();
-  return BuildTable(env, dbname,
-                    TableOptions::ForEngine(options, &mem.internal_comparator()),
-                    iter.get(), number, meta);
+  return BuildTable(
+      env, dbname, TableOptions::ForEngine(options, &mem.internal_comparator()),
+      iter.get(), number, meta);
 }
 
 }  // namespace lsm

@@ -14,7 +14,7 @@
 #include <optional>
 #include <string>
 
-#include "db/dbformat.h"
+#include "format/dbformat.h"
 #include "lsm/env.h"
 #include "lsm/iterator.h"
 #include "lsm/options.h"
@@ -48,11 +48,12 @@ using FileVerifyFn =
     std::function<Status(const std::string& fname, uint64_t size)>;
 Status WriteFileAtomically(Env& env, const std::string& dbname,
                            FileNumber number, const std::string& final_name,
-                           const FileWriteFn& write, const FileVerifyFn& verify);
+                           const FileWriteFn& write,
+                           const FileVerifyFn& verify);
 
 // Re-opens the table file and checks it against expected: it opens with
-// table_options, every entry is read back without error, keys are in
-// order, the number of entries equals expected.num_entries, the first and
+// table_options, every entry is read back without error, the keys strictly
+// increase, the number of entries equals expected.num_entries, the first and
 // last keys equal expected.smallest and expected.largest, and the Bloom
 // filter accepts every stored key. Corruption names the first mismatch.
 Status VerifyTableFile(Env& env, const std::string& fname,
