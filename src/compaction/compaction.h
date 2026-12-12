@@ -6,8 +6,10 @@
 // inputs is an input too, so no older version of a merged key can remain
 // outside the compaction. Hence for each user key only the newest version
 // is kept, and a newest version that is a tombstone is dropped as well.
-// Readers that started before the compaction keep the old tables alive
-// through their Version (snapshot-like view, design doc 5.2).
+// Readers do not delay a compaction, and it does not know their sequence
+// numbers. That is safe because a reader pins its tables first and takes its
+// sequence number afterwards (DBImpl::PinSnapshot): the versions dropped here
+// are still in the tables that it pinned.
 #pragma once
 
 #include <cstdint>
@@ -58,9 +60,8 @@ struct CompactionResult {
 // checked with VerifyTableFile. On failure every output that was already
 // published is removed again, and the status is returned.
 Status RunCompaction(Env& env, const std::string& dbname,
-                     const TableOptions& table_options,
-                     const Comparator* ucmp, const CompactionInputs& inputs,
-                     size_t target_file_size,
+                     const TableOptions& table_options, const Comparator* ucmp,
+                     const CompactionInputs& inputs, size_t target_file_size,
                      const std::function<FileNumber()>& new_file_number,
                      CompactionResult* result);
 

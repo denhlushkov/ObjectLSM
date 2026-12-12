@@ -15,7 +15,7 @@ class MergingIterator final : public Iterator {
         children_(std::move(children)),
         heap_(HeapOrder{this}) {}
 
-  bool Valid() const override { return status_.ok() && !heap_.empty(); }
+  bool Valid() const override { return !heap_.empty(); }
 
   void SeekToFirst() override {
     Reposition([](Iterator* it) { it->SeekToFirst(); });
@@ -57,11 +57,10 @@ class MergingIterator final : public Iterator {
     }
   };
 
+  // After an error the heap is empty and stays empty: the children are not
+  // asked again.
   template <typename Fn>
   void Reposition(Fn position) {
-    if (!status_.ok()) {
-      return;
-    }
     heap_ = Heap(HeapOrder{this});
     for (size_t i = 0; i < children_.size() && status_.ok(); ++i) {
       position(children_[i].get());
