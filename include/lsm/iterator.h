@@ -1,7 +1,8 @@
 // Iterator interface (design doc, section 5).
 //
-// Contract shared by every implementation (block, table, MemTable, merging
-// and engine iterators; checked by one contract test):
+// Contract of every implementation (block, table, level, MemTable, merging,
+// compaction and engine iterators). tests/iterator_test.cc checks the errors
+// with a read that fails once:
 //  * An iterator is either positioned at an entry (Valid()) or not.
 //  * Errors are sticky: once status() is non-OK it stays non-OK for the
 //    lifetime of the iterator, Valid() is false, and further Seek*/Next

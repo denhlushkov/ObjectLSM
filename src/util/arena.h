@@ -1,5 +1,5 @@
 // Bump-pointer allocator owning the memory of a MemTable. Memory is freed all
-// at once when the arena is destroyed; MemoryUsage() drives the flush policy.
+// at once when the arena is destroyed; BytesUsed() drives the flush policy.
 #pragma once
 
 #include <atomic>
@@ -27,6 +27,11 @@ class Arena {
   size_t MemoryUsage() const {
     return memory_usage_.load(std::memory_order_relaxed);
   }
+
+  // The same without the free rest of the current block, so an arena that
+  // holds little does not look kBlockSize large. Only for the thread that
+  // allocates.
+  size_t BytesUsed() const { return MemoryUsage() - alloc_bytes_remaining_; }
 
  private:
   char* AllocateFallback(size_t bytes);

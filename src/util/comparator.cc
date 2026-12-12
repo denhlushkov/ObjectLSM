@@ -1,7 +1,7 @@
+#include "lsm/comparator.h"
+
 #include <algorithm>
 #include <cstring>
-
-#include "lsm/comparator.h"
 
 namespace lsm {
 
@@ -22,6 +22,7 @@ class BytewiseComparatorImpl final : public Comparator {
     return r;
   }
 
+  bool EqualKeysHaveEqualBytes() const override { return true; }
   const char* Name() const override { return "lsm.BytewiseComparator"; }
 };
 

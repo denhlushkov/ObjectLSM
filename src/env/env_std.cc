@@ -6,7 +6,6 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
-#include <set>
 #include <system_error>
 
 #include "lsm/env.h"
@@ -19,6 +18,7 @@
 #else
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -28,34 +28,110 @@ namespace {
 
 namespace fs = std::filesystem;
 
-int SeekFile(std::FILE* f, uint64_t offset, int whence) {
+Status ErrnoError(const std::string& context, int err) {
+  return Status::IOError(context + ": " + std::strerror(err));
+}
+
+Status FsError(const std::string& context, const std::error_code& ec) {
+  return Status::IOError(context + ": " + ec.message());
+}
+
+// What a path names. Links are followed.
+enum class PathKind { kFile, kDirectory, kNothing };
+
+// The one place that tells the cases of the contract apart, so that no code
+// below depends on the errors a particular system reports for them. "" is the
+// current directory.
+Status InspectPath(const std::string& name, fs::path* path, PathKind* kind) {
 #if defined(_WIN32)
-  return _fseeki64(f, static_cast<__int64>(offset), whence);
+  try {
+    *path = fs::path(std::u8string(name.begin(), name.end()));
+  } catch (const std::exception&) {
+    return Status::IOError(name + ": the name is not valid UTF-8");
+  }
 #else
-  return fseeko(f, static_cast<off_t>(offset), whence);
+  *path = fs::path(name);
+#endif
+  if (path->empty()) {
+    *path = fs::path(".");
+  }
+  std::error_code ec;
+  switch (fs::status(*path, ec).type()) {
+    case fs::file_type::none:
+      return FsError(name, ec);  // e.g. a directory that may not be searched
+    case fs::file_type::not_found:
+      *kind = PathKind::kNothing;
+      break;
+    case fs::file_type::directory:
+      *kind = PathKind::kDirectory;
+      break;
+    default:
+      *kind = PathKind::kFile;
+      break;
+  }
+  return Status::OK();
+}
+
+// For calls that need an existing file.
+Status InspectFile(const std::string& name, fs::path* path) {
+  PathKind kind;
+  Status s = InspectPath(name, path, &kind);
+  if (s.ok() && kind == PathKind::kNothing) {
+    s = Status::NotFound(name);
+  }
+  if (s.ok() && kind == PathKind::kDirectory) {
+    s = Status::IOError(name + ": is a directory");
+  }
+  return s;
+}
+
+// For calls that need an existing directory.
+Status InspectDirectory(const std::string& name, fs::path* path) {
+  PathKind kind;
+  Status s = InspectPath(name, path, &kind);
+  if (s.ok() && kind == PathKind::kNothing) {
+    s = Status::NotFound(name);
+  }
+  if (s.ok() && kind == PathKind::kFile) {
+    s = Status::IOError(name + ": is not a directory");
+  }
+  return s;
+}
+
+// For calls that create a file or replace an existing one.
+Status InspectFileToCreate(const std::string& name, fs::path* path) {
+  PathKind kind;
+  Status s = InspectPath(name, path, &kind);
+  if (s.ok() && kind == PathKind::kDirectory) {
+    s = Status::IOError(name + ": is a directory");
+  }
+  if (s.ok() && kind == PathKind::kNothing) {
+    std::error_code ec;
+    const fs::path parent = path->parent_path();
+    if (!parent.empty() && !fs::is_directory(parent, ec)) {
+      s = Status::NotFound(name);
+    }
+  }
+  return s;
+}
+
+// No child process inherits the files: it could keep a LOCK file locked after
+// the engine is gone.
+std::FILE* OpenStream(const fs::path& path, const std::string& mode) {
+#if defined(_WIN32)
+  const std::wstring wide_mode(mode.begin(), mode.end());
+  return _wfopen(path.c_str(), (wide_mode + L"N").c_str());
+#else
+  return std::fopen(path.c_str(), (mode + "e").c_str());
 #endif
 }
 
-int SyncFile(std::FILE* f) {
+int SyncStream(std::FILE* f) {
 #if defined(_WIN32)
   return _commit(_fileno(f));
 #else
   return ::fsync(fileno(f));
 #endif
-}
-
-Status ErrnoError(const std::string& context, int err) {
-  if (err == ENOENT) {
-    return Status::NotFound(context);
-  }
-  return Status::IOError(context + ": " + std::strerror(err));
-}
-
-Status FsError(const std::string& context, const std::error_code& ec) {
-  if (ec == std::errc::no_such_file_or_directory) {
-    return Status::NotFound(context);
-  }
-  return Status::IOError(context + ": " + ec.message());
 }
 
 class StdSequentialFile final : public SequentialFile {
@@ -68,17 +144,20 @@ class StdSequentialFile final : public SequentialFile {
     const size_t r = std::fread(scratch, 1, n, file_);
     *result = std::string_view(scratch, r);
     if (r < n && std::ferror(file_)) {
+      const int err = errno;
       std::clearerr(file_);
-      return Status::IOError(fname_ + ": " + std::strerror(errno));
+      return ErrnoError(fname_, err);
     }
     return Status::OK();
   }
 
   Status Skip(uint64_t n) override {
-    if (SeekFile(file_, n, SEEK_CUR) != 0) {
-      return Status::IOError(fname_ + ": " + std::strerror(errno));
-    }
-    return Status::OK();
+#if defined(_WIN32)
+    const int r = _fseeki64(file_, static_cast<__int64>(n), SEEK_CUR);
+#else
+    const int r = fseeko(file_, static_cast<off_t>(n), SEEK_CUR);
+#endif
+    return r == 0 ? Status::OK() : ErrnoError(fname_, errno);
   }
 
  private:
@@ -86,6 +165,8 @@ class StdSequentialFile final : public SequentialFile {
   std::FILE* file_;
 };
 
+#if defined(_WIN32)
+// The C runtime has no positional read, so the reads of one file take turns.
 class StdRandomAccessFile final : public RandomAccessFile {
  public:
   StdRandomAccessFile(std::string fname, std::FILE* f)
@@ -94,27 +175,58 @@ class StdRandomAccessFile final : public RandomAccessFile {
 
   Status Read(uint64_t offset, size_t n, std::string_view* result,
               char* scratch) const override {
-    // stdio has a single file position, so positional reads are serialized.
+    *result = {};
     std::lock_guard<std::mutex> lock(mu_);
-    if (SeekFile(file_, offset, SEEK_SET) != 0) {
-      *result = {};
-      return Status::IOError(fname_ + ": " + std::strerror(errno));
+    if (_fseeki64(file_, static_cast<__int64>(offset), SEEK_SET) != 0) {
+      return ErrnoError(fname_, errno);
     }
     const size_t r = std::fread(scratch, 1, n, file_);
-    *result = std::string_view(scratch, r);
     if (r < n && std::ferror(file_)) {
+      const int err = errno;
       std::clearerr(file_);
-      return Status::IOError(fname_ + ": " + std::strerror(errno));
+      return ErrnoError(fname_, err);
     }
-    std::clearerr(file_);
+    *result = std::string_view(scratch, r);
     return Status::OK();
   }
 
  private:
-  std::string fname_;
+  const std::string fname_;
   mutable std::mutex mu_;
-  std::FILE* file_;
+  std::FILE* const file_;
 };
+#else
+// pread keeps no position in the file, so readers do not wait for each other.
+class StdRandomAccessFile final : public RandomAccessFile {
+ public:
+  StdRandomAccessFile(std::string fname, int fd)
+      : fname_(std::move(fname)), fd_(fd) {}
+  ~StdRandomAccessFile() override { ::close(fd_); }
+
+  Status Read(uint64_t offset, size_t n, std::string_view* result,
+              char* scratch) const override {
+    *result = {};
+    size_t done = 0;
+    while (done < n) {
+      const ssize_t r = ::pread(fd_, scratch + done, n - done,
+                                static_cast<off_t>(offset + done));
+      if (r < 0) {
+        return ErrnoError(fname_, errno);
+      }
+      if (r == 0) {
+        break;  // end of file
+      }
+      done += static_cast<size_t>(r);
+    }
+    *result = std::string_view(scratch, done);
+    return Status::OK();
+  }
+
+ private:
+  const std::string fname_;
+  const int fd_;
+};
+#endif
 
 class StdWritableFile final : public WritableFile {
  public:
@@ -130,11 +242,8 @@ class StdWritableFile final : public WritableFile {
     if (file_ == nullptr) {
       return Closed();
     }
-    if (data.empty()) {
-      return Status::OK();
-    }
     if (std::fwrite(data.data(), 1, data.size(), file_) != data.size()) {
-      return Status::IOError(fname_ + ": " + std::strerror(errno));
+      return ErrnoError(fname_, errno);
     }
     return Status::OK();
   }
@@ -143,16 +252,13 @@ class StdWritableFile final : public WritableFile {
     if (file_ == nullptr) {
       return Closed();
     }
-    if (std::fflush(file_) != 0) {
-      return Status::IOError(fname_ + ": " + std::strerror(errno));
-    }
-    return Status::OK();
+    return std::fflush(file_) == 0 ? Status::OK() : ErrnoError(fname_, errno);
   }
 
   Status Sync() override {
     Status s = Flush();
-    if (s.ok() && SyncFile(file_) != 0) {
-      s = Status::IOError(fname_ + ": " + std::strerror(errno));
+    if (s.ok() && SyncStream(file_) != 0) {
+      s = ErrnoError(fname_, errno);
     }
     return s;
   }
@@ -163,10 +269,7 @@ class StdWritableFile final : public WritableFile {
     }
     const int r = std::fclose(file_);
     file_ = nullptr;
-    if (r != 0) {
-      return Status::IOError(fname_ + ": " + std::strerror(errno));
-    }
-    return Status::OK();
+    return r == 0 ? Status::OK() : ErrnoError(fname_, errno);
   }
 
  private:
@@ -176,40 +279,34 @@ class StdWritableFile final : public WritableFile {
   std::FILE* file_;
 };
 
-// Names locked by this process; guards against two locks within one
-// process, which some OS lock primitives would allow.
-std::mutex g_locked_mu;
-std::set<std::string>& LockedNames() {
-  static std::set<std::string> names;
-  return names;
-}
-
+// The system releases the lock when the descriptor is closed.
 class StdFileLock final : public FileLock {
  public:
-  StdFileLock(std::string fname, int fd) : fname_(std::move(fname)), fd_(fd) {}
+  explicit StdFileLock(int fd) : fd_(fd) {}
   ~StdFileLock() override {
 #if defined(_WIN32)
     _close(fd_);
 #else
-    ::flock(fd_, LOCK_UN);
     ::close(fd_);
 #endif
-    std::lock_guard<std::mutex> lock(g_locked_mu);
-    LockedNames().erase(fname_);
   }
 
  private:
-  std::string fname_;
-  int fd_;
+  const int fd_;
 };
 
 class StdEnv final : public Env {
  public:
   Status NewSequentialFile(const std::string& fname,
                            std::unique_ptr<SequentialFile>* result) override {
-    std::FILE* f = std::fopen(fname.c_str(), "rb");
+    result->reset();
+    fs::path path;
+    Status s = InspectFile(fname, &path);
+    if (!s.ok()) {
+      return s;
+    }
+    std::FILE* const f = OpenStream(path, "rb");
     if (f == nullptr) {
-      result->reset();
       return ErrnoError(fname, errno);
     }
     *result = std::make_unique<StdSequentialFile>(fname, f);
@@ -219,9 +316,20 @@ class StdEnv final : public Env {
   Status NewRandomAccessFile(
       const std::string& fname,
       std::unique_ptr<RandomAccessFile>* result) override {
-    std::FILE* f = std::fopen(fname.c_str(), "rb");
-    if (f == nullptr) {
-      result->reset();
+    result->reset();
+    fs::path path;
+    Status s = InspectFile(fname, &path);
+    if (!s.ok()) {
+      return s;
+    }
+#if defined(_WIN32)
+    std::FILE* const f = OpenStream(path, "rb");
+    const bool opened = f != nullptr;
+#else
+    const int f = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    const bool opened = f >= 0;
+#endif
+    if (!opened) {
       return ErrnoError(fname, errno);
     }
     *result = std::make_unique<StdRandomAccessFile>(fname, f);
@@ -239,148 +347,173 @@ class StdEnv final : public Env {
   }
 
   bool FileExists(const std::string& fname) override {
-    std::error_code ec;
-    return fs::exists(fs::path(fname), ec);
+    fs::path path;
+    PathKind kind;
+    return InspectPath(fname, &path, &kind).ok() && kind != PathKind::kNothing;
   }
 
   Status GetChildren(const std::string& dir,
                      std::vector<std::string>* result) override {
     result->clear();
+    fs::path path;
+    Status s = InspectDirectory(dir, &path);
+    if (!s.ok()) {
+      return s;
+    }
+    std::vector<std::string> names;
     std::error_code ec;
-    fs::directory_iterator it(fs::path(dir), ec);
+    for (fs::directory_iterator it(path, ec), end; !ec && it != end;
+         it.increment(ec)) {
+#if defined(_WIN32)
+      const std::u8string name = it->path().filename().u8string();
+      names.emplace_back(name.begin(), name.end());
+#else
+      names.push_back(it->path().filename().string());
+#endif
+    }
     if (ec) {
       return FsError(dir, ec);
     }
-    for (const auto& entry : it) {
-      result->push_back(entry.path().filename().string());
-    }
+    result->swap(names);
     return Status::OK();
   }
 
   Status RemoveFile(const std::string& fname) override {
+    fs::path path;
+    Status s = InspectFile(fname, &path);
     std::error_code ec;
-    const fs::file_status st = fs::status(fs::path(fname), ec);
-    if (ec || !fs::exists(st)) {
-      return Status::NotFound(fname);
+    if (s.ok() && !fs::remove(path, ec)) {
+      // Without an error, somebody else removed the file in the meantime.
+      s = ec ? FsError(fname, ec) : Status::NotFound(fname);
     }
-    if (fs::is_directory(st)) {
-      return Status::IOError(fname + ": is a directory");
-    }
-    if (!fs::remove(fs::path(fname), ec)) {
-      return ec ? FsError(fname, ec) : Status::NotFound(fname);
-    }
-    return Status::OK();
+    return s;
   }
 
   Status CreateDir(const std::string& dirname) override {
-    std::error_code ec;
-    fs::create_directories(fs::path(dirname), ec);
-    if (ec) {
-      return FsError(dirname, ec);
+    fs::path path;
+    PathKind kind;
+    Status s = InspectPath(dirname, &path, &kind);
+    if (s.ok() && kind == PathKind::kFile) {
+      s = Status::IOError(dirname + ": is not a directory");
     }
-    return Status::OK();
+    if (s.ok() && kind == PathKind::kNothing) {
+      std::error_code ec;
+      fs::create_directories(path, ec);
+      if (ec) {
+        s = FsError(dirname, ec);
+      }
+    }
+    return s;
   }
 
   Status GetFileSize(const std::string& fname, uint64_t* size) override {
+    *size = 0;
+    fs::path path;
+    Status s = InspectFile(fname, &path);
+    if (!s.ok()) {
+      return s;
+    }
     std::error_code ec;
-    const auto n = fs::file_size(fs::path(fname), ec);
+    const std::uintmax_t n = fs::file_size(path, ec);
     if (ec) {
-      *size = 0;
       return FsError(fname, ec);
     }
     *size = static_cast<uint64_t>(n);
     return Status::OK();
   }
 
-  Status RenameFile(const std::string& src, const std::string& target) override {
+  Status RenameFile(const std::string& src,
+                    const std::string& target) override {
+    fs::path from;
+    fs::path to;
+    Status s = InspectFile(src, &from);
+    if (s.ok()) {
+      s = InspectFileToCreate(target, &to);
+    }
+    if (!s.ok()) {
+      return s;
+    }
     std::error_code ec;
-    if (!fs::exists(fs::path(src), ec)) {
-      return Status::NotFound(src);
-    }
-    // libstdc++ on Windows (GCC 15) reports every failed rename as EIO, so
-    // a missing target directory is checked here, as MemEnv does.
-    const fs::path parent = fs::path(target).parent_path();
-    if (!parent.empty() && !fs::is_directory(parent, ec)) {
-      return Status::NotFound(target);
-    }
-    fs::rename(fs::path(src), fs::path(target), ec);
-    if (ec) {
-      return FsError(src, ec);
-    }
-    return Status::OK();
+    fs::rename(from, to, ec);
+    return ec ? FsError(src, ec) : Status::OK();
   }
 
   Status SyncDir(const std::string& dirname) override {
-#if defined(_WIN32)
-    // NTFS journals directory metadata; there is no portable directory
-    // fsync through the C runtime, so only existence is checked. "" is the
-    // current directory, as below.
-    std::error_code ec;
-    if (!fs::is_directory(fs::path(dirname.empty() ? "." : dirname), ec)) {
-      return Status::NotFound(dirname);
+    fs::path path;
+    Status s = InspectDirectory(dirname, &path);
+#if !defined(_WIN32)
+    // NTFS journals directory metadata, and the C runtime has no fsync for a
+    // directory, so on Windows there is nothing more to do.
+    if (s.ok()) {
+      const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      if (fd < 0 || ::fsync(fd) != 0) {
+        s = ErrnoError(dirname, errno);
+      }
+      if (fd >= 0) {
+        ::close(fd);
+      }
     }
-    return Status::OK();
-#else
-    const int fd = ::open(dirname.empty() ? "." : dirname.c_str(), O_RDONLY);
-    if (fd < 0) {
-      return ErrnoError(dirname, errno);
-    }
-    Status s;
-    if (::fsync(fd) != 0) {
-      s = Status::IOError(dirname + ": " + std::strerror(errno));
-    }
-    ::close(fd);
-    return s;
 #endif
+    return s;
   }
 
+  // Both systems refuse a second lock of the same file also within one
+  // process: flock and the share mode belong to the opened file.
   Status LockFile(const std::string& fname,
                   std::unique_ptr<FileLock>* lock) override {
     lock->reset();
-    {
-      std::lock_guard<std::mutex> guard(g_locked_mu);
-      if (!LockedNames().insert(fname).second) {
-        return Status::IOError(fname + ": already locked by this process");
-      }
+    fs::path path;
+    Status s = InspectFileToCreate(fname, &path);
+    if (!s.ok()) {
+      return s;
     }
     int fd = -1;
 #if defined(_WIN32)
-    const errno_t err = _sopen_s(&fd, fname.c_str(), _O_RDWR | _O_CREAT,
-                                 _SH_DENYRW, _S_IREAD | _S_IWRITE);
+    const errno_t err =
+        _wsopen_s(&fd, path.c_str(), _O_RDWR | _O_CREAT | _O_NOINHERIT,
+                  _SH_DENYRW, _S_IREAD | _S_IWRITE);
     if (err != 0) {
-      Unregister(fname);
-      return err == ENOENT ? Status::NotFound(fname)
-                           : Status::IOError(fname + ": locked by another "
-                                                     "process");
+      return ErrnoError(fname + ": locked or not writable", err);
     }
 #else
-    fd = ::open(fname.c_str(), O_RDWR | O_CREAT, 0644);
+    fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) {
-      const int err = errno;
-      Unregister(fname);
-      return ErrnoError(fname, err);
+      return ErrnoError(fname, errno);
     }
     if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+      const int err = errno;
       ::close(fd);
-      Unregister(fname);
-      return Status::IOError(fname + ": locked by another process");
+      return ErrnoError(fname + ": cannot be locked", err);
     }
 #endif
-    *lock = std::make_unique<StdFileLock>(fname, fd);
+    *lock = std::make_unique<StdFileLock>(fd);
     return Status::OK();
   }
 
- private:
-  static void Unregister(const std::string& fname) {
-    std::lock_guard<std::mutex> guard(g_locked_mu);
-    LockedNames().erase(fname);
+  size_t MaxOpenFiles() const override {
+#if defined(_WIN32)
+    return static_cast<size_t>(_getmaxstdio());
+#else
+    rlimit limit{};
+    if (::getrlimit(RLIMIT_NOFILE, &limit) != 0 ||
+        limit.rlim_cur == RLIM_INFINITY) {
+      return SIZE_MAX;
+    }
+    return static_cast<size_t>(limit.rlim_cur);
+#endif
   }
 
+ private:
   static Status OpenForWrite(const std::string& fname, const char* mode,
                              std::unique_ptr<WritableFile>* result) {
-    std::FILE* f = std::fopen(fname.c_str(), mode);
+    result->reset();
+    fs::path path;
+    Status s = InspectFileToCreate(fname, &path);
+    if (!s.ok()) {
+      return s;
+    }
+    std::FILE* const f = OpenStream(path, mode);
     if (f == nullptr) {
-      result->reset();
       return ErrnoError(fname, errno);
     }
     *result = std::make_unique<StdWritableFile>(fname, f);

@@ -1,7 +1,9 @@
 // Engine options (design doc, section 5).
 //
-// Numeric options are validated once, by StorageEngine::Open, which returns
-// InvalidArgument for a value out of range; the modules never clamp them.
+// The options are validated once, by StorageEngine::Open, which returns
+// InvalidArgument for a value out of range or a combination that can never
+// succeed; the modules never clamp them. The range of a numeric option is
+// written next to it as [min, max].
 #pragma once
 
 #include <cstddef>
@@ -12,51 +14,81 @@ namespace lsm {
 
 class Env;
 
-// Engine-wide size limits of a key and of a value. Defined once: the WAL
-// writer and reader, the MemTable, the SSTable builder and Put() all check
-// these numbers (design doc 9.2). A WAL record therefore never exceeds
-// 64 MiB of key + value (design doc 4.1).
-inline constexpr size_t kMaxKeySize = size_t{64} << 10;                // 64 KiB
+// Size limits of a key and of a value: constants of the file formats, not
+// settings (design doc 9.2). The WAL writer and reader, the MemTable, the
+// SSTable builder and Put() all check these numbers, and a stored length above
+// them is read as damage. A WAL record therefore never exceeds 64 MiB of
+// key + value (design doc 4.1).
+inline constexpr size_t kMaxKeySize = size_t{64} << 10;  // 64 KiB
 inline constexpr size_t kMaxValueSize = (size_t{64} << 20) - kMaxKeySize;
+
+// Bounds of the options below.
+inline constexpr size_t kMinWriteBufferSize = 1024;
+inline constexpr size_t kMaxBlockSize = size_t{1} << 30;  // 1 GiB
+inline constexpr int kMaxBloomBitsPerKey = 64;
+inline constexpr int kMaxCacheShardBits = 8;
 
 struct Options {
   // MemTable size after which it becomes immutable and is flushed (4 MB).
+  // [kMinWriteBufferSize, SIZE_MAX]
   size_t write_buffer_size = 4 * 1024 * 1024;
   // Target size of an uncompressed SSTable data block (4 KB). A block is cut
-  // once its size reaches the target, so blocks can be somewhat larger.
+  // once its size reaches the target, so blocks can be somewhat larger; the
+  // offsets inside a block have 32 bits.
+  // [1, kMaxBlockSize]
   size_t block_size = 4 * 1024;
   // Capacity of the LRU block cache in bytes (32 MB). 0 disables the cache.
+  // [0, SIZE_MAX]
   size_t block_cache_capacity = 32 * 1024 * 1024;
-  // Bloom filter bits per key; 10 bits gives ~1% false positives.
-  // 0 disables filters; negative values are rejected.
+  // Bloom filter bits per key; 10 bits gives ~1% false positives, 0 disables
+  // filters. A filter is built only for a comparator under which equal keys
+  // have equal bytes (Comparator::EqualKeysHaveEqualBytes).
+  // [0, kMaxBloomBitsPerKey]
   int bloom_bits_per_key = 10;
   // fsync the WAL after every Put/Delete.
   bool sync_wal = false;
 
   // --- Extensions over the design document --------------------------------
-  // Number of keys between restart points for prefix (delta) compression
-  // (>= 1).
+  // Number of keys between restart points for prefix (delta) compression.
+  // [1, INT_MAX]
   int block_restart_interval = 16;
   // Verify CRC32 of every data block read from an SSTable (meta blocks are
   // always verified).
   bool verify_checksums = true;
-  // Ordering of user keys. Must have the same Name() on every Open.
+  // Ordering of user keys. Must have the same Name() on every Open. Not null.
+  // The caller keeps it alive until the engine and every iterator made by the
+  // engine are destroyed.
   const Comparator* comparator = BytewiseComparator();
-  // File system; nullptr means Env::Default(). Resolved once by Open.
+  // File system; nullptr means Env::Default(). Resolved once by Open. The
+  // same lifetime rule as for the comparator.
   Env* env = nullptr;
-  // Open creates the database if it does not exist.
+  // Open creates the database if it does not exist. Without it Open creates
+  // nothing, and fails with InvalidArgument if there is no database.
   bool create_if_missing = true;
-  // Open fails with InvalidArgument if the database already exists.
+  // Open fails with InvalidArgument if the database already exists. Needs
+  // create_if_missing: without it no Open could succeed.
   bool error_if_exists = false;
-  // Number of Level-0 files that triggers a compaction into Level 1 (>= 2).
+  // Number of Level-0 files that triggers a compaction into Level 1.
+  // [2, INT_MAX - 1]
   int level0_compaction_trigger = 4;
-  // Writes wait for the compaction when Level 0 holds this many files
-  // (> level0_compaction_trigger).
+  // Writes wait for the compaction when Level 0 holds this many files.
+  // [level0_compaction_trigger + 1, INT_MAX]
   int level0_stop_writes_trigger = 12;
   // Size at which a compaction output file is closed and a new one started.
+  // [1, SIZE_MAX]
   size_t target_file_size = 2 * 1024 * 1024;
-  // Number of block cache shards = 2^cache_shard_bits (0..8).
+  // Number of block cache shards = 2^cache_shard_bits.
+  // [0, kMaxCacheShardBits]
   int cache_shard_bits = 4;
+  // Number of table files that may be open for reading at once. The engine
+  // closes the least recently used one when it needs another. Besides these it
+  // has a few files open, at most six: LOCK, the MANIFEST, the old and the new
+  // log during a switch, the directory while it is synced, and the table that
+  // is being written or checked. Where the system limits the open files of the
+  // process (Env::MaxOpenFiles, e.g. `ulimit -n`), the engine keeps at most
+  // half of that limit open, also when this option allows more.
+  // [1, INT_MAX]
+  int max_open_files = 256;
 };
 
 }  // namespace lsm

@@ -1,24 +1,46 @@
 // File system abstraction (VFS). Allows fault injection in tests
 // (design doc, section 6.1, level L5).
 //
-// Contract (every implementation; checked with exact status codes by one
-// contract test that runs against the real and the in-memory file system):
-//  * A missing file or directory is reported as NotFound by every
-//    operation: opening for reading, RemoveFile, GetFileSize, RenameFile
-//    (missing source or target directory), GetChildren (missing
-//    directory), LockFile.
-//  * Files are created only inside an existing directory: NewWritableFile
-//    and NewAppendableFile return NotFound if the parent directory does not
-//    exist. They never create directories; CreateDir does (with parents).
-//  * RemoveFile removes regular files only; a directory gives IOError.
-//  * RenameFile atomically replaces an existing target.
+// Contract (every implementation; one test runs every cell of the table
+// against the real and the in-memory file system).
+//
+// What a call returns depends on what its path names: a file, a directory,
+// nothing (a new name in an existing directory), or a path that cannot exist
+// because the directory is missing ("no/x") or is a file ("f/x"):
+//
+// call                        file      directory  new name  no/x      f/x
+// --------------------------  --------  ---------  --------  --------  --------
+// NewSequentialFile           OK        IOError    NotFound  NotFound  NotFound
+// NewRandomAccessFile         OK        IOError    NotFound  NotFound  NotFound
+// NewWritableFile             truncate  IOError    create    NotFound  NotFound
+// NewAppendableFile           append    IOError    create    NotFound  NotFound
+// FileExists                  true      true       false     false     false
+// GetFileSize                 OK        IOError    NotFound  NotFound  NotFound
+// GetChildren                 IOError   OK         NotFound  NotFound  NotFound
+// RemoveFile                  OK        IOError    NotFound  NotFound  NotFound
+// RenameFile, source          OK        IOError    NotFound  NotFound  NotFound
+// RenameFile, target          replace   IOError    create    NotFound  NotFound
+// CreateDir                   IOError   OK         create    create    IOError
+// SyncDir                     IOError   OK         NotFound  NotFound  NotFound
+// LockFile                    OK        IOError    create    NotFound  NotFound
+//
+// So NotFound always means "nothing has this name", and IOError everything
+// else that can go wrong: a path of the wrong kind, a refused access, a
+// failing device. CreateDir creates the missing parents too, and creates
+// nothing if it fails; no other call creates a directory.
+//
+// Further rules:
+//  * RenameFile replaces an existing target atomically.
 //  * A rename or a newly created file is durable only after SyncDir() of
 //    its directory; file contents are durable only after Sync().
 //  * After Close(), Append/Flush/Sync return IOError; Close is idempotent.
 //  * Env and RandomAccessFile methods are safe to call from several threads;
 //    a SequentialFile or WritableFile is used by one thread at a time.
+//  * A path may contain "//", "." and a trailing slash. "" is the current
+//    directory. On Windows, names are UTF-8.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -61,7 +83,7 @@ class WritableFile {
   virtual Status Close() = 0;
 };
 
-// An exclusive lock on a file, held until UnlockFile.
+// An exclusive lock on a file, held until the object is destroyed.
 class FileLock {
  public:
   virtual ~FileLock() = default;
@@ -105,12 +127,17 @@ class Env {
   // same file, from this or another process, fails with IOError.
   virtual Status LockFile(const std::string& fname,
                           std::unique_ptr<FileLock>* lock) = 0;
+
+  // How many files the process may have open at once, whoever opened them;
+  // SIZE_MAX if there is no limit. See Options::max_open_files.
+  virtual size_t MaxOpenFiles() const { return SIZE_MAX; }
 };
 
 // Purely in-memory environment, used by tests and fault injection.
 std::unique_ptr<Env> NewMemEnv();
 
-// Directory part of a path ("" if there is none).
+// The directory that holds the entry a path names: "a/b" and "a/b/" -> "a";
+// "b" -> "", the current directory; "/b" and "/" -> "/".
 std::string DirName(const std::string& path);
 
 // Helpers.
