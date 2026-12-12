@@ -32,6 +32,7 @@ LLVM_PROFILE_FILE="$build/profiles/%p-%m.profraw" \
 # Every test program that ctest runs.
 objects=()
 for bin in "$build"/tests/lsm_tests "$build"/tests/lsm_property_tests \
+           "$build"/tests/lsm_syscall_tests \
            "$build"/fuzz/fuzz_*_standalone; do
   if [ -x "$bin" ]; then
     objects+=(-object "$bin")
