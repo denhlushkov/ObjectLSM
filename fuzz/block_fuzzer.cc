@@ -21,14 +21,14 @@ namespace lsm::fuzz {
 std::vector<std::string> SeedInputs() {
   std::vector<std::string> seeds;
   for (int restart_interval : {1, 2, 16}) {
-    BlockBuilder builder(restart_interval, BytewiseComparator());
+    BlockBuilder builder(restart_interval);
     for (const char* key : {"", "a", "ab", "abc", "abd", "b", "ba", "bb"}) {
       builder.Add(key, std::string(key) + "-value");
     }
     builder.Add("c", std::string(200, 'v'));  // a two-byte varint length
     seeds.emplace_back(builder.Finish());
   }
-  BlockBuilder empty(16, BytewiseComparator());
+  BlockBuilder empty(16);
   seeds.emplace_back(empty.Finish());
   return seeds;
 }
@@ -38,8 +38,8 @@ std::vector<std::string> SeedInputs() {
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   using namespace lsm;
   std::shared_ptr<const Block> block;
-  const Status created =
-      Block::Create(std::string(reinterpret_cast<const char*>(data), size), &block);
+  const Status created = Block::Create(
+      std::string(reinterpret_cast<const char*>(data), size), &block);
   if (!created.ok()) {
     FUZZ_CHECK(created.is_corruption());
     return 0;
@@ -50,7 +50,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   bool increasing = true;
   for (it->SeekToFirst(); it->Valid(); it->Next()) {
     FUZZ_CHECK(entries.size() <= size);
-    if (!entries.empty() && cmp->Compare(entries.back().first, it->key()) >= 0) {
+    if (!entries.empty() &&
+        cmp->Compare(entries.back().first, it->key()) >= 0) {
       increasing = false;
     }
     entries.emplace_back(std::string(it->key()), std::string(it->value()));

@@ -41,7 +41,8 @@ struct Config {
 
 std::string Key(uint64_t i) {
   char buf[32];
-  std::snprintf(buf, sizeof(buf), "key%012llu", static_cast<unsigned long long>(i));
+  std::snprintf(buf, sizeof(buf), "key%012llu",
+                static_cast<unsigned long long>(i));
   return buf;
 }
 
@@ -52,14 +53,16 @@ struct Percentiles {
 Percentiles Summarize(std::vector<double> us) {
   std::sort(us.begin(), us.end());
   auto at = [&](double q) {
-    return us[std::min(us.size() - 1, static_cast<size_t>(q * static_cast<double>(us.size())))];
+    return us[std::min(us.size() - 1, static_cast<size_t>(
+                                          q * static_cast<double>(us.size())))];
   };
   return {at(0.50), at(0.99), at(0.999), us.back()};
 }
 
 void PrintLatency(const char* name, const Percentiles& p) {
-  std::printf("  %-34s p50 %8.2f us   p99 %8.2f us   p99.9 %8.2f us   max %9.2f us\n",
-              name, p.p50, p.p99, p.p999, p.max);
+  std::printf(
+      "  %-34s p50 %8.2f us   p99 %8.2f us   p99.9 %8.2f us   max %9.2f us\n",
+      name, p.p50, p.p99, p.p999, p.max);
 }
 
 void Check(const lsm::Status& s, const char* what) {
@@ -87,7 +90,8 @@ std::vector<double> TimeReads(lsm::StorageEngine* db, int num, int reads,
     const std::string key = Key(rng() % static_cast<uint64_t>(num));
     const auto start = Clock::now();
     const lsm::Status s = db->Get(key, &value);
-    us.push_back(std::chrono::duration<double, std::micro>(Clock::now() - start).count());
+    us.push_back(std::chrono::duration<double, std::micro>(Clock::now() - start)
+                     .count());
     if (!s.ok()) {
       std::fprintf(stderr, "get %s: %s\n", key.c_str(), s.to_string().c_str());
       std::exit(1);
@@ -108,18 +112,21 @@ void Run(const Config& cfg, lsm::Env* env, const std::string& path) {
     for (int i = 0; i < cfg.num; ++i) {
       Check(db->Put(Key(static_cast<uint64_t>(i)), value), "put");
     }
-    const double secs = std::chrono::duration<double>(Clock::now() - start).count();
+    const double secs =
+        std::chrono::duration<double>(Clock::now() - start).count();
     const double mb = static_cast<double>(cfg.num) *
                       static_cast<double>(Key(0).size() + cfg.value_size) / 1e6;
-    std::printf("B-01 sequential writes (%d x %zu-byte values, no fsync per write)\n",
-                cfg.num, cfg.value_size);
+    std::printf(
+        "B-01 sequential writes (%d x %zu-byte values, no fsync per write)\n",
+        cfg.num, cfg.value_size);
     std::printf("  %-34s %10.0f ops/s   %7.1f MB/s   (%.2f s)\n", "Put",
                 cfg.num / secs, mb / secs, secs);
     Check(db->CompactAll(), "compact");
     const lsm::EngineStats stats = db->GetStats();
-    std::printf("  %-34s %llu flushes, %llu compactions, %zu L1 files\n", "background work",
-                static_cast<unsigned long long>(stats.flushes),
-                static_cast<unsigned long long>(stats.compactions), stats.level1_files);
+    std::printf(
+        "  %-34s %llu flushes, %llu compactions, %zu L1 files\n",
+        "background work", static_cast<unsigned long long>(stats.flushes),
+        static_cast<unsigned long long>(stats.compactions), stats.level1_files);
     Check(db->Close(), "close");
   }
 
@@ -127,8 +134,10 @@ void Run(const Config& cfg, lsm::Env* env, const std::string& path) {
   {
     auto db = OpenEngine(path, options);
     std::printf("B-02 random reads (%d Gets of present keys)\n", cfg.reads);
-    PrintLatency("cold cache (fresh engine)", Summarize(TimeReads(db.get(), cfg.num, cfg.reads, 1)));
-    PrintLatency("hot cache (same keys again)", Summarize(TimeReads(db.get(), cfg.num, cfg.reads, 1)));
+    PrintLatency("cold cache (fresh engine)",
+                 Summarize(TimeReads(db.get(), cfg.num, cfg.reads, 1)));
+    PrintLatency("hot cache (same keys again)",
+                 Summarize(TimeReads(db.get(), cfg.num, cfg.reads, 1)));
     Check(db->Close(), "close");
   }
 
@@ -155,15 +164,18 @@ void Run(const Config& cfg, lsm::Env* env, const std::string& path) {
       }
       Check(it->status(), "warm-up scan");
     }
-    std::printf("B-03 read latency during a compaction (%d Gets, warm cache)\n", cfg.reads);
-    PrintLatency("quiet (no background work)", Summarize(TimeReads(db.get(), cfg.num, cfg.reads, 2)));
+    std::printf("B-03 read latency during a compaction (%d Gets, warm cache)\n",
+                cfg.reads);
+    PrintLatency("quiet (no background work)",
+                 Summarize(TimeReads(db.get(), cfg.num, cfg.reads, 2)));
 
     std::atomic<bool> compacting{true};
     double compaction_secs = 0;
     std::thread compactor([&] {
       const auto start = Clock::now();
       Check(db->CompactAll(), "compact");
-      compaction_secs = std::chrono::duration<double>(Clock::now() - start).count();
+      compaction_secs =
+          std::chrono::duration<double>(Clock::now() - start).count();
       compacting = false;
     });
     std::vector<double> during;
@@ -173,15 +185,17 @@ void Run(const Config& cfg, lsm::Env* env, const std::string& path) {
       const std::string key = Key(rng() % static_cast<uint64_t>(cfg.num));
       const auto start = Clock::now();
       Check(db->Get(key, &v), "get");
-      during.push_back(std::chrono::duration<double, std::micro>(Clock::now() - start).count());
+      during.push_back(
+          std::chrono::duration<double, std::micro>(Clock::now() - start)
+              .count());
       if (during.size() >= static_cast<size_t>(cfg.reads) * 10) {
         break;
       }
     }
     compactor.join();
     PrintLatency("during the compaction", Summarize(during));
-    std::printf("  %-34s %.2f s, %zu reads during it\n", "compaction time", compaction_secs,
-                during.size());
+    std::printf("  %-34s %.2f s, %zu reads during it\n", "compaction time",
+                compaction_secs, during.size());
     Check(db->Close(), "close");
   }
 }
@@ -203,7 +217,9 @@ int main(int argc, char** argv) {
     } else if (std::strcmp(a, "--mem") == 0) {
       cfg.mem = true;
     } else {
-      std::fprintf(stderr, "usage: %s [--num=N] [--value_size=B] [--reads=R] [--dir=PATH] [--mem]\n",
+      std::fprintf(stderr,
+                   "usage: %s [--num=N] [--value_size=B] [--reads=R] "
+                   "[--dir=PATH] [--mem]\n",
                    argv[0]);
       return 2;
     }
@@ -220,8 +236,9 @@ int main(int argc, char** argv) {
   }
   const auto base = cfg.dir.empty() ? std::filesystem::temp_directory_path()
                                     : std::filesystem::path(cfg.dir);
-  const auto path = base / ("lsm_bench_" + std::to_string(
-                                Clock::now().time_since_epoch().count()));
+  const auto path =
+      base /
+      ("lsm_bench_" + std::to_string(Clock::now().time_since_epoch().count()));
   std::printf("file system: %s\n", path.string().c_str());
   Run(cfg, lsm::Env::Default(), path.generic_string());
   std::error_code ec;

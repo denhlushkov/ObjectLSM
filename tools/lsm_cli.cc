@@ -4,7 +4,8 @@
 //   lsm_cli [--sync] DB_PATH COMMAND [ARGS...]  runs one command
 //
 // Commands:
-//   put KEY VALUE        (interactive: VALUE is the rest of the line)
+//   put KEY VALUE        (interactive: VALUE is the rest of the line after one
+//                        space, and may be empty)
 //   get KEY
 //   del KEY
 //   scan [START [END]]   keys in [START, END); at most 1000 are shown
@@ -76,7 +77,8 @@ void Help() {
       "  del KEY              delete\n"
       "  scan [START [END]]   keys in [START, END), at most %zu shown\n"
       "  count                number of live keys\n"
-      "  stats                files per level, sequence number, background work\n"
+      "  stats                files per level, sequence number, background "
+      "work\n"
       "  flush                write the MemTable to a Level-0 table\n"
       "  compact              flush, then compact Level 0 into Level 1\n"
       "  check                verify the invariants of the file set\n"
@@ -125,7 +127,8 @@ int Execute(lsm::StorageEngine* db, const std::vector<std::string>& args) {
     return 2;
   };
   if (cmd == "put") {
-    return args.size() == 3 ? Report(db->Put(args[1], args[2])) : usage("put KEY VALUE");
+    return args.size() == 3 ? Report(db->Put(args[1], args[2]))
+                            : usage("put KEY VALUE");
   }
   if (cmd == "get") {
     if (args.size() != 2) {
@@ -163,7 +166,8 @@ int Execute(lsm::StorageEngine* db, const std::vector<std::string>& args) {
     std::printf("level 1 files:        %zu\n", st.level1_files);
     std::printf("last sequence:        %llu\n",
                 static_cast<unsigned long long>(st.last_sequence));
-    std::printf("flushes (this run):   %llu\n", static_cast<unsigned long long>(st.flushes));
+    std::printf("flushes (this run):   %llu\n",
+                static_cast<unsigned long long>(st.flushes));
     std::printf("compactions (run):    %llu\n",
                 static_cast<unsigned long long>(st.compactions));
     std::printf("entries dropped:      %llu\n",
@@ -188,7 +192,8 @@ int Execute(lsm::StorageEngine* db, const std::vector<std::string>& args) {
 }
 
 // Splits an interactive line. For put, the value is the rest of the line
-// after the key, so it may contain spaces.
+// after the key and one space, so it may contain spaces. A line that ends
+// right after the key has no value: the result has two words only.
 std::vector<std::string> SplitLine(const std::string& line) {
   std::istringstream in(line);
   std::vector<std::string> args;
@@ -203,12 +208,10 @@ std::vector<std::string> SplitLine(const std::string& line) {
       return args;
     }
     args.push_back(key);
-    std::string value;
-    std::getline(in, value);
-    if (!value.empty() && value[0] == ' ') {
-      value.erase(0, 1);
+    std::string rest;
+    if (std::getline(in, rest)) {
+      args.push_back(rest.substr(1));
     }
-    args.push_back(value);
     return args;
   }
   while (in >> word) {
@@ -254,7 +257,8 @@ int main(int argc, char** argv) {
     ++first;
   }
   if (first >= argc) {
-    std::fprintf(stderr, "usage: %s [--sync] DB_PATH [COMMAND [ARGS...]]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s [--sync] DB_PATH [COMMAND [ARGS...]]\n",
+                 argv[0]);
     Help();
     return 2;
   }
