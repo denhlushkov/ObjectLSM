@@ -19,7 +19,8 @@ class Block {
   // is therefore always valid. Checks: at least one restart point, the
   // array fits, restart[0] == 0 and the offsets are strictly increasing and
   // inside the entry region.
-  static Status Create(std::string contents, std::shared_ptr<const Block>* block);
+  static Status Create(std::string contents,
+                       std::shared_ptr<const Block>* block);
 
   Block(const Block&) = delete;
   Block& operator=(const Block&) = delete;

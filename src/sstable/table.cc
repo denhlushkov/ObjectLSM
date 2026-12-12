@@ -2,8 +2,8 @@
 
 #include <cassert>
 
-#include "db/dbformat.h"
 #include "filter/bloom_filter.h"
+#include "format/dbformat.h"
 #include "sstable/block.h"
 #include "sstable/format.h"
 #include "util/coding.h"
@@ -62,8 +62,11 @@ Status Table::Open(const TableOptions& options,
     return Status::Corruption("malformed index block: " + s.message());
   }
 
+  // A filter hashes the bytes of a key, so it says nothing about a key that
+  // the comparator calls equal and that is spelled differently.
   std::string filter;
-  if (footer.filter_handle().size() > 0) {
+  if (footer.filter_handle().size() > 0 &&
+      options.comparator->EqualKeysHaveEqualBytes()) {
     s = ReadBlock(file.get(), data_limit, footer.filter_handle(),
                   /*verify_checksum=*/true, &filter);
     if (!s.ok()) {
@@ -193,7 +196,9 @@ TableReadStats Table::GetStats() const {
 }
 
 // Two-level iterator: walks the index block and, for each index entry, the
-// data block it points to. Errors are sticky (see lsm/iterator.h).
+// data block it points to. After an error (Fail) there is no data block any
+// more and Seek* do not open one, so the iterator stays invalid (errors are
+// sticky, see lsm/iterator.h).
 class TableIterator final : public Iterator {
  public:
   explicit TableIterator(std::shared_ptr<const Table> table)
@@ -202,7 +207,7 @@ class TableIterator final : public Iterator {
                                      table_->options_.comparator)) {}
 
   bool Valid() const override {
-    return status_.ok() && data_iter_ && data_iter_->Valid();
+    return data_iter_ != nullptr && data_iter_->Valid();
   }
 
   void SeekToFirst() override {

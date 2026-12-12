@@ -7,7 +7,8 @@
 
 namespace lsm {
 
-Status Block::Create(std::string contents, std::shared_ptr<const Block>* block) {
+Status Block::Create(std::string contents,
+                     std::shared_ptr<const Block>* block) {
   block->reset();
   constexpr size_t kU32 = sizeof(uint32_t);
   if (contents.size() < kU32 ||
@@ -20,12 +21,13 @@ Status Block::Create(std::string contents, std::shared_ptr<const Block>* block) 
   if (num_restarts == 0 || num_restarts > max_restarts) {
     return Status::Corruption("bad restart count in block");
   }
-  const auto restart_offset =
-      static_cast<uint32_t>(contents.size() - (1 + size_t{num_restarts}) * kU32);
+  const auto restart_offset = static_cast<uint32_t>(
+      contents.size() - (1 + size_t{num_restarts}) * kU32);
   // restart[0] == 0, then strictly increasing and inside the entries.
   uint32_t prev = 0;
   for (uint32_t i = 0; i < num_restarts; ++i) {
-    const uint32_t r = DecodeFixed32(contents.data() + restart_offset + i * kU32);
+    const uint32_t r =
+        DecodeFixed32(contents.data() + restart_offset + i * kU32);
     const bool ok = i == 0 ? r == 0 : (r > prev && r < restart_offset);
     if (!ok) {
       return Status::Corruption("bad restart offset in block");
@@ -93,9 +95,7 @@ class BlockIterator final : public Iterator {
 
   void Next() override {
     assert(Valid());
-    if (status_.ok()) {
-      ParseNextKey();
-    }
+    ParseNextKey();
   }
 
   void SeekToFirst() override {
@@ -120,8 +120,9 @@ class BlockIterator final : public Iterator {
       uint32_t shared = 0;
       uint32_t non_shared = 0;
       uint32_t value_length = 0;
-      const char* key_ptr = DecodeEntry(data_ + region_offset, data_ + restarts_,
-                                        &shared, &non_shared, &value_length);
+      const char* key_ptr =
+          DecodeEntry(data_ + region_offset, data_ + restarts_, &shared,
+                      &non_shared, &value_length);
       if (key_ptr == nullptr || shared != 0) {
         CorruptionError();
         return;

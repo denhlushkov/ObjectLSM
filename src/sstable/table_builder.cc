@@ -2,7 +2,7 @@
 
 #include <cassert>
 
-#include "db/dbformat.h"
+#include "format/dbformat.h"
 #include "util/coding.h"
 #include "util/crc32.h"
 
@@ -11,11 +11,12 @@ namespace lsm {
 TableBuilder::TableBuilder(const TableOptions& options, WritableFile* file)
     : options_(options),
       file_(file),
-      data_block_(options.block_restart_interval, options.comparator),
+      data_block_(options.block_restart_interval),
       // Index entries are looked up by binary search over every entry.
-      index_block_(1, options.comparator) {
+      index_block_(1) {
   assert(options.block_size > 0);
-  if (auto policy = BloomFilterPolicy::Create(options_.bloom_bits_per_key)) {
+  const auto policy = BloomFilterPolicy::Create(options_.bloom_bits_per_key);
+  if (policy && options_.comparator->EqualKeysHaveEqualBytes()) {
     filter_builder_.emplace(*policy);
   }
 }

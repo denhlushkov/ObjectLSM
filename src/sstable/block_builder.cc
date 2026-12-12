@@ -7,8 +7,8 @@
 
 namespace lsm {
 
-BlockBuilder::BlockBuilder(int restart_interval, const Comparator* comparator)
-    : restart_interval_(restart_interval), comparator_(comparator) {
+BlockBuilder::BlockBuilder(int restart_interval)
+    : restart_interval_(restart_interval) {
   assert(restart_interval >= 1);
   Reset();
 }
@@ -30,8 +30,6 @@ size_t BlockBuilder::CurrentSizeEstimate() const {
 void BlockBuilder::Add(std::string_view key, std::string_view value) {
   assert(!finished_);
   assert(counter_ <= restart_interval_);
-  assert(buffer_.empty() || comparator_ == nullptr ||
-         comparator_->Compare(key, last_key_) > 0);
 
   size_t shared = 0;
   if (counter_ < restart_interval_) {

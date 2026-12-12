@@ -24,7 +24,9 @@ struct TableOptions {
   bool filter_on_user_key;
   size_t block_size = 4 * 1024;     // target size; > 0
   int block_restart_interval = 16;  // >= 1
-  // Bits per key; 0 means no filter block.
+  // Bits per key; 0 means no filter block. A comparator under which equal keys
+  // can have different bytes gets no filter either: TableBuilder builds none
+  // and Table ignores one that is in the file.
   int bloom_bits_per_key = 10;
   // Verify the CRC of data blocks (meta blocks are always verified).
   bool verify_checksums = true;
