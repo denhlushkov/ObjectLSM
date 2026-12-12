@@ -4,8 +4,9 @@
 // tells why:
 //  * kClean:      the log ended after a complete record;
 //  * kTornTail:   the last record (or the file header) was cut short by the
-//                 end of the file, or the log ends in zero bytes -- a write
-//                 interrupted by a crash; status() stays OK;
+//                 end of the file, or the log ends in zero bytes, or consists
+//                 of them -- a write interrupted by a crash; status() stays
+//                 OK;
 //  * kCorruption: a checksum mismatch, an unknown type, a DELETE with a
 //                 value, a length above the limits, or a bad file header;
 //  * kIOError:    the file could not be read;
@@ -18,7 +19,7 @@
 #include <memory>
 #include <string>
 
-#include "db/dbformat.h"
+#include "format/dbformat.h"
 #include "lsm/env.h"
 #include "lsm/status.h"
 #include "wal/log_format.h"
@@ -46,7 +47,6 @@ class Reader {
 
   LogEnd end() const { return end_; }
   const Status& status() const { return status_; }
-  bool tail_truncated() const { return end_ == LogEnd::kTornTail; }
   // File offset just past the last record that was returned (or past the
   // file header).
   uint64_t valid_bytes() const { return valid_bytes_; }
@@ -60,8 +60,12 @@ class Reader {
   bool StopCorrupt(const char* reason);
   bool StopError(const Status& s, LogEnd end);
   bool ReadFileHeader();
-  // True if every remaining byte of the file is zero.
-  bool RestIsZero(bool* io_failed);
+  // Called when a header (of the file or of a record) is not valid. A crash
+  // can leave a zero-filled region at the end of the file: blocks that were
+  // allocated, but not written yet. If the header and the rest of the file are
+  // zero, the log ends here in a torn tail, whatever its length; otherwise it
+  // is corrupted.
+  bool StopTornIfZeroElseCorrupt(const char* reason);
 
   SequentialFile* file_;
   EntryLimits limits_;

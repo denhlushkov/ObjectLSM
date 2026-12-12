@@ -15,7 +15,7 @@
 #include <string>
 #include <string_view>
 
-#include "db/dbformat.h"
+#include "format/dbformat.h"
 #include "lsm/iterator.h"
 #include "lsm/status.h"
 #include "memtable/skiplist.h"
@@ -27,7 +27,8 @@ class MemTableIterator;
 
 class MemTable : public std::enable_shared_from_this<MemTable> {
  public:
-  static std::shared_ptr<MemTable> Create(const InternalKeyComparator& comparator);
+  static std::shared_ptr<MemTable> Create(
+      const InternalKeyComparator& comparator);
 
   MemTable(const MemTable&) = delete;
   MemTable& operator=(const MemTable&) = delete;
@@ -54,8 +55,10 @@ class MemTable : public std::enable_shared_from_this<MemTable> {
   // Iterator over internal keys; it keeps the MemTable alive.
   std::unique_ptr<MemTableIterator> NewIterator() const;
 
-  // Bytes of memory used, compared against Options::write_buffer_size.
-  size_t ApproximateMemoryUsage() const { return arena_.MemoryUsage(); }
+  // Bytes of memory used, compared against Options::write_buffer_size. An
+  // empty table uses less than kMinWriteBufferSize, so it is never full.
+  // Both calls belong to the writer side, like Add().
+  size_t ApproximateMemoryUsage() const { return arena_.BytesUsed(); }
   bool ShouldFlush(size_t write_buffer_size) const {
     return ApproximateMemoryUsage() >= write_buffer_size;
   }

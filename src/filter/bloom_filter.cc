@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "lsm/options.h"
 #include "util/hash.h"
 
 namespace lsm {
@@ -12,7 +13,7 @@ constexpr double kLn2 = 0.69314718055994530942;
 }  // namespace
 
 std::optional<BloomFilterPolicy> BloomFilterPolicy::Create(int bits_per_key) {
-  if (bits_per_key < 1) {
+  if (bits_per_key < 1 || bits_per_key > kMaxBloomBitsPerKey) {
     return std::nullopt;
   }
   return BloomFilterPolicy(bits_per_key);

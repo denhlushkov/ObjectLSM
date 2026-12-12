@@ -5,7 +5,7 @@
 #include <string>
 #include <string_view>
 
-#include "db/dbformat.h"
+#include "format/dbformat.h"
 #include "lsm/env.h"
 #include "lsm/status.h"
 #include "wal/log_format.h"

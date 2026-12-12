@@ -66,23 +66,18 @@ bool Reader::StopError(const Status& s, LogEnd end) {
   return false;
 }
 
-bool Reader::RestIsZero(bool* io_failed) {
-  *io_failed = false;
-  std::string chunk;
-  while (true) {
+bool Reader::StopTornIfZeroElseCorrupt(const char* reason) {
+  std::string chunk = header_;
+  while (AllZero(chunk)) {
     Status s = ReadUpTo(kReadChunk, &chunk);
     if (!s.ok()) {
-      StopError(s, LogEnd::kIOError);
-      *io_failed = true;
-      return false;
+      return StopError(s, LogEnd::kIOError);
     }
-    if (!AllZero(chunk)) {
-      return false;
-    }
-    if (chunk.size() < kReadChunk) {
-      return true;
+    if (chunk.empty()) {
+      return StopTorn();
     }
   }
+  return StopCorrupt(reason);
 }
 
 bool Reader::ReadFileHeader() {
@@ -98,13 +93,13 @@ bool Reader::ReadFileHeader() {
     return StopTorn();  // crash during the first write
   }
   if (std::memcmp(header_.data(), kFileMagic, sizeof(kFileMagic)) != 0) {
-    return StopCorrupt("not a WAL file (bad magic)");
+    return StopTornIfZeroElseCorrupt("not a WAL file (bad magic)");
   }
   const uint32_t version = DecodeFixed32(header_.data() + sizeof(kFileMagic));
   if (version != kFormatVersion) {
-    return StopError(Status::NotSupported("WAL format version " +
-                                          std::to_string(version)),
-                     LogEnd::kNotSupported);
+    return StopError(
+        Status::NotSupported("WAL format version " + std::to_string(version)),
+        LogEnd::kNotSupported);
   }
   valid_bytes_ = kFileHeaderSize;
   return true;
@@ -132,20 +127,9 @@ bool Reader::ReadRecord(Record* record) {
 
   // 2. Header CRC: nothing in the header is used before it is verified.
   const char* h = header_.data();
-  if (DecodeFixed32(h + kHeaderCrcOffset) != crc32::Value(h, kHeaderCrcOffset)) {
-    if (AllZero(header_)) {
-      // A crash can leave a zero-filled region after the last record
-      // (preallocated or not yet written blocks); a tail that is all zeros
-      // is a torn tail, whatever its length.
-      bool io_failed = false;
-      if (RestIsZero(&io_failed)) {
-        return StopTorn();
-      }
-      if (io_failed) {
-        return false;
-      }
-    }
-    return StopCorrupt("header checksum mismatch");
+  if (DecodeFixed32(h + kHeaderCrcOffset) !=
+      crc32::Value(h, kHeaderCrcOffset)) {
+    return StopTornIfZeroElseCorrupt("header checksum mismatch");
   }
 
   // 3. Type and size limits.
@@ -175,7 +159,8 @@ bool Reader::ReadRecord(Record* record) {
   }
 
   // 5. Record CRC.
-  uint32_t actual = crc32::Value(h + kTypeOffset, kHeaderCrcOffset - kTypeOffset);
+  uint32_t actual =
+      crc32::Value(h + kTypeOffset, kHeaderCrcOffset - kTypeOffset);
   actual = crc32::Extend(actual, payload_.data(), payload_.size());
   if (actual != DecodeFixed32(h + kRecordCrcOffset)) {
     return StopCorrupt("record checksum mismatch");
