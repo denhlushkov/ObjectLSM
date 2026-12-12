@@ -1,13 +1,13 @@
 // Tests for the Write-Ahead Log (design doc: 4.1, 9.2, U-05, FI-01, F-02).
+#include <gtest/gtest.h>
+
 #include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include <gtest/gtest.h>
-
-#include "db/dbformat.h"
 #include "fault_env.h"
+#include "format/dbformat.h"
 #include "test_util.h"
 #include "util/coding.h"
 #include "util/crc32.h"
@@ -39,13 +39,14 @@ void FixRecordCrcs(std::string* data, size_t offset) {
   char* h = data->data() + offset;
   const uint32_t key_len = DecodeFixed32(h + wal::kKeyLengthOffset);
   const uint32_t value_len = DecodeFixed32(h + wal::kValueLengthOffset);
-  const size_t payload = std::min<size_t>(size_t{key_len} + value_len,
-                                          data->size() - offset - wal::kHeaderSize);
+  const size_t payload = std::min<size_t>(
+      size_t{key_len} + value_len, data->size() - offset - wal::kHeaderSize);
   uint32_t crc = crc32::Value(h + wal::kTypeOffset,
                               wal::kHeaderCrcOffset - wal::kTypeOffset);
   crc = crc32::Extend(crc, h + wal::kHeaderSize, payload);
   EncodeFixed32(h + wal::kRecordCrcOffset, crc);
-  EncodeFixed32(h + wal::kHeaderCrcOffset, crc32::Value(h, wal::kHeaderCrcOffset));
+  EncodeFixed32(h + wal::kHeaderCrcOffset,
+                crc32::Value(h, wal::kHeaderCrcOffset));
 }
 
 size_t EncodedSize(std::string_view key, std::string_view value) {
@@ -54,9 +55,7 @@ size_t EncodedSize(std::string_view key, std::string_view value) {
 
 class WalTest : public ::testing::Test {
  protected:
-  WalTest() : env_(NewMemEnv()) {
-    EXPECT_OK(env_->CreateDir("/wal"));
-  }
+  WalTest() : env_(NewMemEnv()) { EXPECT_OK(env_->CreateDir("/wal")); }
 
   void OpenWriter(bool sync = false, EntryLimits limits = kDefaultEntryLimits) {
     ASSERT_OK(env_->NewWritableFile(kLog, &file_));
@@ -114,9 +113,11 @@ TEST_F(WalTest, RecordLayoutKnownAnswer) {
   std::string encoded;
   wal::EncodeRecord(RecordType::kPut, "key", "value", &encoded);
   ASSERT_EQ(encoded.size(), 17u + 3 + 5);
-  const std::string expected_fields("\x01"              // type PUT
-                                    "\x03\x00\x00\x00"  // key length 3
-                                    "\x05\x00\x00\x00", 9);  // value length 5
+  const std::string expected_fields(
+      "\x01"              // type PUT
+      "\x03\x00\x00\x00"  // key length 3
+      "\x05\x00\x00\x00",
+      9);  // value length 5
   EXPECT_EQ(encoded.substr(4, 9), expected_fields);
   EXPECT_EQ(encoded.substr(17), "keyvalue");
   // rec CRC covers type, lengths, key and value; hdr CRC covers bytes 0..12.
@@ -129,7 +130,8 @@ TEST_F(WalTest, RecordLayoutKnownAnswer) {
 TEST_F(WalTest, DeleteRecordKnownAnswer) {
   std::string del;
   wal::EncodeRecord(RecordType::kDelete, "ab", "", &del);
-  EXPECT_EQ(del.substr(4, 9), std::string("\x02\x02\x00\x00\x00\x00\x00\x00\x00", 9));
+  EXPECT_EQ(del.substr(4, 9),
+            std::string("\x02\x02\x00\x00\x00\x00\x00\x00\x00", 9));
 }
 
 TEST_F(WalTest, EncodeRecordAppendsToNonEmptyBuffer) {
@@ -160,7 +162,8 @@ TEST_F(WalTest, RoundTripManyBinaryRecords) {
     r.key = test::RandomBytes(&rnd, rnd.Uniform(50));
     if (r.type == RecordType::kPut) {
       // Occasionally a large value spanning several read chunks.
-      r.value = test::RandomBytes(&rnd, rnd.OneIn(100) ? 100000 : rnd.Uniform(200));
+      r.value =
+          test::RandomBytes(&rnd, rnd.OneIn(100) ? 100000 : rnd.Uniform(200));
     }
     ASSERT_OK(writer_->AddRecord(r.type, r.key, r.value));
     written.push_back(r);
@@ -193,7 +196,7 @@ TEST_F(WalTest, LongKeysAndValuesRoundTrip) {
   }
 }
 
-// ------------------------------------------------------ size limits (bug 2)
+// -------------------------------------------------------------- size limits
 
 constexpr EntryLimits kSmallLimits{16, 32};
 
@@ -208,18 +211,19 @@ TEST_F(WalTest, RecordAtTheLimitsIsWrittenAndRead) {
 
 TEST_F(WalTest, WriterRejectsKeyAboveLimit) {
   OpenWriter(false, kSmallLimits);
-  EXPECT_TRUE(writer_->AddPut(std::string(17, 'k'), "v").is_invalid_argument());
+  EXPECT_INVALID_ARGUMENT(writer_->AddPut(std::string(17, 'k'), "v"));
   EXPECT_EQ(Contents().size(), 0u);
 }
 
 TEST_F(WalTest, WriterRejectsValueAboveLimit) {
   OpenWriter(false, kSmallLimits);
-  EXPECT_TRUE(writer_->AddPut("k", std::string(33, 'v')).is_invalid_argument());
+  EXPECT_INVALID_ARGUMENT(writer_->AddPut("k", std::string(33, 'v')));
   EXPECT_EQ(Contents().size(), 0u);
 }
 
-// H2 (review, Appendix B): the reader returns every record the writer
-// accepted, with the engine's default limits.
+// The reader returns every record the writer accepted, with the default
+// limits of the engine. The lengths at the limits themselves are checked by
+// RecordAtTheLimitsIsWrittenAndRead.
 TEST_F(WalTest, ReaderReturnsEveryRecordTheWriterAccepted) {
   OpenWriter();
   const std::string big(kMaxValueSize + 1, 'v');
@@ -233,12 +237,12 @@ TEST_F(WalTest, ReaderReturnsEveryRecordTheWriterAccepted) {
 }
 
 // A refused record writes nothing and the writer stays usable (decision
-// in design doc 9.2; sabotage 23).
+// in design doc 9.2).
 TEST_F(WalTest, RefusedRecordIsNotSticky) {
   OpenWriter();
   ASSERT_OK(writer_->AddPut("before", "1"));
-  EXPECT_TRUE(writer_->AddRecord(RecordType::kDelete, "k", "value")
-                  .is_invalid_argument());
+  EXPECT_INVALID_ARGUMENT(
+      writer_->AddRecord(RecordType::kDelete, "k", "value"));
   ASSERT_OK(writer_->AddPut("after", "2"));
   const ReadResult read = ReadLog();
   ASSERT_EQ(read.records.size(), 2u);
@@ -248,8 +252,8 @@ TEST_F(WalTest, RefusedRecordIsNotSticky) {
 
 TEST_F(WalTest, WriterRejectsUnknownType) {
   OpenWriter();
-  EXPECT_TRUE(writer_->AddRecord(static_cast<RecordType>(7), "k", "v")
-                  .is_invalid_argument());
+  EXPECT_INVALID_ARGUMENT(
+      writer_->AddRecord(static_cast<RecordType>(7), "k", "v"));
   EXPECT_EQ(Contents().size(), 0u);
 }
 
@@ -273,12 +277,12 @@ TEST_F(WalTest, ChangedByteAnywhereInMiddleRecordIsCorruption) {
     const ReadResult read = ReadLog();
     ASSERT_EQ(read.records.size(), 1u) << "byte " << pos;
     EXPECT_EQ(read.records[0].key, "first");
-    EXPECT_TRUE(read.status.is_corruption()) << "byte " << pos << ": " << read.status;
+    EXPECT_CORRUPTION(read.status) << "byte " << pos << ": " << read.status;
     EXPECT_EQ(read.end, LogEnd::kCorruption);
   }
 }
 
-// H1 (review, Appendix B; bug 1): a damaged length before an intact record.
+// A damaged length before an intact record.
 TEST_F(WalTest, DamagedLengthBeforeIntactRecordIsCorruption) {
   OpenWriter();
   ASSERT_OK(writer_->AddPut("first", "value-1"));
@@ -293,7 +297,7 @@ TEST_F(WalTest, DamagedLengthBeforeIntactRecordIsCorruption) {
   const ReadResult read = ReadLog();
   ASSERT_EQ(read.records.size(), 1u);
   EXPECT_EQ(read.records[0].key, "first");
-  EXPECT_TRUE(read.status.is_corruption()) << read.status;
+  EXPECT_CORRUPTION(read.status);
   EXPECT_NE(read.end, LogEnd::kTornTail);
 }
 
@@ -313,13 +317,13 @@ class WalFieldTest : public WalTest {
     Overwrite(data);
     const ReadResult read = ReadLog(kSmallLimits);
     ASSERT_EQ(read.records.size(), 1u);
-    EXPECT_TRUE(read.status.is_corruption()) << read.status;
+    EXPECT_CORRUPTION(read.status);
     EXPECT_NE(read.status.message().find(message), std::string::npos)
         << read.status;
   }
 };
 
-// Sabotage 24: the CRCs are recomputed, so only the type check can reject.
+// The CRCs are recomputed, so only the type check can reject.
 TEST_F(WalFieldTest, DeleteWithValueIsCorruption) {
   const size_t second = WriteThree();
   std::string data = Contents();
@@ -367,19 +371,22 @@ TEST_F(WalTest, BadMagicIsCorruption) {
   Overwrite(data);
   const ReadResult read = ReadLog();
   EXPECT_TRUE(read.records.empty());
-  EXPECT_TRUE(read.status.is_corruption()) << read.status;
+  EXPECT_CORRUPTION(read.status);
 }
 
-TEST_F(WalTest, NewerFormatVersionIsNotSupported) {
+TEST_F(WalTest, OtherFormatVersionIsNotSupported) {
   OpenWriter();
   ASSERT_OK(writer_->AddPut("k", "v"));
   std::string data = Contents();
-  EncodeFixed32(data.data() + 4, 2);
-  Overwrite(data);
-  const ReadResult read = ReadLog();
-  EXPECT_TRUE(read.records.empty());
-  EXPECT_TRUE(read.status.is_not_supported()) << read.status;
-  EXPECT_EQ(read.end, LogEnd::kNotSupported);
+  for (const uint32_t version : {0, 2}) {
+    SCOPED_TRACE(version);
+    EncodeFixed32(data.data() + 4, version);
+    Overwrite(data);
+    const ReadResult read = ReadLog();
+    EXPECT_TRUE(read.records.empty());
+    EXPECT_NOT_SUPPORTED(read.status);
+    EXPECT_EQ(read.end, LogEnd::kNotSupported);
+  }
 }
 
 TEST_F(WalTest, ImplausibleLengthIsCorruptionNotAllocation) {
@@ -392,7 +399,7 @@ TEST_F(WalTest, ImplausibleLengthIsCorruptionNotAllocation) {
   Overwrite(data);
   const ReadResult read = ReadLog();
   EXPECT_TRUE(read.records.empty());
-  EXPECT_TRUE(read.status.is_corruption()) << read.status;
+  EXPECT_CORRUPTION(read.status);
   EXPECT_NE(read.status.message().find("exceeds limit"), std::string::npos);
 }
 
@@ -412,7 +419,7 @@ TEST_F(WalTest, ReaderStaysStoppedWhenRecordsAreAppended) {
   ASSERT_TRUE(reader.ReadRecord(&r));
   ASSERT_FALSE(reader.ReadRecord(&r));
   const Status first_status = reader.status();
-  ASSERT_TRUE(first_status.is_corruption());
+  ASSERT_CORRUPTION(first_status);
 
   std::unique_ptr<WritableFile> appender;
   ASSERT_OK(env_->NewAppendableFile(kLog, &appender));
@@ -481,7 +488,7 @@ TEST_F(WalTest, ZerosFollowedByDataAreCorruption) {
   Overwrite(Contents() + std::string(40, '\0') + "x");
   const ReadResult read = ReadLog();
   EXPECT_EQ(read.records.size(), 1u);
-  EXPECT_TRUE(read.status.is_corruption()) << read.status;
+  EXPECT_CORRUPTION(read.status);
 }
 
 // The reader checks a zero tail in 32 KiB chunks: data after full chunks of
@@ -492,7 +499,41 @@ TEST_F(WalTest, ZerosLongerThanAReadChunkFollowedByDataAreCorruption) {
   Overwrite(Contents() + std::string(wal::kHeaderSize + 64 * 1024, '\0') + "x");
   const ReadResult read = ReadLog();
   EXPECT_EQ(read.records.size(), 1u);
-  EXPECT_TRUE(read.status.is_corruption()) << read.status;
+  EXPECT_CORRUPTION(read.status);
+}
+
+// A power cut can leave a new log with its length but none of its bytes: that
+// is a log without records, not a damaged one.
+TEST_F(WalTest, LogOfZerosIsTornTail) {
+  for (const size_t size : {1, 7, 8, 9, 100, 32 * 1024, 70000}) {
+    Overwrite(std::string(size, '\0'));
+    const ReadResult read = ReadLog();
+    EXPECT_TRUE(read.records.empty()) << size;
+    EXPECT_OK(read.status) << size;
+    EXPECT_EQ(read.end, LogEnd::kTornTail) << size;
+    if (size >= wal::kFileHeaderSize) {
+      Overwrite(std::string(size, '\0') + "x");
+      EXPECT_CORRUPTION(ReadLog().status) << size;
+    }
+  }
+}
+
+TEST_F(WalTest, FailedReadInAZeroTailIsIOError) {
+  OpenWriter();
+  ASSERT_OK(writer_->AddPut("a", "1"));
+  Overwrite(Contents() + std::string(100 * 1024, '\0'));
+  test::FaultInjectionEnv fenv(env_.get());
+  uint64_t k = 1;
+  for (;; ++k) {
+    fenv.FailNthCall(k);
+    const ReadResult read = ReadLogFrom(&fenv);
+    if (!fenv.fault_injected()) {
+      EXPECT_EQ(read.end, LogEnd::kTornTail);
+      break;
+    }
+    EXPECT_IO_ERROR(read.status) << "call " << k;
+  }
+  EXPECT_GT(k, 6u);
 }
 
 // ------------------------------------------------ failed file calls
@@ -500,7 +541,8 @@ TEST_F(WalTest, ZerosLongerThanAReadChunkFollowedByDataAreCorruption) {
 TEST_F(WalTest, EveryFailedReadIsReportedAsIOError) {
   OpenWriter();
   for (int i = 0; i < 20; ++i) {
-    ASSERT_OK(writer_->AddPut("key" + std::to_string(i), std::string(i * 50, 'v')));
+    ASSERT_OK(
+        writer_->AddPut("key" + std::to_string(i), std::string(i * 50, 'v')));
   }
   test::FaultInjectionEnv fenv(env_.get());
   for (uint64_t k = 1;; ++k) {
@@ -511,7 +553,7 @@ TEST_F(WalTest, EveryFailedReadIsReportedAsIOError) {
       EXPECT_EQ(read.records.size(), 20u);
       break;
     }
-    EXPECT_TRUE(read.status.is_io_error()) << "call " << k << ": " << read.status;
+    EXPECT_IO_ERROR(read.status) << "call " << k << ": " << read.status;
     for (size_t i = 0; i < read.records.size(); ++i) {
       ASSERT_EQ(read.records[i].key, "key" + std::to_string(i));
     }
@@ -526,9 +568,9 @@ TEST_F(WalTest, DiskFullErrorIsSticky) {
   wal::Writer writer(file.get());
   ASSERT_OK(writer.AddPut("a", "1"));
   fenv.SetWriteBudget(5);  // the next record only half fits: disk full
-  EXPECT_TRUE(writer.AddPut("b", "2").is_io_error());
+  EXPECT_IO_ERROR(writer.AddPut("b", "2"));
   fenv.SetWriteBudget(-1);  // space is back, but the log tail is torn
-  EXPECT_TRUE(writer.AddPut("c", "3").is_io_error());
+  EXPECT_IO_ERROR(writer.AddPut("c", "3"));
 
   const ReadResult read = ReadLog();
   EXPECT_OK(read.status);
@@ -543,9 +585,9 @@ TEST_F(WalTest, FailedFlushIsSticky) {
   ASSERT_OK(fenv.NewWritableFile(kLog, &file));
   wal::Writer writer(file.get(), /*sync_each_record=*/false);
   fenv.SetFailing(test::FaultOp::kFlush, true);
-  EXPECT_TRUE(writer.AddPut("a", "1").is_io_error());
+  EXPECT_IO_ERROR(writer.AddPut("a", "1"));
   fenv.SetFailing(test::FaultOp::kFlush, false);
-  EXPECT_TRUE(writer.AddPut("b", "2").is_io_error());
+  EXPECT_IO_ERROR(writer.AddPut("b", "2"));
 }
 
 TEST_F(WalTest, FailedSyncOfSyncedWriterIsSticky) {
@@ -554,9 +596,9 @@ TEST_F(WalTest, FailedSyncOfSyncedWriterIsSticky) {
   ASSERT_OK(fenv.NewWritableFile(kLog, &file));
   wal::Writer writer(file.get(), /*sync_each_record=*/true);
   fenv.SetFailSync(true);
-  EXPECT_TRUE(writer.AddPut("a", "1").is_io_error());
+  EXPECT_IO_ERROR(writer.AddPut("a", "1"));
   fenv.SetFailSync(false);
-  EXPECT_TRUE(writer.AddPut("b", "2").is_io_error());
+  EXPECT_IO_ERROR(writer.AddPut("b", "2"));
 }
 
 TEST_F(WalTest, FailedWriterSyncIsSticky) {
@@ -566,10 +608,10 @@ TEST_F(WalTest, FailedWriterSyncIsSticky) {
   wal::Writer writer(file.get());
   ASSERT_OK(writer.AddPut("a", "1"));
   fenv.SetFailSync(true);
-  EXPECT_TRUE(writer.Sync().is_io_error());
+  EXPECT_IO_ERROR(writer.Sync());
   fenv.SetFailSync(false);
-  EXPECT_TRUE(writer.AddPut("b", "2").is_io_error());
-  EXPECT_TRUE(writer.Sync().is_io_error());
+  EXPECT_IO_ERROR(writer.AddPut("b", "2"));
+  EXPECT_IO_ERROR(writer.Sync());
 }
 
 TEST_F(WalTest, SyncedWriterSyncsEveryRecord) {
@@ -606,7 +648,8 @@ TEST(WalRecordTypeTest, MapsToTheEntryTypeOfTheSameByte) {
   EXPECT_EQ(wal::ToValueType(RecordType::kDelete), kTypeDeletion);
   // The WAL and the MemTable use the same byte for each type (9.2).
   EXPECT_EQ(static_cast<int>(RecordType::kPut), static_cast<int>(kTypeValue));
-  EXPECT_EQ(static_cast<int>(RecordType::kDelete), static_cast<int>(kTypeDeletion));
+  EXPECT_EQ(static_cast<int>(RecordType::kDelete),
+            static_cast<int>(kTypeDeletion));
 }
 
 // --------------------------------------------- F-02 with its oracle
@@ -637,8 +680,8 @@ class WalRandomDamageTest : public WalTest {
     if (pos < wal::kFileHeaderSize) {
       return -1;
     }
-    return static_cast<int>(
-        std::upper_bound(ends_.begin(), ends_.end(), pos) - ends_.begin());
+    return static_cast<int>(std::upper_bound(ends_.begin(), ends_.end(), pos) -
+                            ends_.begin());
   }
 
   void ExpectPrefix(const ReadResult& read, size_t n) {
@@ -674,9 +717,9 @@ TEST_F(WalRandomDamageTest, ChangedBytesAreCorruptionAfterExactPrefix) {
                  std::to_string(first));
     ExpectPrefix(read, record < 0 ? 0 : static_cast<size_t>(record));
     if (first >= 4 && first < wal::kFileHeaderSize) {
-      EXPECT_TRUE(read.status.is_not_supported()) << read.status;
+      EXPECT_NOT_SUPPORTED(read.status);
     } else {
-      EXPECT_TRUE(read.status.is_corruption()) << read.status;
+      EXPECT_CORRUPTION(read.status);
     }
   }
 }
@@ -694,9 +737,8 @@ TEST_F(WalRandomDamageTest, CutsAreTornTailsAfterEveryCompleteRecord) {
     SCOPED_TRACE("cut at " + std::to_string(cut));
     ExpectPrefix(read, complete);
     EXPECT_OK(read.status);
-    const bool boundary =
-        cut == 0 || cut == wal::kFileHeaderSize ||
-        std::binary_search(ends_.begin(), ends_.end(), cut);
+    const bool boundary = cut == 0 || cut == wal::kFileHeaderSize ||
+                          std::binary_search(ends_.begin(), ends_.end(), cut);
     EXPECT_EQ(read.end, boundary ? LogEnd::kClean : LogEnd::kTornTail);
   }
 }

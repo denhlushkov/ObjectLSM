@@ -1,13 +1,14 @@
 // Tests for the MemTable (design doc, 2.1.2).
+#include "memtable/memtable.h"
+
+#include <gtest/gtest.h>
+
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include <gtest/gtest.h>
-
-#include "db/dbformat.h"
-#include "memtable/memtable.h"
+#include "format/dbformat.h"
 #include "test_util.h"
 
 namespace lsm {
@@ -36,8 +37,7 @@ const Answer kNotPresent{LookupResult::kNotPresent, ""};
 
 class MemTableTest : public ::testing::Test {
  protected:
-  MemTableTest()
-      : icmp_(BytewiseComparator()), mem_(MemTable::Create(icmp_)) {}
+  MemTableTest() : icmp_(BytewiseComparator()), mem_(MemTable::Create(icmp_)) {}
 
   Answer Get(std::string_view key, SequenceNumber seq = kMaxSequenceNumber) {
     std::string value;
@@ -50,7 +50,9 @@ class MemTableTest : public ::testing::Test {
 };
 
 TEST_F(MemTableTest, PutThenGetFindsTheValue) {
+  EXPECT_TRUE(mem_->Empty());
   ASSERT_OK(mem_->Put(1, "apple", "red"));
+  EXPECT_FALSE(mem_->Empty());
   ASSERT_OK(mem_->Put(2, "banana", "yellow"));
   EXPECT_EQ(Get("apple"), Found("red"));
   EXPECT_EQ(Get("banana"), Found("yellow"));
@@ -71,7 +73,7 @@ TEST_F(MemTableTest, EmptyKeyAndValueAreSupported) {
   EXPECT_EQ(Get("k"), Found(""));
 }
 
-// Entry lengths around the one-byte varint boundary (sabotage 20).
+// Entry lengths around the one-byte varint boundary.
 TEST_F(MemTableTest, LongKeysAndValuesRoundTrip) {
   SequenceNumber seq = 1;
   for (size_t len : test::LengthsAroundVarintBoundary()) {
@@ -224,6 +226,19 @@ TEST_F(MemTableTest, MemoryUsageDrivesFlushPolicy) {
   EXPECT_GE(mem_->ApproximateMemoryUsage(), kWriteBuffer);
 }
 
+// The smallest write buffer holds several entries: it is compared with the
+// memory of the entries, not with the 4 KiB block that the arena allocates.
+TEST_F(MemTableTest, SmallestWriteBufferHoldsSeveralEntries) {
+  EXPECT_FALSE(mem_->ShouldFlush(kMinWriteBufferSize));
+  SequenceNumber seq = 0;
+  while (!mem_->ShouldFlush(kMinWriteBufferSize)) {
+    ++seq;
+    ASSERT_OK(mem_->Put(seq, test::NumberKey(seq), "value"));
+  }
+  EXPECT_GE(seq, 5u);
+  EXPECT_LE(seq, 50u);
+}
+
 TEST_F(MemTableTest, FlushIsDueExactlyAtTheWriteBufferSize) {
   ASSERT_OK(mem_->Put(1, "k", "v"));
   const size_t usage = mem_->ApproximateMemoryUsage();
@@ -237,14 +252,14 @@ TEST_F(MemTableTest, ImmutableTableRejectsWrites) {
   ASSERT_OK(mem_->Put(1, "k", "v"));
   mem_->MarkImmutable();
   EXPECT_TRUE(mem_->IsImmutable());
-  EXPECT_TRUE(mem_->Put(2, "k2", "v2").is_invalid_argument());
+  EXPECT_INVALID_ARGUMENT(mem_->Put(2, "k2", "v2"));
   EXPECT_EQ(Get("k"), Found("v"));  // reads still work
   EXPECT_EQ(Get("k2"), kNotPresent);
 }
 
 TEST_F(MemTableTest, DuplicateEntryIsRejected) {
   ASSERT_OK(mem_->Put(5, "k", "first"));
-  EXPECT_TRUE(mem_->Put(5, "k", "second").is_invalid_argument());
+  EXPECT_INVALID_ARGUMENT(mem_->Put(5, "k", "second"));
   EXPECT_EQ(Get("k"), Found("first"));
   EXPECT_EQ(mem_->NumEntries(), 1u);
 }
@@ -257,17 +272,16 @@ TEST_F(MemTableTest, SameSequenceWithOtherTypeIsAccepted) {
 }
 
 TEST_F(MemTableTest, UnknownTypeIsRejected) {
-  EXPECT_TRUE(
-      mem_->Add(1, static_cast<ValueType>(7), "k", "v").is_invalid_argument());
+  EXPECT_INVALID_ARGUMENT(mem_->Add(1, static_cast<ValueType>(7), "k", "v"));
   EXPECT_TRUE(mem_->Empty());
 }
 
 TEST_F(MemTableTest, DeletionWithValueIsRejected) {
-  EXPECT_TRUE(mem_->Add(1, kTypeDeletion, "k", "v").is_invalid_argument());
+  EXPECT_INVALID_ARGUMENT(mem_->Add(1, kTypeDeletion, "k", "v"));
 }
 
 TEST_F(MemTableTest, SequenceZeroIsRejected) {
-  EXPECT_TRUE(mem_->Put(0, "k", "v").is_invalid_argument());
+  EXPECT_INVALID_ARGUMENT(mem_->Put(0, "k", "v"));
 }
 
 TEST_F(MemTableTest, LargestSequenceIsAcceptedAndReadBack) {
@@ -281,18 +295,17 @@ TEST_F(MemTableTest, LargestSequenceIsAcceptedAndReadBack) {
 }
 
 TEST_F(MemTableTest, SequenceAbove56BitsIsRejected) {
-  EXPECT_TRUE(mem_->Put(kMaxSequenceNumber + 1, "k", "v").is_invalid_argument());
+  EXPECT_INVALID_ARGUMENT(mem_->Put(kMaxSequenceNumber + 1, "k", "v"));
 }
 
 TEST_F(MemTableTest, KeyAtLimitIsAcceptedAboveIsRejected) {
   ASSERT_OK(mem_->Put(1, std::string(kMaxKeySize, 'k'), "v"));
-  EXPECT_TRUE(
-      mem_->Put(2, std::string(kMaxKeySize + 1, 'k'), "v").is_invalid_argument());
+  EXPECT_INVALID_ARGUMENT(mem_->Put(2, std::string(kMaxKeySize + 1, 'k'), "v"));
 }
 
 TEST_F(MemTableTest, OversizedValueAloneIsRejected) {
   const std::string huge(kMaxValueSize + 1, 'v');
-  EXPECT_TRUE(mem_->Put(1, "k", huge).is_invalid_argument());
+  EXPECT_INVALID_ARGUMENT(mem_->Put(1, "k", huge));
   EXPECT_TRUE(mem_->Empty());
 }
 

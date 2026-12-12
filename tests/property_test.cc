@@ -1,20 +1,19 @@
 // Property-based tests with RapidCheck (design doc, level L2).
 //
-// Generators. RapidCheck grows a size parameter from 0 to 100 during a run,
-// and gen::inRange draws from only the first (size / 100) part of its range.
-// Parameters that must take values from their whole range from the first
-// case on are drawn with Full(), which resizes the generator to the full
-// size (it still shrinks towards the minimum). Keys come from a small
-// alphabet ({a, b}, length 0..4) so that keys are often prefixes and
-// suffixes of each other, and one value in eight has a length around the
-// one-byte varint boundary or is long.
+// The generators are in generators.h; the properties of the whole engine are
+// in engine_property_test.cc.
 //
 // Replay a failure with RC_PARAMS="seed=<seed>" (the seed is printed in the
 // failure message); a counterexample is then kept as a unit test.
+#include <gtest/gtest.h>
+#include <rapidcheck.h>
+#include <rapidcheck/gtest.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -22,15 +21,11 @@
 #include <string>
 #include <vector>
 
-#include <gtest/gtest.h>
-#include <rapidcheck.h>
-#include <rapidcheck/gtest.h>
-
 #include "cache/lru_cache.h"
-#include "db/dbformat.h"
 #include "db/version_set.h"
 #include "filter/bloom_filter.h"
-#include "lsm/db.h"
+#include "format/dbformat.h"
+#include "generators.h"
 #include "memtable/memtable.h"
 #include "sstable/block.h"
 #include "sstable/block_builder.h"
@@ -47,72 +42,14 @@
 namespace lsm {
 namespace {
 
-using test::KVMap;
-
-// One put or delete. Keys come from the small alphabet.
-struct Op {
-  bool is_delete = false;
-  std::string key;
-  std::string value;
-};
-
-template <typename T>
-rc::Gen<T> Full(rc::Gen<T> g) {
-  return rc::gen::resize(100, std::move(g));
-}
-
-const std::vector<std::string>& AlphabetKeys() {
-  static const std::vector<std::string> keys = test::SmallAlphabetKeys(4);
-  return keys;
-}
-
-rc::Gen<std::string> AlphabetKey() { return rc::gen::elementOf(AlphabetKeys()); }
-
-// Arbitrary bytes of one of the lengths around the varint boundary.
-rc::Gen<std::string> BoundaryLengthString() {
-  return rc::gen::mapcat(
-      rc::gen::elementOf(test::LengthsAroundVarintBoundary()), [](size_t n) {
-        return rc::gen::container<std::string>(n, rc::gen::arbitrary<char>());
-      });
-}
-
-rc::Gen<std::string> Value() {
-  return rc::gen::weightedOneOf<std::string>(
-      {{7, rc::gen::arbitrary<std::string>()}, {1, BoundaryLengthString()}});
-}
-
-// Keys of every shape: small alphabet, arbitrary bytes, long shared prefixes.
-rc::Gen<std::string> AnyKey() {
-  return rc::gen::weightedOneOf<std::string>(
-      {{3, AlphabetKey()},
-       {2, rc::gen::arbitrary<std::string>()},
-       {1, rc::gen::map(rc::gen::inRange(0, 1000), [](int i) {
-          return test::KeysWithLongSharedPrefixes(i + 1).back();
-        })}});
-}
-
-rc::Gen<KVMap> AnyMap() {
-  return rc::gen::container<KVMap>(AnyKey(), Value());
-}
-
-}  // namespace
-}  // namespace lsm
-
-namespace rc {
-template <>
-struct Arbitrary<lsm::Op> {
-  static Gen<lsm::Op> arbitrary() {
-    return gen::build<lsm::Op>(
-        // Deletes are 1 in 4 operations.
-        gen::set(&lsm::Op::is_delete, gen::element(true, false, false, false)),
-        gen::set(&lsm::Op::key, lsm::AlphabetKey()),
-        gen::set(&lsm::Op::value, lsm::Value()));
-  }
-};
-}  // namespace rc
-
-namespace lsm {
-namespace {
+using test::AlphabetKeys;
+using test::AnyKey;
+using test::AnyMap;
+using test::BoundaryLengthString;
+using test::Full;
+using test::Op;
+using test::Value;
+using KVMap = std::map<std::string, std::string>;
 
 // Versions of each key in a history of ops with sequence numbers 1, 2, ...
 class VersionModel {
@@ -266,7 +203,7 @@ RC_GTEST_PROP(ComparatorProperty, InternalKeyOrderIsTheTupleOrder, ()) {
 // ------------------------------------------------------------------- block
 
 void CheckBlockMatches(const KVMap& entries, int restart_interval) {
-  BlockBuilder builder(restart_interval, BytewiseComparator());
+  BlockBuilder builder(restart_interval);
   for (const auto& [k, v] : entries) {
     builder.Add(k, v);
   }
@@ -365,9 +302,9 @@ std::string_view BlockAt(const std::string& file, const BlockHandle& h) {
   return contents;
 }
 
-// PP3: the configured restart interval, checked on the raw blocks of a
+// The configured restart interval, checked on the raw blocks of a
 // table: data blocks with interval r, the index block with r = 1.
-RC_GTEST_PROP(TableProperty, PP3_RestartIntervalOnRawBlocks, ()) {
+RC_GTEST_PROP(TableProperty, RestartIntervalOnRawBlocks, ()) {
   const KVMap data = *rc::gen::nonEmpty(AnyMap());
   const int r = *Full(rc::gen::inRange(1, 33));
   auto env = NewMemEnv();
@@ -399,9 +336,9 @@ RC_GTEST_PROP(TableProperty, PP3_RestartIntervalOnRawBlocks, ()) {
 
 // ---------------------------------------------------------------- memtable
 
-// P-02: a lookup returns the last operation on the key: its value, or
+// A lookup returns the last operation on the key: its value, or
 // kDeleted after a delete (and kNotPresent for a key never written).
-RC_GTEST_PROP(MemTableProperty, P02_ReadAfterDelete,
+RC_GTEST_PROP(MemTableProperty, LookupReturnsTheLastOperation,
               (const std::vector<Op>& ops)) {
   InternalKeyComparator icmp(BytewiseComparator());
   auto mem = FillMemTable(icmp, ops);
@@ -409,7 +346,8 @@ RC_GTEST_PROP(MemTableProperty, P02_ReadAfterDelete,
   for (const auto& key : AlphabetKeys()) {
     std::string expected, value;
     const LookupResult want = model.Get(key, kMaxSequenceNumber, &expected);
-    const LookupResult got = mem->Get(LookupKey(key, kMaxSequenceNumber), &value);
+    const LookupResult got =
+        mem->Get(LookupKey(key, kMaxSequenceNumber), &value);
     RC_ASSERT(got == want);
     if (want == LookupResult::kFound) {
       RC_ASSERT(value == expected);
@@ -417,9 +355,9 @@ RC_GTEST_PROP(MemTableProperty, P02_ReadAfterDelete,
   }
 }
 
-// P-03: iteration yields strictly increasing keys, and the table flushed
+// Iteration yields strictly increasing keys, and the table flushed
 // from a MemTable holds exactly the MemTable's entries.
-RC_GTEST_PROP(IteratorProperty, P03_StrictlyIncreasingKeys,
+RC_GTEST_PROP(IteratorProperty, StrictlyIncreasingKeysInMemTableAndTable,
               (const std::vector<Op>& ops)) {
   InternalKeyComparator icmp(BytewiseComparator());
   auto mem = FillMemTable(icmp, ops);
@@ -440,10 +378,10 @@ RC_GTEST_PROP(IteratorProperty, P03_StrictlyIncreasingKeys,
 
 // ------------------------------------------------------------------- table
 
-// PP1: a lookup of any key at any snapshot s in a flushed table returns the
+// A lookup of any key at any snapshot s in a flushed table returns the
 // newest version of the key with a sequence at most s (value or tombstone),
 // or nothing if there is none.
-RC_GTEST_PROP(TableProperty, PP1_LookupAtEverySnapshotMatchesVersionModel,
+RC_GTEST_PROP(TableProperty, LookupAtEverySnapshotMatchesTheVersionModel,
               (const std::vector<Op>& ops)) {
   InternalKeyComparator icmp(BytewiseComparator());
   auto mem = FillMemTable(icmp, ops);
@@ -501,9 +439,9 @@ RC_GTEST_PROP(TableProperty, BuildReadRoundTrip, ()) {
   RC_ASSERT(s.ok());
 }
 
-// PP2: two tables with the same block layout but different bytes, on one
+// Two tables with the same block layout but different bytes, on one
 // small shared cache, each return their own data in any interleaving.
-RC_GTEST_PROP(TableProperty, PP2_TwoTablesOnOneCacheReturnTheirOwnData, ()) {
+RC_GTEST_PROP(TableProperty, TwoTablesOnOneCacheReturnTheirOwnData, ()) {
   const auto keys =
       *rc::gen::nonEmpty(rc::gen::container<std::set<std::string>>(AnyKey()));
   KVMap a, b;
@@ -629,7 +567,8 @@ RC_GTEST_PROP(WalProperty, WriteReadRoundTrip, ()) {
 // field of the file header). Intact records after the damage are never
 // reported as a clean end.
 RC_GTEST_PROP(WalProperty, ChangedByteGivesPrefixAndCorruption, ()) {
-  const auto ops = *rc::gen::nonEmpty(rc::gen::container<std::vector<Op>>(BinaryOp()));
+  const auto ops =
+      *rc::gen::nonEmpty(rc::gen::container<std::vector<Op>>(BinaryOp()));
   std::vector<size_t> ends;
   std::string contents = WriteLog(ops, &ends);
   const size_t pos = *Full(rc::gen::inRange<size_t>(0, contents.size()));
@@ -640,7 +579,8 @@ RC_GTEST_PROP(WalProperty, ChangedByteGivesPrefixAndCorruption, ()) {
     ++damaged;
   }
   const LogRead read = ReadLog(contents);
-  RC_ASSERT(SameRecords(read.records, ops, pos < wal::kFileHeaderSize ? 0 : damaged));
+  RC_ASSERT(
+      SameRecords(read.records, ops, pos < wal::kFileHeaderSize ? 0 : damaged));
   if (pos >= 4 && pos < wal::kFileHeaderSize) {
     RC_ASSERT(read.status.is_not_supported());
   } else {
@@ -660,9 +600,11 @@ RC_GTEST_PROP(WalProperty, CutGivesCompletePrefix, ()) {
       std::upper_bound(ends.begin(), ends.end(), cut) - ends.begin());
   RC_ASSERT(SameRecords(read.records, ops, complete));
   RC_ASSERT(read.status.ok());
-  const bool at_boundary = cut == 0 || cut == wal::kFileHeaderSize ||
-                           std::find(ends.begin(), ends.end(), cut) != ends.end();
-  RC_ASSERT(read.end == (at_boundary ? wal::LogEnd::kClean : wal::LogEnd::kTornTail));
+  const bool at_boundary =
+      cut == 0 || cut == wal::kFileHeaderSize ||
+      std::find(ends.begin(), ends.end(), cut) != ends.end();
+  RC_ASSERT(read.end ==
+            (at_boundary ? wal::LogEnd::kClean : wal::LogEnd::kTornTail));
 }
 
 // ------------------------------------------------------- filter and cache
@@ -674,7 +616,8 @@ RC_GTEST_PROP(BloomProperty, NoFalseNegatives,
   auto policy = BloomFilterPolicy::Create(bits);
   RC_ASSERT(policy.has_value());
   FilterBlockBuilder builder(*policy);
-  std::vector<std::string> keys = *rc::gen::container<std::vector<std::string>>(AnyKey());
+  std::vector<std::string> keys =
+      *rc::gen::container<std::vector<std::string>>(AnyKey());
   keys.insert(keys.end(), extra.begin(), extra.end());
   for (const auto& k : keys) {
     builder.AddKey(k);
@@ -706,7 +649,7 @@ RC_GTEST_PROP(LRUCacheProperty, BoundedUsageAndRecentEntryPresent,
     }
     if (charge <= smallest_shard) {
       auto v = cache.LookupAs<int>(k);
-      RC_ASSERT(v != nullptr);
+      RC_ASSERT(static_cast<bool>(v));  // != nullptr would print *v
       RC_ASSERT(*v == static_cast<int>(key));
     }
   }
@@ -714,20 +657,25 @@ RC_GTEST_PROP(LRUCacheProperty, BoundedUsageAndRecentEntryPresent,
 
 // --------------------------------------------------------------------- Env
 
-// Random sequences of file operations on existing and missing names give
-// the same status codes and contents on MemEnv and on the real file system.
+// Random sequences of file operations give the same status codes and contents
+// on MemEnv and on the real file system. Any name can be a file, a directory
+// or nothing at the time, and the parent of "a/x" a directory or a file.
 struct EnvOp {
   int kind;  // see RunEnvOp
   int name;
   int other;
   std::string data;
 };
+constexpr const char* kEnvNames[] = {".", "a", "b", "a/x", "a/x/z", "b/y"};
+constexpr int kNumEnvNames = static_cast<int>(std::size(kEnvNames));
+constexpr int kNumEnvOps = 12;
 
 std::string RunEnvOp(Env* env, const std::string& dir, const EnvOp& op) {
-  static const char* const kNames[] = {"a", "b", "c", "missing_dir/x"};
-  const std::string path = dir + "/" + kNames[op.name];
-  const std::string other = dir + "/" + kNames[op.other];
-  auto code = [](const Status& s) { return std::string(StatusCodeName(s.code())); };
+  const std::string path = dir + "/" + kEnvNames[op.name];
+  const std::string other = dir + "/" + kEnvNames[op.other];
+  auto code = [](const Status& s) {
+    return std::string(StatusCodeName(s.code()));
+  };
   switch (op.kind) {
     case 0:
       return "write " + code(WriteStringToFile(env, op.data, path, false));
@@ -751,9 +699,6 @@ std::string RunEnvOp(Env* env, const std::string& dir, const EnvOp& op) {
     case 3:
       return "remove " + code(env->RemoveFile(path));
     case 4:
-      if (path == other) {
-        return "skip";
-      }
       return "rename " + code(env->RenameFile(path, other));
     case 5: {
       uint64_t size = 0;
@@ -762,9 +707,20 @@ std::string RunEnvOp(Env* env, const std::string& dir, const EnvOp& op) {
     }
     case 6:
       return std::string("exists ") + (env->FileExists(path) ? "1" : "0");
+    case 7:
+    case 8:  // twice: nothing else works without directories
+      return "create dir " + code(env->CreateDir(path));
+    case 9:
+      return "sync dir " + code(env->SyncDir(path));
+    case 10: {
+      std::unique_ptr<FileLock> lock, second;
+      const Status s = env->LockFile(path, &lock);
+      return "lock " + code(s) + " " +
+             (s.ok() ? code(env->LockFile(path, &second)) : "");
+    }
     default: {
       std::vector<std::string> names;
-      const Status s = env->GetChildren(dir, &names);
+      const Status s = env->GetChildren(path, &names);
       std::sort(names.begin(), names.end());
       std::string out = "children " + code(s);
       for (const auto& n : names) {
@@ -776,19 +732,20 @@ std::string RunEnvOp(Env* env, const std::string& dir, const EnvOp& op) {
 }
 
 RC_GTEST_PROP(EnvProperty, MemEnvBehavesLikeTheFileSystem, ()) {
-  const auto ops = *rc::gen::container<std::vector<EnvOp>>(rc::gen::build<EnvOp>(
-      rc::gen::set(&EnvOp::kind, rc::gen::inRange(0, 8)),
-      rc::gen::set(&EnvOp::name, rc::gen::inRange(0, 4)),
-      rc::gen::set(&EnvOp::other, rc::gen::inRange(0, 4)),
-      rc::gen::set(&EnvOp::data, rc::gen::arbitrary<std::string>())));
+  const auto ops =
+      *rc::gen::container<std::vector<EnvOp>>(rc::gen::build<EnvOp>(
+          rc::gen::set(&EnvOp::kind, Full(rc::gen::inRange(0, kNumEnvOps))),
+          rc::gen::set(&EnvOp::name, Full(rc::gen::inRange(0, kNumEnvNames))),
+          rc::gen::set(&EnvOp::other, Full(rc::gen::inRange(0, kNumEnvNames))),
+          rc::gen::set(&EnvOp::data, rc::gen::arbitrary<std::string>())));
 
   static std::atomic<int> counter{0};
-  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-  const std::string real_dir =
-      (std::filesystem::temp_directory_path() /
-       ("lsm_env_prop_" + std::to_string(stamp) + "_" +
-        std::to_string(counter.fetch_add(1))))
-          .generic_string();
+  const auto stamp =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const std::string real_dir = (std::filesystem::temp_directory_path() /
+                                ("lsm_env_prop_" + std::to_string(stamp) + "_" +
+                                 std::to_string(counter.fetch_add(1))))
+                                   .generic_string();
   struct Cleanup {
     std::string dir;
     ~Cleanup() {
@@ -801,73 +758,19 @@ RC_GTEST_PROP(EnvProperty, MemEnvBehavesLikeTheFileSystem, ()) {
   Env* real = Env::Default();
   RC_ASSERT(mem->CreateDir("/mem/dir").ok());
   RC_ASSERT(real->CreateDir(real_dir).ok());
+  std::string history;
   for (const EnvOp& op : ops) {
     const std::string want = RunEnvOp(real, real_dir, op);
     const std::string got = RunEnvOp(mem.get(), "/mem/dir", op);
-    RC_ASSERT(got == want);
-  }
-}
-
-// ------------------------------------------------------------------ engine
-
-KVMap ScanAll(StorageEngine* db) {
-  KVMap out;
-  auto it = db->NewIterator();
-  for (it->SeekToFirst(); it->Valid(); it->Next()) {
-    out.emplace(std::string(it->key()), std::string(it->value()));
-  }
-  RC_ASSERT(it->status().ok());
-  return out;
-}
-
-// P-04: compaction does not change what a scan returns; and the engine
-// agrees with a std::map model before and after it.
-RC_GTEST_PROP(EngineProperty, P04_ScanIsTheSameAfterCompaction,
-              (const std::vector<Op>& ops)) {
-  auto env = NewMemEnv();
-  Options options;
-  options.env = env.get();
-  options.write_buffer_size = 1024;
-  options.block_size = *Full(rc::gen::inRange<size_t>(16, 512));
-  options.level0_compaction_trigger = 1000;  // compact only when asked
-  options.level0_stop_writes_trigger = 1001;
-  options.target_file_size = *Full(rc::gen::inRange<size_t>(64, 4096));
-  const int flush_every = *Full(rc::gen::inRange(1, 30));
-  std::unique_ptr<StorageEngine> db;
-  RC_ASSERT(StorageEngine::Open("/db", options, &db).ok());
-
-  KVMap model;
-  for (size_t i = 0; i < ops.size(); ++i) {
-    const Op& op = ops[i];
-    if (op.is_delete) {
-      RC_ASSERT(db->Delete(op.key).ok());
-      model.erase(op.key);
-    } else {
-      RC_ASSERT(db->Put(op.key, op.value).ok());
-      model[op.key] = op.value;
-    }
-    if ((i + 1) % static_cast<size_t>(flush_every) == 0) {
-      RC_ASSERT(db->FlushMemTable().ok());
+    history += std::string(kEnvNames[op.name]) + ": " + want + "\n";
+    if (got != want) {
+      RC_FAIL(history + "but MemEnv: " + got);
     }
   }
-  const KVMap before = ScanAll(db.get());
-  RC_ASSERT(before == model);
-  RC_ASSERT(db->CompactAll().ok());
-  RC_ASSERT(db->GetStats().level0_files == 0u);
-  RC_ASSERT(db->CheckInvariants().ok());
-  RC_ASSERT(ScanAll(db.get()) == before);
-  for (const auto& key : AlphabetKeys()) {
-    std::string value;
-    const Status s = db->Get(key, &value);
-    const auto it = model.find(key);
-    if (it == model.end()) {
-      RC_ASSERT(s.is_not_found());
-    } else {
-      RC_ASSERT(s.ok());
-      RC_ASSERT(value == it->second);
-    }
-  }
-  RC_ASSERT(db->Close().ok());
+  RC_CLASSIFY(history.find("a/x: write kOk") != std::string::npos,
+              "file in a directory");
+  RC_CLASSIFY(history.find("kIOError") != std::string::npos,
+              "some call fails with kIOError");
 }
 
 }  // namespace

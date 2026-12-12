@@ -2,6 +2,8 @@
 // tests.
 #pragma once
 
+#include <gtest/gtest.h>
+
 #include <algorithm>
 #include <map>
 #include <memory>
@@ -9,11 +11,9 @@
 #include <string>
 #include <vector>
 
-#include <gtest/gtest.h>
-
 #include "cache/lru_cache.h"
 #include "db/builder.h"
-#include "db/dbformat.h"
+#include "format/dbformat.h"
 #include "lsm/env.h"
 #include "sstable/format.h"
 #include "sstable/table.h"
@@ -79,17 +79,23 @@ inline KVMap NumberedData(int n, size_t value_size = 100) {
   KVMap data;
   Random rnd(static_cast<uint64_t>(n) + 1);
   for (int i = 0; i < n; ++i) {
-    data[NumberKey(static_cast<uint64_t>(i) * 3)] = RandomString(&rnd, value_size);
+    data[NumberKey(static_cast<uint64_t>(i) * 3)] =
+        RandomString(&rnd, value_size);
   }
   return data;
 }
 
-// Scans a whole table; returns the entries and the final status.
+// Scans a whole table of plain keys; returns the entries and the final
+// status. Fails unless the keys strictly increase: the map alone would hide
+// a wrong order or a repeated entry.
 inline KVMap ScanTable(const Table& table, Status* status) {
   KVMap out;
   auto it = table.NewIterator();
   for (it->SeekToFirst(); it->Valid(); it->Next()) {
-    out.emplace(std::string(it->key()), std::string(it->value()));
+    if (!out.empty()) {
+      EXPECT_LT(out.rbegin()->first, it->key());
+    }
+    out.insert_or_assign(std::string(it->key()), std::string(it->value()));
   }
   *status = it->status();
   return out;
@@ -97,8 +103,8 @@ inline KVMap ScanTable(const Table& table, Status* status) {
 
 inline Footer ReadFooter(const std::string& contents) {
   Footer footer;
-  EXPECT_OK(footer.DecodeFrom(
-      std::string_view(contents).substr(contents.size() - Footer::kEncodedLength)));
+  EXPECT_OK(footer.DecodeFrom(std::string_view(contents).substr(
+      contents.size() - Footer::kEncodedLength)));
   return footer;
 }
 

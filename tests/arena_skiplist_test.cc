@@ -1,13 +1,13 @@
 // Tests for the Arena and the SkipList (design doc, U-01 and section 4.2.2).
+#include <gtest/gtest.h>
+
 #include <atomic>
 #include <cmath>
-#include <latch>
 #include <cstdint>
+#include <latch>
 #include <set>
 #include <thread>
 #include <vector>
-
-#include <gtest/gtest.h>
 
 #include "memtable/skiplist.h"
 #include "test_util.h"
@@ -88,6 +88,25 @@ TEST(ArenaTest, AllocationsFillTheCurrentBlock) {
   }
   aligned.AllocateAligned(Arena::kBlockSize - 100 * 16);
   EXPECT_EQ(aligned.MemoryUsage(), one_block);
+}
+
+// BytesUsed leaves out the free rest of the current block, MemoryUsage does
+// not; both count the padding and the pointer to each block.
+TEST(ArenaTest, BytesUsedGrowsWithEveryAllocation) {
+  constexpr size_t kPerBlock = sizeof(char*);
+  Arena arena;
+  EXPECT_EQ(arena.BytesUsed(), 0u);
+  arena.Allocate(100);
+  EXPECT_EQ(arena.BytesUsed(), kPerBlock + 100);
+  EXPECT_EQ(arena.MemoryUsage(), kPerBlock + Arena::kBlockSize);
+  arena.Allocate(7);
+  EXPECT_EQ(arena.BytesUsed(), kPerBlock + 107);
+  arena.AllocateAligned(16);  // 107 is rounded up to 112
+  EXPECT_EQ(arena.BytesUsed(), kPerBlock + 128);
+  arena.Allocate(Arena::kBlockSize);  // gets a block of its own
+  EXPECT_EQ(arena.BytesUsed(), 2 * kPerBlock + 128 + Arena::kBlockSize);
+  arena.Allocate(Arena::kBlockSize - 128);  // fills the first block
+  EXPECT_EQ(arena.BytesUsed(), arena.MemoryUsage());
 }
 
 // --------------------------------------------------------------- SkipList

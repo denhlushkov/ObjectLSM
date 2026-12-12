@@ -3,13 +3,13 @@
 // covers). The fault-injecting file systems are in fault_env.h.
 #pragma once
 
+#include <gtest/gtest.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
-
-#include <gtest/gtest.h>
 
 #include "lsm/comparator.h"
 #include "lsm/env.h"
@@ -24,13 +24,38 @@ inline ::testing::AssertionResult StatusIsOk(const char* expr_text,
   if (s.ok()) {
     return ::testing::AssertionSuccess();
   }
-  return ::testing::AssertionFailure() << expr_text << " returned "
-                                       << s.to_string();
+  return ::testing::AssertionFailure()
+         << expr_text << " returned " << s.to_string();
 }
 
 // Status assertions; more context can be streamed: ASSERT_OK(s) << "k=" << k.
 #define ASSERT_OK(expr) ASSERT_PRED_FORMAT1(::lsm::test::StatusIsOk, expr)
 #define EXPECT_OK(expr) EXPECT_PRED_FORMAT1(::lsm::test::StatusIsOk, expr)
+
+// The same for an expected error: EXPECT_CORRUPTION(db->Put(k, v)). A failure
+// prints the status that came instead.
+inline ::testing::AssertionResult StatusHasCode(const char* expr_text,
+                                                const char* /*code_text*/,
+                                                const Status& s,
+                                                StatusCode code) {
+  if (s.code() == code) {
+    return ::testing::AssertionSuccess();
+  }
+  return ::testing::AssertionFailure()
+         << expr_text << " returned " << s.to_string() << ", expected "
+         << StatusCodeName(code);
+}
+#define LSM_EXPECT_CODE(expr, code) \
+  EXPECT_PRED_FORMAT2(::lsm::test::StatusHasCode, expr, ::lsm::StatusCode::code)
+#define LSM_ASSERT_CODE(expr, code) \
+  ASSERT_PRED_FORMAT2(::lsm::test::StatusHasCode, expr, ::lsm::StatusCode::code)
+#define EXPECT_NOT_FOUND(expr) LSM_EXPECT_CODE(expr, kNotFound)
+#define EXPECT_CORRUPTION(expr) LSM_EXPECT_CODE(expr, kCorruption)
+#define EXPECT_IO_ERROR(expr) LSM_EXPECT_CODE(expr, kIOError)
+#define EXPECT_INVALID_ARGUMENT(expr) LSM_EXPECT_CODE(expr, kInvalidArgument)
+#define EXPECT_NOT_SUPPORTED(expr) LSM_EXPECT_CODE(expr, kNotSupported)
+#define ASSERT_CORRUPTION(expr) LSM_ASSERT_CODE(expr, kCorruption)
+#define ASSERT_IO_ERROR(expr) LSM_ASSERT_CODE(expr, kIOError)
 
 inline std::string RandomString(Random* rnd, size_t len) {
   std::string s(len, '\0');
@@ -85,6 +110,62 @@ inline std::vector<std::string> SmallAlphabetKeys(int max_len) {
   return keys;
 }
 
+// A key of every shape that some part of the code treats specially: no key is
+// missing from the list because it is unusual. Sorted bytewise.
+//  * numbered keys, and all short strings over {a, b}, the empty one included;
+//  * long shared prefixes (prefix compression);
+//  * the bytes 0x00 and 0xFF at either end;
+//  * lengths of 127..130 and 300 bytes (two-byte length varints).
+inline std::vector<std::string> KeysOfEveryShape(int numbered) {
+  std::vector<std::string> keys = SmallAlphabetKeys(4);
+  for (int i = 0; i < numbered; ++i) {
+    keys.push_back(NumberKey(static_cast<uint64_t>(i)));
+  }
+  const auto prefixed = KeysWithLongSharedPrefixes(60);
+  keys.insert(keys.end(), prefixed.begin(), prefixed.end());
+  for (const std::string& k :
+       {std::string(1, '\0'), std::string("\0\0", 2), std::string("a\0", 2),
+        std::string("a\0b", 3), std::string("\xff"), std::string("\xff\xff"),
+        std::string("a\xff")}) {
+    keys.push_back(k);
+  }
+  for (const size_t length : {127, 128, 129, 130, 300}) {
+    keys.push_back(std::string(length, 'k'));
+    keys.push_back(std::string(length - 1, 'k') + "l");
+  }
+  std::sort(keys.begin(), keys.end());
+  keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  return keys;
+}
+
+// The reverse of the bytewise order.
+class ReverseComparator final : public Comparator {
+ public:
+  int Compare(std::string_view a, std::string_view b) const override {
+    return BytewiseComparator()->Compare(b, a);
+  }
+  const char* Name() const override { return "test.ReverseComparator"; }
+  bool EqualKeysHaveEqualBytes() const override { return true; }
+};
+
+// Ignores the case of ASCII letters: different bytes can be equal keys.
+class CaseFoldComparator final : public Comparator {
+ public:
+  int Compare(std::string_view a, std::string_view b) const override {
+    return BytewiseComparator()->Compare(Fold(a), Fold(b));
+  }
+  const char* Name() const override { return "test.CaseFoldComparator"; }
+
+ private:
+  static std::string Fold(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+      c = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    }
+    return out;
+  }
+};
+
 // Lengths around the one-byte varint boundary, and one long entry: the
 // decoders have a fast path for lengths below 128.
 inline std::vector<size_t> LengthsAroundVarintBoundary() {
@@ -99,14 +180,16 @@ class VectorIterator final : public Iterator {
   using Entries = std::vector<std::pair<std::string, std::string>>;
   explicit VectorIterator(Entries entries, Status final_status = Status::OK(),
                           const Comparator* cmp = BytewiseComparator())
-      : entries_(std::move(entries)), final_status_(std::move(final_status)),
+      : entries_(std::move(entries)),
+        final_status_(std::move(final_status)),
         cmp_(cmp) {}
 
   bool Valid() const override { return pos_ < entries_.size(); }
   void SeekToFirst() override { pos_ = 0; }
   void Seek(std::string_view target) override {
     pos_ = 0;
-    while (pos_ < entries_.size() && cmp_->Compare(entries_[pos_].first, target) < 0) {
+    while (pos_ < entries_.size() &&
+           cmp_->Compare(entries_[pos_].first, target) < 0) {
       ++pos_;
     }
   }

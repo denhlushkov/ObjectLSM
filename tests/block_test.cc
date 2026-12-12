@@ -1,15 +1,16 @@
 // Tests for data block encoding (design doc: 4.3, 9.2, U-04).
+#include "sstable/block.h"
+
+#include <gtest/gtest.h>
+
 #include <algorithm>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include <gtest/gtest.h>
-
-#include "db/dbformat.h"
+#include "format/dbformat.h"
 #include "lsm/comparator.h"
-#include "sstable/block.h"
 #include "sstable/block_builder.h"
 #include "test_util.h"
 #include "util/coding.h"
@@ -20,7 +21,7 @@ namespace {
 using Entries = std::vector<std::pair<std::string, std::string>>;
 
 std::string BuildBlockContents(const Entries& entries, int restart_interval) {
-  BlockBuilder builder(restart_interval, BytewiseComparator());
+  BlockBuilder builder(restart_interval);
   for (const auto& [k, v] : entries) {
     builder.Add(k, v);
   }
@@ -84,15 +85,31 @@ std::string Entry(uint8_t shared, uint8_t non_shared, uint8_t value_len,
 // Design doc 4.3: varint shared | varint non_shared | varint value_len |
 // key delta | value; then fixed32 restarts and fixed32 count.
 TEST(BlockTest, LayoutKnownAnswer) {
-  const std::string expected = std::string("\x00\x01\x02" "a" "12", 6) +
-                               std::string("\x01\x02\x04" "bc" "3456", 9) +
+  const std::string expected = std::string(
+                                   "\x00\x01\x02"
+                                   "a"
+                                   "12",
+                                   6) +
+                               std::string(
+                                   "\x01\x02\x04"
+                                   "bc"
+                                   "3456",
+                                   9) +
                                Fixed32(0) + Fixed32(1);
   EXPECT_EQ(BuildBlockContents({{"a", "12"}, {"abc", "3456"}}, 16), expected);
 }
 
 TEST(BlockTest, RestartEntryStoresFullKeyKnownAnswer) {
-  const std::string expected = std::string("\x00\x01\x02" "a" "12", 6) +
-                               std::string("\x00\x03\x04" "abc" "3456", 10) +
+  const std::string expected = std::string(
+                                   "\x00\x01\x02"
+                                   "a"
+                                   "12",
+                                   6) +
+                               std::string(
+                                   "\x00\x03\x04"
+                                   "abc"
+                                   "3456",
+                                   10) +
                                Fixed32(0) + Fixed32(6) + Fixed32(2);
   EXPECT_EQ(BuildBlockContents({{"a", "12"}, {"abc", "3456"}}, 1), expected);
 }
@@ -125,7 +142,7 @@ TEST(BlockTest, RoundTripForVariousRestartIntervals) {
   }
 }
 
-// R1, sabotage 19: lengths that need a varint of two or more bytes.
+// Lengths that need a varint of two or more bytes.
 TEST(BlockTest, LongKeysAndValuesRoundTrip) {
   Entries entries;
   for (size_t len : test::LengthsAroundVarintBoundary()) {
@@ -141,7 +158,7 @@ TEST(BlockTest, EmptyKeyWith128ByteValueRoundTrips) {
   EXPECT_EQ(ReadAllEntries(BuildBlock(entries, 16)), entries);
 }
 
-// R19: the smallest possible entry is exactly three bytes.
+// The smallest possible entry is exactly three bytes.
 TEST(BlockTest, SingleEmptyEntryRoundTrips) {
   const Entries entries = {{"", ""}};
   const std::string contents = BuildBlockContents(entries, 16);
@@ -161,7 +178,7 @@ TEST(BlockBuilderTest, LongCommonPrefixIsSharedInFull) {
 
 // The table builder cuts blocks by this estimate.
 TEST(BlockBuilderTest, SizeEstimateIsTheFinishedSize) {
-  BlockBuilder builder(2, BytewiseComparator());
+  BlockBuilder builder(2);
   EXPECT_EQ(builder.CurrentSizeEstimate(), 8u);  // restart 0 and the count
   for (const auto& k : test::KeysWithLongSharedPrefixes(9)) {
     builder.Add(k, "value");
@@ -181,7 +198,8 @@ TEST(BlockTest, PrefixCompressionShrinksSharedPrefixes) {
   EXPECT_EQ(ReadAllEntries(compressed), entries);
 }
 
-// PP3 as a unit test: decode the raw block and check the restart rule.
+// Decodes the raw block and checks the restart rule (the property is
+// BlockProperty in property_test.cc).
 TEST(BlockTest, RestartPointsAreExactlyEveryIntervalEntries) {
   const auto keys = test::KeysWithLongSharedPrefixes(100);
   Entries entries;
@@ -194,7 +212,8 @@ TEST(BlockTest, RestartPointsAreExactlyEveryIntervalEntries) {
     const size_t restart_offset = contents.size() - 4 * (1 + size_t{count});
     std::vector<uint32_t> restarts;
     for (uint32_t i = 0; i < count; ++i) {
-      restarts.push_back(DecodeFixed32(contents.data() + restart_offset + 4 * i));
+      restarts.push_back(
+          DecodeFixed32(contents.data() + restart_offset + 4 * i));
     }
     std::vector<uint32_t> expected_restarts;
     std::string_view in(contents.data(), restart_offset);
@@ -205,7 +224,8 @@ TEST(BlockTest, RestartPointsAreExactlyEveryIntervalEntries) {
       ASSERT_TRUE(GetVarint32(&in, &shared) && GetVarint32(&in, &non_shared) &&
                   GetVarint32(&in, &value_len));
       size_t lcp = 0;
-      while (lcp < prev.size() && lcp < keys[j].size() && prev[lcp] == keys[j][lcp]) {
+      while (lcp < prev.size() && lcp < keys[j].size() &&
+             prev[lcp] == keys[j][lcp]) {
         ++lcp;
       }
       if (j % static_cast<size_t>(r) == 0) {
@@ -272,52 +292,49 @@ TEST(BlockTest, NextAfterSeekContinuesInOrder) {
 
 TEST(BlockCreateTest, TooShortIsCorruption) {
   std::shared_ptr<const Block> block;
-  EXPECT_TRUE(Block::Create("", &block).is_corruption());
-  EXPECT_TRUE(Block::Create(std::string("\x01\x00", 2), &block).is_corruption());
+  EXPECT_CORRUPTION(Block::Create("", &block));
+  EXPECT_CORRUPTION(Block::Create(std::string("\x01\x00", 2), &block));
   EXPECT_EQ(block, nullptr);
 }
 
 TEST(BlockCreateTest, FailureLeavesNoBlock) {
   std::shared_ptr<const Block> block = BuildBlock({{"a", "1"}}, 16);
   ASSERT_NE(block, nullptr);
-  EXPECT_TRUE(Block::Create("", &block).is_corruption());
+  EXPECT_CORRUPTION(Block::Create("", &block));
   EXPECT_EQ(block, nullptr);
 }
 
 TEST(BlockCreateTest, ZeroRestartsIsCorruption) {
   std::shared_ptr<const Block> block;
-  EXPECT_TRUE(Block::Create(Fixed32(0), &block).is_corruption());
+  EXPECT_CORRUPTION(Block::Create(Fixed32(0), &block));
 }
 
-// R2: a restart count one above the largest that fits.
+// A restart count one above the largest that fits.
 TEST(BlockCreateTest, RestartCountThatDoesNotFitIsCorruption) {
   std::shared_ptr<const Block> block;
-  EXPECT_TRUE(Block::Create(Fixed32(1), &block).is_corruption());
-  EXPECT_TRUE(Block::Create(Fixed32(0) + Fixed32(2), &block).is_corruption());
+  EXPECT_CORRUPTION(Block::Create(Fixed32(1), &block));
+  EXPECT_CORRUPTION(Block::Create(Fixed32(0) + Fixed32(2), &block));
   EXPECT_OK(Block::Create(Fixed32(0) + Fixed32(1), &block));
 }
 
 TEST(BlockCreateTest, FirstRestartNotZeroIsCorruption) {
   std::shared_ptr<const Block> block;
   const std::string entries = Entry(0, 1, 1, "a1") + Entry(0, 1, 1, "b2");
-  EXPECT_TRUE(Block::Create(entries + Fixed32(4) + Fixed32(1), &block)
-                  .is_corruption());
+  EXPECT_CORRUPTION(Block::Create(entries + Fixed32(4) + Fixed32(1), &block));
 }
 
 TEST(BlockCreateTest, DecreasingRestartsAreCorruption) {
   std::shared_ptr<const Block> block;
   const std::string entries = Entry(0, 1, 1, "a1") + Entry(0, 1, 1, "b2");
-  EXPECT_TRUE(Block::Create(entries + Fixed32(0) + Fixed32(5) + Fixed32(5) +
-                                Fixed32(3),
-                            &block)
-                  .is_corruption());
+  EXPECT_CORRUPTION(Block::Create(
+      entries + Fixed32(0) + Fixed32(5) + Fixed32(5) + Fixed32(3), &block));
 }
 
 TEST(BlockCreateTest, RestartPastTheEntriesIsCorruption) {
   std::shared_ptr<const Block> block;
   const std::string entries = Entry(0, 1, 1, "a1") + Entry(0, 1, 1, "b2");
-  EXPECT_TRUE(Block::Create(entries + Fixed32(0) + Fixed32(10) + Fixed32(2), &block)
-                  .is_corruption());
+  EXPECT_CORRUPTION(
+      Block::Create(entries + Fixed32(0) + Fixed32(10) + Fixed32(2), &block));
 }
 
 // ------------------------------- crafted entries with a valid restart array
@@ -336,20 +353,20 @@ class CraftedBlockTest : public ::testing::Test {
   }
 };
 
-// Sabotage 22: a shared prefix longer than the previous key.
+// A shared prefix longer than the previous key.
 TEST_F(CraftedBlockTest, SharedLongerThanPreviousKeyIsCorruption) {
   const std::string contents =
       Entry(0, 1, 1, "a1") + Entry(5, 1, 1, "b2") + Fixed32(0) + Fixed32(1);
   Status s;
   EXPECT_EQ(Scan(contents, &s), std::vector<std::string>{"a"});
-  EXPECT_TRUE(s.is_corruption()) << s;
+  EXPECT_CORRUPTION(s);
 }
 
 TEST_F(CraftedBlockTest, EntryLongerThanRegionIsCorruption) {
   const std::string contents = Entry(0, 50, 1, "a1") + Fixed32(0) + Fixed32(1);
   Status s;
   EXPECT_TRUE(Scan(contents, &s).empty());
-  EXPECT_TRUE(s.is_corruption()) << s;
+  EXPECT_CORRUPTION(s);
 }
 
 // Two bytes are left after the last entry: too few for an entry header,
@@ -359,7 +376,7 @@ TEST_F(CraftedBlockTest, CutEntryHeaderIsCorruption) {
       Entry(0, 1, 1, "a1") + std::string(2, '\0') + Fixed32(0) + Fixed32(1);
   Status s;
   EXPECT_EQ(Scan(contents, &s), std::vector<std::string>{"a"});
-  EXPECT_TRUE(s.is_corruption()) << s;
+  EXPECT_CORRUPTION(s);
 }
 
 TEST_F(CraftedBlockTest, RestartEntryWithSharedPrefixIsCorruptionOnScan) {
@@ -367,7 +384,7 @@ TEST_F(CraftedBlockTest, RestartEntryWithSharedPrefixIsCorruptionOnScan) {
                                Fixed32(0) + Fixed32(5) + Fixed32(2);
   Status s;
   EXPECT_EQ(Scan(contents, &s), std::vector<std::string>{"a"});
-  EXPECT_TRUE(s.is_corruption()) << s;
+  EXPECT_CORRUPTION(s);
 }
 
 TEST_F(CraftedBlockTest, RestartEntryWithSharedPrefixIsCorruptionOnSeek) {
@@ -376,7 +393,7 @@ TEST_F(CraftedBlockTest, RestartEntryWithSharedPrefixIsCorruptionOnSeek) {
   auto it = NewBlockIterator(MakeBlock(contents), BytewiseComparator());
   it->Seek("ab");
   EXPECT_FALSE(it->Valid());
-  EXPECT_TRUE(it->status().is_corruption());
+  EXPECT_CORRUPTION(it->status());
 }
 
 // A restart offset inside an entry (not at an entry boundary).
@@ -385,7 +402,7 @@ TEST_F(CraftedBlockTest, RestartInsideAnEntryIsCorruptionOnScan) {
                                Fixed32(0) + Fixed32(3) + Fixed32(2);
   Status s;
   EXPECT_EQ(Scan(contents, &s), std::vector<std::string>{"a"});
-  EXPECT_TRUE(s.is_corruption()) << s;
+  EXPECT_CORRUPTION(s);
 }
 
 TEST_F(CraftedBlockTest, RestartInsideAnEntryIsCorruptionOnSeek) {
@@ -394,7 +411,7 @@ TEST_F(CraftedBlockTest, RestartInsideAnEntryIsCorruptionOnSeek) {
   auto it = NewBlockIterator(MakeBlock(contents), BytewiseComparator());
   it->Seek("b");
   EXPECT_FALSE(it->Valid());
-  EXPECT_TRUE(it->status().is_corruption());
+  EXPECT_CORRUPTION(it->status());
 }
 
 // Found by the block fuzzer (fuzz/block_fuzzer.cc): a restart point inside
@@ -406,7 +423,7 @@ TEST_F(CraftedBlockTest, RestartInsideTheLastEntryIsCorruptionOnScan) {
                                Fixed32(0) + Fixed32(8) + Fixed32(2);
   Status s;
   EXPECT_EQ(Scan(contents, &s), (std::vector<std::string>{"a", "b"}));
-  EXPECT_TRUE(s.is_corruption()) << s;
+  EXPECT_CORRUPTION(s);
 }
 
 TEST_F(CraftedBlockTest, RestartInsideTheLastEntryIsCorruptionOnSeek) {
@@ -415,7 +432,7 @@ TEST_F(CraftedBlockTest, RestartInsideTheLastEntryIsCorruptionOnSeek) {
   auto it = NewBlockIterator(MakeBlock(contents), BytewiseComparator());
   it->Seek("b");
   EXPECT_FALSE(it->Valid());
-  EXPECT_TRUE(it->status().is_corruption());
+  EXPECT_CORRUPTION(it->status());
 }
 
 TEST_F(CraftedBlockTest, MalformedInternalKeyIsCorruption) {
@@ -425,31 +442,37 @@ TEST_F(CraftedBlockTest, MalformedInternalKeyIsCorruption) {
   auto it = NewBlockIterator(MakeBlock(contents), &icmp);
   it->SeekToFirst();
   EXPECT_FALSE(it->Valid());
-  EXPECT_TRUE(it->status().is_corruption());
+  EXPECT_CORRUPTION(it->status());
 }
 
 // The binary search of Seek checks the restart keys it compares.
 TEST_F(CraftedBlockTest, MalformedRestartKeyIsCorruptionOnSeek) {
   const std::string key = MakeInternalKey("a", 1, kTypeValue);
-  const std::string contents = Entry(0, 9, 1, key + "1") + Entry(0, 3, 1, "abc1") +
-                               Fixed32(0) + Fixed32(13) + Fixed32(2);
+  const std::string contents = Entry(0, 9, 1, key + "1") +
+                               Entry(0, 3, 1, "abc1") + Fixed32(0) +
+                               Fixed32(13) + Fixed32(2);
   const InternalKeyComparator icmp(BytewiseComparator());
   auto it = NewBlockIterator(MakeBlock(contents), &icmp);
   it->Seek(MakeInternalKey("b", 1, kTypeValue));
   EXPECT_FALSE(it->Valid());
-  EXPECT_TRUE(it->status().is_corruption());
+  EXPECT_CORRUPTION(it->status());
 }
 
+// Also for the good entries before the damage.
 TEST_F(CraftedBlockTest, ErrorsAreSticky) {
-  const std::string contents = Entry(0, 50, 1, "a1") + Fixed32(0) + Fixed32(1);
+  const std::string contents =
+      Entry(0, 1, 1, "a1") + Entry(0, 50, 1, "b1") + Fixed32(0) + Fixed32(1);
   auto it = NewBlockIterator(MakeBlock(contents), BytewiseComparator());
   it->SeekToFirst();
-  ASSERT_TRUE(it->status().is_corruption());
+  ASSERT_TRUE(it->Valid());
+  it->Next();
+  EXPECT_FALSE(it->Valid());
+  ASSERT_CORRUPTION(it->status());
   it->SeekToFirst();
   EXPECT_FALSE(it->Valid());
   it->Seek("");
   EXPECT_FALSE(it->Valid());
-  EXPECT_TRUE(it->status().is_corruption());
+  EXPECT_CORRUPTION(it->status());
 }
 
 // Blocks are protected by a CRC in a table; inside a block, random damage
@@ -466,7 +489,7 @@ TEST(BlockTest, RandomDamageNeverCrashesAndOnlyReportsCorruption) {
     std::shared_ptr<const Block> block;
     Status s = Block::Create(bad, &block);
     if (!s.ok()) {
-      ASSERT_TRUE(s.is_corruption()) << s;
+      ASSERT_CORRUPTION(s);
       continue;
     }
     auto it = NewBlockIterator(block, BytewiseComparator());
@@ -474,9 +497,11 @@ TEST(BlockTest, RandomDamageNeverCrashesAndOnlyReportsCorruption) {
     for (it->SeekToFirst(); it->Valid(); it->Next()) {
       ASSERT_LT(++n, 10 * entries.size()) << "scan does not terminate";
     }
-    ASSERT_TRUE(it->status().ok() || it->status().is_corruption()) << it->status();
+    ASSERT_TRUE(it->status().ok() || it->status().is_corruption())
+        << it->status();
     it->Seek(entries[rnd.Uniform(entries.size())].first);
-    ASSERT_TRUE(it->status().ok() || it->status().is_corruption()) << it->status();
+    ASSERT_TRUE(it->status().ok() || it->status().is_corruption())
+        << it->status();
   }
 }
 
