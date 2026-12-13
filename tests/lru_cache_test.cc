@@ -1,4 +1,8 @@
 // Tests for the LRU block cache (design doc, U-03) and a table's view of it.
+#include "cache/lru_cache.h"
+
+#include <gtest/gtest.h>
+
 #include <algorithm>
 #include <atomic>
 #include <latch>
@@ -7,9 +11,6 @@
 #include <thread>
 #include <vector>
 
-#include <gtest/gtest.h>
-
-#include "cache/lru_cache.h"
 #include "sstable/block.h"
 #include "sstable/block_builder.h"
 #include "sstable/table_block_cache.h"
@@ -183,9 +184,9 @@ TEST(LRUCacheTest, NewIdIsUnique) {
   EXPECT_NE(cache.NewId(), cache.NewId());
 }
 
-// ------------------------------------------------------ sharding (bug 3)
+// --------------------------------------------------------------- sharding
 
-// H3 (review, Appendix B).
+// The shares of the shards add up to the capacity, never to more.
 TEST(LRUCacheTest, ShardedCacheStaysWithinTotalCapacity) {
   LRUCache cache(100, 4);
   for (int k = 0; k < 1000; ++k) {
@@ -227,14 +228,15 @@ TEST(LRUCacheTest, UsageNeverExceedsCapacityAfterAnyInsert) {
   }
 }
 
-// R22: keys spread over every shard, so the cache can fill up.
+// Keys spread over every shard, so the cache can fill up.
 TEST(LRUCacheTest, EveryShardIsUsed) {
   LRUCache cache(4000, 2);
   for (int k = 0; k < 20000; ++k) {
     cache.Insert("key" + std::to_string(k), Value(k), 1);
   }
   for (size_t i = 0; i < cache.NumShards(); ++i) {
-    EXPECT_EQ(cache.GetShardStats(i).usage, cache.ShardCapacity(i)) << "shard " << i;
+    EXPECT_EQ(cache.GetShardStats(i).usage, cache.ShardCapacity(i))
+        << "shard " << i;
   }
   EXPECT_EQ(cache.TotalCharge(), 4000u);
 }
@@ -272,7 +274,7 @@ TEST(LRUCacheTest, ShardedCacheUnderConcurrentAccess) {
   EXPECT_GT(stats.evictions, 0u);
 }
 
-// --------------------------------------------- TableBlockCache (sabotage 07)
+// ----------------------------------------------------------- TableBlockCache
 
 std::shared_ptr<const Block> OneEntryBlock(const std::string& value) {
   BlockBuilder builder(16);

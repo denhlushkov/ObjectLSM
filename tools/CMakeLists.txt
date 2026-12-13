@@ -13,4 +13,8 @@ if(LSM_BUILD_TESTS)
   add_test(NAME tools_crash_loop_smoke
            COMMAND lsm_crashtest loop --rounds=8 --min-ms=20 --max-ms=400)
   add_test(NAME tools_soak_smoke COMMAND lsm_soak --ops=20000 --reopen-every=5000)
+  add_test(NAME tools_cli
+           COMMAND ${CMAKE_COMMAND} -DCLI=$<TARGET_FILE:lsm_cli>
+                   -DDIR=${CMAKE_CURRENT_BINARY_DIR}/cli_test
+                   -P ${CMAKE_CURRENT_SOURCE_DIR}/cli_test.cmake)
 endif()

@@ -1,4 +1,8 @@
-#include "db/dbformat.h"
+#include "format/dbformat.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 
 #include "util/coding.h"
 
@@ -19,11 +23,12 @@ std::string MakeInternalKey(std::string_view user_key, SequenceNumber seq,
 
 bool ParseInternalKey(std::string_view internal_key,
                       ParsedInternalKey* result) {
-  const size_t n = internal_key.size();
-  if (n < kTagSize) {
+  if (!HasTag(internal_key)) {
     return false;
   }
-  const UnpackedTag tag = UnpackTag(DecodeFixed64(internal_key.data() + n - kTagSize));
+  const size_t n = internal_key.size();
+  const UnpackedTag tag =
+      UnpackTag(DecodeFixed64(internal_key.data() + n - kTagSize));
   if (!IsValidValueType(tag.type)) {
     return false;
   }
@@ -33,20 +38,36 @@ bool ParseInternalKey(std::string_view internal_key,
   return true;
 }
 
+bool IsWellFormedInternalKey(std::string_view key) {
+  ParsedInternalKey parsed;
+  return ParseInternalKey(key, &parsed);
+}
+
+void FailNotAnInternalKey(const char* function, size_t key_size) {
+  std::fprintf(
+      stderr,
+      "lsm: %s: not an internal key: %zu bytes, the tag alone has %zu\n",
+      function, key_size, kTagSize);
+  std::abort();
+}
+
 InternalKeyComparator::InternalKeyComparator(const Comparator* user_comparator)
     : user_comparator_(user_comparator),
       name_(std::string("lsm.InternalKeyComparator:") +
             user_comparator->Name()) {}
 
 bool InternalKeyComparator::IsWellFormed(std::string_view key) const {
-  ParsedInternalKey parsed;
-  return ParseInternalKey(key, &parsed);
+  return IsWellFormedInternalKey(key);
 }
 
 int InternalKeyComparator::Compare(std::string_view a,
                                    std::string_view b) const {
-  assert(a.size() >= kTagSize && b.size() >= kTagSize);
-  int r = user_comparator_->Compare(ExtractUserKey(a), ExtractUserKey(b));
+  if (!HasTag(a) || !HasTag(b)) {
+    FailNotAnInternalKey("InternalKeyComparator::Compare",
+                         std::min(a.size(), b.size()));
+  }
+  int r = user_comparator_->Compare(a.substr(0, a.size() - kTagSize),
+                                    b.substr(0, b.size() - kTagSize));
   if (r == 0) {
     const uint64_t atag = DecodeFixed64(a.data() + a.size() - kTagSize);
     const uint64_t btag = DecodeFixed64(b.data() + b.size() - kTagSize);

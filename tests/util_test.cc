@@ -1,15 +1,16 @@
-// Tests for util/: binary coding, CRC32, MurmurHash3, Status, comparators,
-// the PRNG, internal keys and file names.
+// Tests for util/ and format/: binary coding, CRC32, MurmurHash3, Status,
+// comparators, the PRNG and internal keys; and the file names of db/.
+#include <gtest/gtest.h>
+
+#include <csignal>
 #include <cstring>
 #include <limits>
 #include <set>
 #include <sstream>
 #include <vector>
 
-#include <gtest/gtest.h>
-
-#include "db/dbformat.h"
 #include "db/filename.h"
+#include "format/dbformat.h"
 #include "lsm/comparator.h"
 #include "lsm/status.h"
 #include "test_util.h"
@@ -71,7 +72,8 @@ TEST(CodingTest, Varint32RoundTripAtBoundaries) {
     const size_t before = input.size();
     ASSERT_TRUE(GetVarint32(&input, &actual));
     EXPECT_EQ(actual, expected);
-    EXPECT_EQ(before - input.size(), static_cast<size_t>(VarintLength(expected)));
+    EXPECT_EQ(before - input.size(),
+              static_cast<size_t>(VarintLength(expected)));
   }
   EXPECT_TRUE(input.empty());
 }
@@ -125,12 +127,14 @@ TEST(CodingTest, OverlongVarint32IsRejected) {
   // Five continuation bytes: more than 32 bits.
   const std::string too_long("\xff\xff\xff\xff\xff\x01", 6);
   uint32_t v = 0;
-  EXPECT_EQ(GetVarint32Ptr(too_long.data(), too_long.data() + too_long.size(), &v),
-            nullptr);
+  EXPECT_EQ(
+      GetVarint32Ptr(too_long.data(), too_long.data() + too_long.size(), &v),
+      nullptr);
   // Fifth byte with bits above 2^32.
   const std::string overflow("\xff\xff\xff\xff\x1f", 5);
-  EXPECT_EQ(GetVarint32Ptr(overflow.data(), overflow.data() + overflow.size(), &v),
-            nullptr);
+  EXPECT_EQ(
+      GetVarint32Ptr(overflow.data(), overflow.data() + overflow.size(), &v),
+      nullptr);
 }
 
 TEST(CodingTest, TenthVarint64ByteAboveOneIsRejected) {
@@ -140,11 +144,13 @@ TEST(CodingTest, TenthVarint64ByteAboveOneIsRejected) {
   std::string overflow = max;
   overflow[9] = 0x02;  // bit 64
   uint64_t v = 0;
-  EXPECT_EQ(GetVarint64Ptr(overflow.data(), overflow.data() + overflow.size(), &v),
-            nullptr);
+  EXPECT_EQ(
+      GetVarint64Ptr(overflow.data(), overflow.data() + overflow.size(), &v),
+      nullptr);
   const std::string too_long(11, '\xff');
-  EXPECT_EQ(GetVarint64Ptr(too_long.data(), too_long.data() + too_long.size(), &v),
-            nullptr);
+  EXPECT_EQ(
+      GetVarint64Ptr(too_long.data(), too_long.data() + too_long.size(), &v),
+      nullptr);
 }
 
 TEST(CodingTest, LengthPrefixedSlicesRoundTrip) {
@@ -252,11 +258,11 @@ TEST(StatusTest, DefaultIsOk) {
 }
 
 TEST(StatusTest, EachCodeHasItsPredicate) {
-  EXPECT_TRUE(Status::NotFound("x").is_not_found());
-  EXPECT_TRUE(Status::Corruption("x").is_corruption());
-  EXPECT_TRUE(Status::IOError("x").is_io_error());
-  EXPECT_TRUE(Status::InvalidArgument("x").is_invalid_argument());
-  EXPECT_TRUE(Status::NotSupported("x").is_not_supported());
+  EXPECT_NOT_FOUND(Status::NotFound("x"));
+  EXPECT_CORRUPTION(Status::Corruption("x"));
+  EXPECT_IO_ERROR(Status::IOError("x"));
+  EXPECT_INVALID_ARGUMENT(Status::InvalidArgument("x"));
+  EXPECT_NOT_SUPPORTED(Status::NotSupported("x"));
   EXPECT_FALSE(Status::NotFound("x").ok());
   EXPECT_FALSE(Status::NotFound("x").is_corruption());
 }
@@ -266,6 +272,27 @@ TEST(StatusTest, ToStringNamesCodeAndMessage) {
   EXPECT_EQ(Status::IOError().to_string(), "IO error");
   EXPECT_EQ(Status(StatusCode::kCorruption, "crc").to_string(),
             "Corruption: crc");
+}
+
+TEST(StatusTest, EveryCodeHasItsOwnText) {
+  const struct {
+    StatusCode code;
+    const char* text;
+    const char* name;
+  } kCodes[] = {
+      {StatusCode::kOk, "OK", "kOk"},
+      {StatusCode::kNotFound, "NotFound", "kNotFound"},
+      {StatusCode::kCorruption, "Corruption", "kCorruption"},
+      {StatusCode::kIOError, "IO error", "kIOError"},
+      {StatusCode::kInvalidArgument, "Invalid argument", "kInvalidArgument"},
+      {StatusCode::kNotSupported, "Not supported", "kNotSupported"},
+  };
+  for (const auto& c : kCodes) {
+    EXPECT_EQ(Status(c.code, "").to_string(), c.text);
+    std::ostringstream os;
+    os << c.code;
+    EXPECT_EQ(os.str(), c.name);
+  }
 }
 
 TEST(StatusTest, StreamsLikeToString) {
@@ -403,11 +430,15 @@ TEST(InternalKeyTest, OrderIsUserKeyAscSequenceDesc) {
 TEST(InternalKeyTest, LookupKeySortsBetweenVersions) {
   const InternalKeyComparator icmp(BytewiseComparator());
   const LookupKey lk("a", 6);
-  EXPECT_GT(icmp.Compare(lk.internal_key(), MakeInternalKey("a", 7, kTypeValue)), 0);
-  EXPECT_LT(icmp.Compare(lk.internal_key(), MakeInternalKey("a", 6, kTypeValue)), 0);
+  EXPECT_GT(
+      icmp.Compare(lk.internal_key(), MakeInternalKey("a", 7, kTypeValue)), 0);
+  EXPECT_LT(
+      icmp.Compare(lk.internal_key(), MakeInternalKey("a", 6, kTypeValue)), 0);
   // The seek target carries the largest type, so it equals a tombstone at
   // the same sequence: Seek lands on it (the first key >= target).
-  EXPECT_EQ(icmp.Compare(lk.internal_key(), MakeInternalKey("a", 6, kTypeDeletion)), 0);
+  EXPECT_EQ(
+      icmp.Compare(lk.internal_key(), MakeInternalKey("a", 6, kTypeDeletion)),
+      0);
   EXPECT_EQ(lk.user_key(), "a");
 }
 
@@ -417,8 +448,8 @@ TEST(InternalKeyTest, OrderIsAntisymmetricAndTransitiveOnSamples) {
   const InternalKeyComparator icmp(BytewiseComparator());
   std::vector<std::string> keys;
   for (const char* user : {"", "a", "ab", "b", "\xff"}) {
-    for (SequenceNumber seq : {SequenceNumber{1}, SequenceNumber{2},
-                               kMaxSequenceNumber}) {
+    for (SequenceNumber seq :
+         {SequenceNumber{1}, SequenceNumber{2}, kMaxSequenceNumber}) {
       for (ValueType t : {kTypeValue, kTypeDeletion}) {
         keys.push_back(MakeInternalKey(user, seq, t));
       }
@@ -435,6 +466,34 @@ TEST(InternalKeyTest, OrderIsAntisymmetricAndTransitiveOnSamples) {
       }
     }
   }
+}
+
+bool StoppedByAbort(int exit_status) {
+#if defined(_WIN32)
+  return exit_status != 0;  // there are no signals
+#else
+  return ::testing::KilledBySignal(SIGABRT)(exit_status);
+#endif
+}
+
+// A user key where an internal key belongs is a mistake in the program. The
+// process stops, in a Release build too, instead of reading outside the key.
+// Every search goes through one of these two functions.
+TEST(InternalKeyDeathTest, KeyWithoutATagStopsTheProcess) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  const InternalKeyComparator icmp(BytewiseComparator());
+  const std::string good = MakeInternalKey("apple", 1, kTypeValue);
+  for (const std::string& key :
+       {std::string(), std::string("apple"), std::string(7, 'x')}) {
+    const std::string message =
+        ": not an internal key: " + std::to_string(key.size()) + " bytes";
+    EXPECT_EXIT(icmp.Compare(key, good), StoppedByAbort, "Compare" + message);
+    EXPECT_EXIT(icmp.Compare(good, key), StoppedByAbort, "Compare" + message);
+    EXPECT_EXIT((void)ExtractUserKey(key), StoppedByAbort,
+                "ExtractUserKey" + message);
+  }
+  // Eight bytes are enough: the tag of an empty user key.
+  EXPECT_EQ(ExtractUserKey(std::string(8, '\1')), "");
 }
 
 TEST(InternalKeyTest, TagPackingRoundTrips) {
@@ -463,7 +522,8 @@ TEST(FileNameTest, ParsesEveryKind) {
   };
   const Case cases[] = {
       {"000007.log", 7, FileType::kWalFile},
-      {"42.sst", 42, FileType::kTableFile},
+      {"000042.sst", 42, FileType::kTableFile},
+      {"1234567.sst", 1234567, FileType::kTableFile},
       {"000003.tmp", 3, FileType::kTempFile},
       {"MANIFEST-000005", 5, FileType::kManifestFile},
       {"CURRENT", 0, FileType::kCurrentFile},
@@ -481,16 +541,26 @@ TEST(FileNameTest, ParsesEveryKind) {
 TEST(FileNameTest, LargestNumberIsParsed) {
   FileNumber number;
   FileType type;
-  ASSERT_TRUE(ParseFileName("18446744073709551615.log", &number, &type));
-  EXPECT_EQ(number, FileNumber(UINT64_MAX));
-  EXPECT_FALSE(ParseFileName("18446744073709551616.log", &number, &type));
+  ASSERT_TRUE(ParseFileName("1152921504606846976.log", &number, &type));
+  EXPECT_EQ(number, FileNumber(kMaxFileNumber));
+  // One more, and the first two that do not fit in 64 bits.
+  for (const char* name :
+       {"1152921504606846977.log", "18446744073709551616.log",
+        "18446744073709551617.log"}) {
+    EXPECT_FALSE(ParseFileName(name, &number, &type)) << name;
+  }
 }
 
 TEST(FileNameTest, RejectsForeignNames) {
   FileNumber number;
   FileType type;
-  for (const char* name : {"12.txt", ".log", "99999999999999999999999.log",
-                           "MANIFEST-", "MANIFEST-12x", "x12.sst", "LOCK2"}) {
+  for (const char* name :
+       {"", "12.txt", "000012.txt", ".log", "99999999999999999999999.log",
+        "MANIFEST", "MANIFEST-", "MANIFEST-12x", "MANIFEST-000012x", "x12.sst",
+        "x000012.sst", "LOCK2", "lock", "000012", "000012.",
+        // Not the form in which the engine writes a number.
+        "42.sst", "00042.sst", "0000042.sst", "01234567.sst", "MANIFEST-5",
+        "000000.sst", "+00042.sst", " 00042.sst", "000042.sst "}) {
     EXPECT_FALSE(ParseFileName(name, &number, &type)) << name;
   }
 }

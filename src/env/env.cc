@@ -1,15 +1,27 @@
-#include <memory>
-
 #include "lsm/env.h"
+
+#include <memory>
 
 namespace lsm {
 
+// Windows separates names by either slash.
+#if defined(_WIN32)
+constexpr char kSlashes[] = "/\\";
+#else
+constexpr char kSlashes[] = "/";
+#endif
+
 std::string DirName(const std::string& path) {
-  const size_t pos = path.find_last_of("/\\");
-  if (pos == std::string::npos) {
+  const size_t name_end = path.find_last_not_of(kSlashes);
+  if (name_end == std::string::npos) {
+    return path.substr(0, 1);  // "" or the root
+  }
+  const size_t slash = path.find_last_of(kSlashes, name_end);
+  if (slash == std::string::npos) {
     return std::string();
   }
-  return path.substr(0, pos);
+  const size_t dir_end = path.find_last_not_of(kSlashes, slash);
+  return path.substr(0, dir_end == std::string::npos ? 1 : dir_end + 1);
 }
 
 Status WriteStringToFile(Env* env, std::string_view data,

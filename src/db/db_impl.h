@@ -8,12 +8,13 @@
 // background thread compacts Level 0 into Level 1.
 //
 // Read path (3.2): pin a SuperVersion (MemTable, immutable MemTable,
-// Version) and the last published sequence, then search MemTable,
-// immutable MemTable and tables, newest first, without holding a lock.
+// Version), then take the last published sequence number, then search
+// MemTable, immutable MemTable and tables, newest first. Neither step takes
+// a lock (PinSnapshot).
 //
-// Recovery (Open): read the manifest, replay every WAL file the manifest
-// does not cover, flush the replayed entries into Level-0 tables, record
-// them in a new manifest, and only then delete the old WAL files.
+// Recovery (Open): read the manifest, replay every WAL file it does not
+// cover into Level-0 tables (recovery.h), record them in a new manifest, and
+// only then delete the old WAL files.
 #pragma once
 
 #include <atomic>
@@ -21,20 +22,21 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
-#include "cache/lru_cache.h"
-#include "db/dbformat.h"
 #include "db/version_set.h"
+#include "format/dbformat.h"
 #include "lsm/db.h"
 #include "lsm/env.h"
 #include "memtable/memtable.h"
+#include "util/lock_free_ptr.h"
 #include "wal/log_writer.h"
 
 namespace lsm {
 
-// Checks the numeric options (InvalidArgument names the first bad one).
+// Checks the options alone (InvalidArgument names the first bad one).
 Status ValidateOptions(const Options& options);
 
 class DBImpl final : public StorageEngine {
@@ -59,13 +61,35 @@ class DBImpl final : public StorageEngine {
   Status CheckInvariants() override;
 
  private:
-  // What readers pin: replaced (never modified) under sv_mutex_.
+  // What readers pin: replaced, never modified. An iterator keeps it, and
+  // with it everything the iterator reads, also after the engine is gone.
   struct SuperVersion {
+    std::shared_ptr<const ReadResources> resources;  // destroyed last
     std::shared_ptr<MemTable> mem;
     std::shared_ptr<MemTable> imm;  // may be null
     std::shared_ptr<const Version> version;
   };
+  struct Snapshot {
+    std::shared_ptr<const SuperVersion> sv;
+    SequenceNumber sequence;
+  };
+  // User keys [start, end).
+  struct KeyRange {
+    std::string_view start;
+    std::string_view end;
+  };
 
+  // --- Open ---------------------------------------------------------------
+  // Whether the directory holds a database, i.e. a CURRENT file. Corruption
+  // if CURRENT is missing although there are logs or tables.
+  Status FindDatabase(bool* exists) const;
+  // Creates the directory if needed, locks it, and creates an empty database
+  // if there is none, as the options allow.
+  Status PrepareDirectory();
+  // Starts the first log and the first manifest of this session.
+  Status StartSession(const std::vector<FileMetaData>& replayed_tables);
+
+  // --- Writes ---------------------------------------------------------------
   Status Write(ValueType type, std::string_view key, std::string_view value);
   // REQUIRES: mutex_ held (through lock). Makes room in the MemTable,
   // switching to a new one (and a new WAL) if it is full; waits while the
@@ -73,16 +97,24 @@ class DBImpl final : public StorageEngine {
   Status MakeRoomForWrite(std::unique_lock<std::mutex>& lock, bool force);
   // REQUIRES: mutex_ held. Starts a new WAL file and MemTable.
   Status SwitchMemTable();
-  // Creates WAL file `number` and makes it the current log; on failure
-  // nothing changes. The previous log, if any, is synced and closed and
-  // *old_log_status is the result.
-  Status NewLogFile(FileNumber number, Status* old_log_status);
+  // Creates WAL file `number`; on failure nothing is left of it.
+  Status CreateLogFile(FileNumber number, std::unique_ptr<WritableFile>* file);
+  // Makes file the log that the next writes go to.
+  void UseLogFile(FileNumber number, std::unique_ptr<WritableFile> file);
+  // REQUIRES: mutex_ held. Keeps the first error, which stops all writes and
+  // background work, and wakes every thread that waits for such work.
+  void SetBackgroundError(const Status& s);
+  // REQUIRES: mutex_ held. Records that every write up to seq is complete.
+  void PublishSequence(SequenceNumber seq);
 
+  // --- Reads ----------------------------------------------------------------
   void InstallSuperVersion();  // REQUIRES: mutex_ held
-  std::shared_ptr<const SuperVersion> GetSuperVersion() const;
-  std::unique_ptr<Iterator> NewInternalIterator(
-      std::shared_ptr<const SuperVersion>* pinned);
+  Snapshot PinSnapshot() const;
+  // All entries of the pinned sources; with a range, at least those in it.
+  std::unique_ptr<Iterator> NewInternalIterator(const SuperVersion& sv,
+                                                const KeyRange* range) const;
 
+  // --- Background work ------------------------------------------------------
   void BackgroundThread();
   bool HasBackgroundWork() const;  // REQUIRES: mutex_ held
   // REQUIRES: mutex_ held; released while the files are written.
@@ -95,17 +127,11 @@ class DBImpl final : public StorageEngine {
   // live one; at_open also deletes temporary files and tables that are not
   // live (leftovers of a crash). REQUIRES: mutex_ held.
   void RemoveObsoleteFiles(bool at_open);
-  // Recovery: replays one WAL file into *mem, flushing full MemTables into
-  // Level-0 tables recorded in *edit.
-  Status ReplayLogFile(FileNumber number, std::shared_ptr<MemTable>* mem,
-                       SequenceNumber* seq, VersionEdit* edit);
-  Status FlushForRecovery(const MemTable& mem, VersionEdit* edit);
 
   const std::string dbname_;
-  Options options_;  // env resolved
+  const Options options_;  // env resolved
   Env* const env_;
-  const InternalKeyComparator icmp_;
-  std::unique_ptr<LRUCache> block_cache_;
+  const std::shared_ptr<const ReadResources> resources_;
   std::unique_ptr<FileLock> db_lock_;
 
   std::mutex mutex_;
@@ -116,7 +142,7 @@ class DBImpl final : public StorageEngine {
   std::unique_ptr<WritableFile> log_file_;
   std::unique_ptr<wal::Writer> log_;
   FileNumber log_number_;
-  Status bg_error_;
+  Status bg_error_;  // the first one; set only by SetBackgroundError
   bool shutting_down_ = false;
   // CompactAll requests: request n is done once manual_done_ >= n. A flag
   // would be cleared when the compaction starts, while it still runs with
@@ -128,9 +154,7 @@ class DBImpl final : public StorageEngine {
 
   // Last sequence number whose write is complete; readers snapshot it.
   std::atomic<SequenceNumber> visible_sequence_{0};
-
-  mutable std::mutex sv_mutex_;
-  std::shared_ptr<const SuperVersion> sv_;
+  LockFreeSharedPtr<const SuperVersion> sv_;  // stored under mutex_
 
   std::thread bg_thread_;
 };

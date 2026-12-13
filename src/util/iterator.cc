@@ -1,6 +1,6 @@
-#include <cassert>
-
 #include "lsm/iterator.h"
+
+#include <cassert>
 
 namespace lsm {
 

@@ -1,11 +1,10 @@
 // F-02: the WAL reader on arbitrary bytes.
 //
-// Oracle: the records returned, encoded again, are exactly the first
-// valid_bytes() bytes of the input (so they are an exact prefix of what was
-// written, types and lengths included); the end of the log matches the
-// status (clean or torn tail: OK and the whole input or a strict prefix of
-// it was consumed; damage: Corruption; another format version:
-// NotSupported); and every record obeys the format's rules.
+// Oracle: the decoder of wal_model.h, which shares no code with the reader.
+// Both find the same records and the same end: clean, torn (OK), damaged
+// (Corruption) or another version (NotSupported). And the records, encoded
+// again by the writer's code, are exactly the first valid_bytes() bytes of
+// the input.
 #include <memory>
 #include <string>
 #include <vector>
@@ -14,7 +13,7 @@
 #include "lsm/env.h"
 #include "wal/log_format.h"
 #include "wal/log_reader.h"
-#include "wal/log_writer.h"
+#include "wal_model.h"
 
 namespace lsm::fuzz {
 
@@ -32,6 +31,7 @@ std::vector<std::string> SeedInputs() {
   seeds.push_back(log);
   seeds.push_back(log.substr(0, log.size() - 7));  // torn tail
   seeds.push_back(log + std::string(20, '\0'));    // zero tail
+  seeds.push_back(std::string(40, '\0'));          // nothing but zeros
   return seeds;
 }
 
@@ -45,52 +45,39 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   std::unique_ptr<SequentialFile> file;
   FUZZ_CHECK(env->NewSequentialFile("/f.log", &file).ok());
 
+  const fuzz::WalModel model = fuzz::DecodeWal(input);
   wal::Reader reader(file.get());
   wal::Record record;
   std::string reencoded;
-  size_t records = 0;
-  while (reader.ReadRecord(&record)) {
-    FUZZ_CHECK(++records <= size);  // every record has a header
-    FUZZ_CHECK(record.type == wal::RecordType::kPut ||
-               record.type == wal::RecordType::kDelete);
-    FUZZ_CHECK(record.type == wal::RecordType::kPut || record.value.empty());
-    FUZZ_CHECK(record.key.size() <= kMaxKeySize);
-    FUZZ_CHECK(record.value.size() <= kMaxValueSize);
-    if (reencoded.empty()) {
-      wal::EncodeFileHeader(&reencoded);
-    }
+  if (model.valid_bytes > 0) {
+    wal::EncodeFileHeader(&reencoded);
+  }
+  for (const auto& expected : model.records) {
+    FUZZ_CHECK(reader.ReadRecord(&record));
+    FUZZ_CHECK((record.type == wal::RecordType::kDelete) == expected.is_delete);
+    FUZZ_CHECK(record.key == expected.key);
+    FUZZ_CHECK(record.value == expected.value);
     wal::EncodeRecord(record.type, record.key, record.value, &reencoded);
   }
+  FUZZ_CHECK(!reader.ReadRecord(&record));
   FUZZ_CHECK(!reader.ReadRecord(&record));  // the end is final
-
-  const uint64_t valid = reader.valid_bytes();
-  FUZZ_CHECK(valid <= size);
-  if (records == 0 && valid == wal::kFileHeaderSize) {
-    wal::EncodeFileHeader(&reencoded);  // a valid header and no record
-  }
-  FUZZ_CHECK(reencoded.size() == valid);
-  FUZZ_CHECK(input.compare(0, valid, reencoded) == 0);
+  FUZZ_CHECK(reader.valid_bytes() == model.valid_bytes);
+  FUZZ_CHECK(reencoded == input.substr(0, model.valid_bytes));
 
   const Status& s = reader.status();
-  switch (reader.end()) {
-    case wal::LogEnd::kClean:
-      FUZZ_CHECK(s.ok());
-      FUZZ_CHECK(valid == size);
+  switch (model.end) {
+    case fuzz::WalModel::End::kClean:
+      FUZZ_CHECK(reader.end() == wal::LogEnd::kClean && s.ok());
       break;
-    case wal::LogEnd::kTornTail:
-      FUZZ_CHECK(s.ok());
-      FUZZ_CHECK(valid < size);
+    case fuzz::WalModel::End::kTorn:
+      FUZZ_CHECK(reader.end() == wal::LogEnd::kTornTail && s.ok());
       break;
-    case wal::LogEnd::kCorruption:
-      FUZZ_CHECK(s.is_corruption());
+    case fuzz::WalModel::End::kDamaged:
+      FUZZ_CHECK(reader.end() == wal::LogEnd::kCorruption && s.is_corruption());
       break;
-    case wal::LogEnd::kNotSupported:
-      FUZZ_CHECK(s.is_not_supported());
-      FUZZ_CHECK(records == 0);  // only the file header has a version
-      break;
-    case wal::LogEnd::kIOError:     // MemEnv reads do not fail
-    case wal::LogEnd::kNotReached:  // the reader has stopped
-      FUZZ_CHECK(false);
+    case fuzz::WalModel::End::kOtherVersion:
+      FUZZ_CHECK(reader.end() == wal::LogEnd::kNotSupported &&
+                 s.is_not_supported());
       break;
   }
   return 0;

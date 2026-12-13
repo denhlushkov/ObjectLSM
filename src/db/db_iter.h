@@ -10,17 +10,18 @@
 #include <optional>
 #include <string>
 
-#include "db/dbformat.h"
+#include "format/dbformat.h"
 #include "lsm/iterator.h"
 
 namespace lsm {
 
-// pin keeps the sources of `internal` alive (MemTables, Version).
-std::unique_ptr<Iterator> NewDBIterator(std::unique_ptr<Iterator> internal,
+// pin keeps alive what `internal` reads (MemTables, tables, caches); it is
+// released after `internal` is destroyed.
+std::unique_ptr<Iterator> NewDBIterator(std::shared_ptr<const void> pin,
+                                        std::unique_ptr<Iterator> internal,
                                         const Comparator* user_comparator,
                                         SequenceNumber snapshot,
                                         std::optional<std::string> lower,
-                                        std::optional<std::string> upper,
-                                        std::shared_ptr<const void> pin);
+                                        std::optional<std::string> upper);
 
 }  // namespace lsm

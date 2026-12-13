@@ -1,30 +1,34 @@
-// StorageEngine end to end (design doc sections 5, 6.2 and 9.3): the API
-// and its errors, recovery, D-01 against std::map after every operation,
-// a crash at every point of a workload on a file system that keeps only
-// synced data, every failed file-system call in turn, and the 16-thread mix
-// of S-02.
+// StorageEngine end to end (design doc sections 5, 6.2 and 9.3): the API and
+// its errors, recovery, scans, options, and D-01 against std::map after every
+// operation. The files of the database are in engine_files_test.cc, crashes
+// and failing calls in engine_fault_test.cc, threads in
+// engine_concurrency_test.cc.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
-#include <cstdio>
+#include <climits>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
-#include <latch>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+
 #include <gtest/gtest.h>
 
-#include "db/dbformat.h"
 #include "db/filename.h"
 #include "db/version_edit.h"
+#include "engine_fixtures.h"
 #include "fault_env.h"
+#include "format/dbformat.h"
 #include "lsm/db.h"
 #include "test_util.h"
 #include "util/random.h"
@@ -34,121 +38,22 @@
 namespace lsm {
 namespace {
 
-using KVMap = std::map<std::string, std::string>;
-using FileImage = std::map<std::string, std::string>;  // name -> contents
-
-constexpr const char* kDb = "/db";
-
-// The value, "NOT_FOUND", or "ERROR: <status>".
-std::string GetString(StorageEngine* db, std::string_view key) {
-  std::string value;
-  const Status s = db->Get(key, &value);
-  if (s.is_not_found()) {
-    return "NOT_FOUND";
-  }
-  if (!s.ok()) {
-    return "ERROR: " + s.to_string();
-  }
-  return value;
-}
-
-std::string Expected(const KVMap& model, const std::string& key) {
-  const auto it = model.find(key);
-  return it == model.end() ? "NOT_FOUND" : it->second;
-}
-
-// Entries from the iterator's current position to its end.
-KVMap Collect(Iterator* it) {
-  KVMap out;
-  for (; it->Valid(); it->Next()) {
-    EXPECT_TRUE(out.emplace(std::string(it->key()), std::string(it->value())).second)
-        << "key returned twice: " << it->key();
-  }
-  EXPECT_OK(it->status());
-  return out;
-}
-
-KVMap ScanAll(StorageEngine* db) {
-  auto it = db->NewIterator();
-  it->SeekToFirst();
-  return Collect(it.get());
-}
-
-KVMap ScanRange(StorageEngine* db, std::string_view start, std::string_view end) {
-  auto it = db->Scan(start, end);
-  return Collect(it.get());
-}
-
-KVMap ModelRange(const KVMap& model, const std::string& start,
-                 const std::string& end) {
-  if (end <= start) {
-    return {};
-  }
-  return KVMap(model.lower_bound(start), model.lower_bound(end));
-}
-
-FileImage SaveFiles(Env* env, const std::string& dir) {
-  FileImage files;
-  for (const auto& name : test::ListDir(env, dir)) {
-    EXPECT_OK(ReadFileToString(env, dir + "/" + name, &files[name]));
-  }
-  return files;
-}
-
-void LoadFiles(Env* env, const std::string& dir, const FileImage& files) {
-  ASSERT_OK(env->CreateDir(dir));
-  for (const auto& [name, contents] : files) {
-    ASSERT_OK(WriteStringToFile(env, contents, dir + "/" + name, false));
-  }
-}
-
-std::string NewestLog(Env* env) {
-  std::string newest;
-  for (const auto& name : test::ListDir(env, kDb)) {
-    if (name.size() > 4 && name.substr(name.size() - 4) == ".log") {
-      newest = name;  // sorted, and numbers are zero padded
-    }
-  }
-  return std::string(kDb) + "/" + newest;
-}
-
-class EngineTest : public ::testing::Test {
- protected:
-  EngineTest() : env_(NewMemEnv()), fault_(env_.get()) {
-    options_.env = env_.get();
-    options_.write_buffer_size = 64 * 1024;
-  }
-
-  Status TryOpen() {
-    db_.reset();
-    return StorageEngine::Open(kDb, options_, &db_);
-  }
-  void Open() { ASSERT_OK(TryOpen()); }
-  void Reopen() {
-    if (db_) {
-      ASSERT_OK(db_->Close());
-    }
-    Open();
-  }
-  std::string Get(std::string_view key) { return GetString(db_.get(), key); }
-  std::vector<std::string> Files() { return test::ListDir(env_.get(), kDb); }
-  int CountFiles(FileType wanted) {
-    int n = 0;
-    for (const auto& name : Files()) {
-      FileNumber number;
-      FileType type;
-      if (ParseFileName(name, &number, &type) && type == wanted) {
-        ++n;
-      }
-    }
-    return n;
-  }
-
-  std::unique_ptr<Env> env_;  // declared first: destroyed after db_
-  test::FaultInjectionEnv fault_;  // over env_; used when options_.env is set to it
-  Options options_;
-  std::unique_ptr<StorageEngine> db_;
-};
+using test::Collect;
+using test::CollectEntries;
+using test::EngineTest;
+using test::Entries;
+using test::Expected;
+using test::FileImage;
+using test::GetString;
+using test::kDb;
+using test::KVMap;
+using test::LoadFiles;
+using test::ModelRange;
+using test::NewestLog;
+using test::SaveFiles;
+using test::ScanAll;
+using test::ScanRange;
+using test::TurnOffAutomaticCompaction;
 
 // ===================================================================== API
 
@@ -188,9 +93,9 @@ TEST_F(EngineTest, SizeLimitsAreInvalidArgumentAndNotSticky) {
   Open();
   const std::string max_key(kMaxKeySize, 'k');
   ASSERT_OK(db_->Put(max_key, "v"));
-  EXPECT_TRUE(db_->Put(max_key + "k", "v").is_invalid_argument());
-  EXPECT_TRUE(db_->Delete(max_key + "k").is_invalid_argument());
-  EXPECT_TRUE(db_->Put("k", std::string(kMaxValueSize + 1, 'v')).is_invalid_argument());
+  EXPECT_INVALID_ARGUMENT(db_->Put(max_key + "k", "v"));
+  EXPECT_INVALID_ARGUMENT(db_->Delete(max_key + "k"));
+  EXPECT_INVALID_ARGUMENT(db_->Put("k", std::string(kMaxValueSize + 1, 'v')));
   // A large value, larger than the write buffer.
   const std::string big(1 << 20, 'b');
   ASSERT_OK(db_->Put("big", big));
@@ -288,7 +193,8 @@ TEST_F(EngineTest, RecoveryFlushesALargeLogIntoSeveralTables) {
   Open();
   KVMap model;
   for (int i = 0; i < 3000; ++i) {
-    model[test::NumberKey(i)] = std::string(100, static_cast<char>('a' + i % 26));
+    model[test::NumberKey(i)] =
+        std::string(100, static_cast<char>('a' + i % 26));
     ASSERT_OK(db_->Put(test::NumberKey(i), model[test::NumberKey(i)]));
   }
   ASSERT_OK(db_->Close());
@@ -336,7 +242,8 @@ TEST_F(EngineTest, ObsoleteFilesAreDeleted) {
   ASSERT_OK(db_->CompactAll());
   const EngineStats stats = db_->GetStats();
   EXPECT_GT(stats.compactions, 3u);
-  EXPECT_EQ(CountFiles(FileType::kTableFile), static_cast<int>(stats.level1_files));
+  EXPECT_EQ(CountFiles(FileType::kTableFile),
+            static_cast<int>(stats.level1_files));
   EXPECT_EQ(CountFiles(FileType::kWalFile), 1);
   EXPECT_EQ(CountFiles(FileType::kManifestFile), 1);
   EXPECT_EQ(CountFiles(FileType::kTempFile), 0);
@@ -348,8 +255,10 @@ TEST_F(EngineTest, LeftoversOfACrashAreRemovedAtOpen) {
   ASSERT_OK(db_->FlushMemTable());
   ASSERT_OK(db_->Close());
   // A table no manifest names, and a temporary file.
-  ASSERT_OK(WriteStringToFile(env_.get(), "junk", std::string(kDb) + "/000999.sst", false));
-  ASSERT_OK(WriteStringToFile(env_.get(), "junk", std::string(kDb) + "/001000.tmp", false));
+  ASSERT_OK(WriteStringToFile(env_.get(), "junk",
+                              std::string(kDb) + "/000999.sst", false));
+  ASSERT_OK(WriteStringToFile(env_.get(), "junk",
+                              std::string(kDb) + "/001000.tmp", false));
   Open();
   for (const auto& name : Files()) {
     EXPECT_NE(name, "000999.sst");
@@ -386,7 +295,7 @@ TEST_F(EngineTest, DamagedWalRecordFailsOpenAndChangesNothing) {
   const FileImage before = SaveFiles(env_.get(), kDb);
 
   const Status s = TryOpen();
-  EXPECT_TRUE(s.is_corruption()) << s.to_string();
+  EXPECT_CORRUPTION(s);
   EXPECT_NE(s.message().find(".log"), std::string::npos) << s.to_string();
   EXPECT_EQ(db_, nullptr);
   EXPECT_EQ(SaveFiles(env_.get(), kDb), before);
@@ -421,7 +330,8 @@ TEST_F(EngineTest, TornWalTailIsRecoveredAndLaterWritesSurvive) {
     env_ = NewMemEnv();
     options_.env = env_.get();
     LoadFiles(env_.get(), kDb, saved);
-    ASSERT_OK(WriteStringToFile(env_.get(), contents.substr(0, cut), log, false));
+    ASSERT_OK(
+        WriteStringToFile(env_.get(), contents.substr(0, cut), log, false));
     Open();
     KVMap expected;
     for (size_t i = 0; i < writes.size(); ++i) {
@@ -468,38 +378,13 @@ TEST_F(EngineTest, DamagedTableFailsOnlyTheReadsThatNeedIt) {
   auto it = db_->NewIterator();
   it->SeekToFirst();
   EXPECT_FALSE(it->Valid());
-  EXPECT_TRUE(it->status().is_corruption()) << it->status().to_string();
+  EXPECT_CORRUPTION(it->status());
   auto range = db_->Scan("b", "e");
   range->SeekToFirst();
   EXPECT_FALSE(range->Valid());
-  EXPECT_TRUE(range->status().is_corruption()) << range->status().to_string();
+  EXPECT_CORRUPTION(range->status());
   ASSERT_OK(db_->Put("z", "new"));
   EXPECT_EQ(Get("z"), "new");
-}
-
-// Files whose names the engine does not use are never deleted, neither at
-// Open nor when obsolete files are removed after a flush or compaction.
-TEST_F(EngineTest, FilesOfOtherProgramsAreKept) {
-  Open();
-  ASSERT_OK(db_->Put("a", "1"));
-  ASSERT_OK(db_->Close());
-  const std::vector<std::string> foreign = {"notes.txt", "000123", "MANIFEST-old",
-                                            "000005.sst.bak"};
-  for (const auto& name : foreign) {
-    ASSERT_OK(WriteStringToFile(env_.get(), "x", std::string(kDb) + "/" + name, false));
-  }
-  Open();
-  ASSERT_OK(db_->FlushMemTable());
-  ASSERT_OK(db_->Put("b", "2"));
-  ASSERT_OK(db_->FlushMemTable());
-  ASSERT_OK(db_->CompactAll());
-  Reopen();
-  const std::vector<std::string> files = Files();
-  for (const auto& name : foreign) {
-    EXPECT_NE(std::find(files.begin(), files.end(), name), files.end()) << name;
-  }
-  EXPECT_EQ(Get("a"), "1");
-  EXPECT_EQ(Get("b"), "2");
 }
 
 // ========================================================== Scans/iterators
@@ -608,63 +493,274 @@ TEST_F(EngineScanTest, IteratorKeepsCompactedTablesAlive) {
   EXPECT_GT(tables_before, 0);
 }
 
+// An end key that has versions in every source, and a deleted key at either
+// end of the range.
+TEST_F(EngineScanTest, BoundsOnOverwrittenAndDeletedKeys) {
+  ASSERT_OK(db_->Put("f", "newest"));  // versions in L1, MemTable
+  model_["f"] = "newest";
+  EXPECT_EQ(ScanRange(db_.get(), "d", "f"), ModelRange(model_, "d", "f"));
+  EXPECT_EQ(ScanRange(db_.get(), "f", "g"), (KVMap{{"f", "newest"}}));
+  EXPECT_EQ(ScanRange(db_.get(), "a", "bb"), ModelRange(model_, "a", "bb"));
+  EXPECT_EQ(ScanRange(db_.get(), "bb", "d"), ModelRange(model_, "bb", "d"));
+  EXPECT_TRUE(ScanRange(db_.get(), "bb", "bb").empty());
+}
+
+// The end is a key, not "no bound": before "" there is no key.
+TEST_F(EngineScanTest, EmptyEndKeyGivesAnEmptyRange) {
+  ASSERT_OK(db_->Put("", "the smallest key"));
+  EXPECT_TRUE(ScanRange(db_.get(), "", "").empty());
+  EXPECT_TRUE(ScanRange(db_.get(), "a", "").empty());
+  EXPECT_EQ(ScanRange(db_.get(), "", std::string(1, '\0')),
+            (KVMap{{"", "the smallest key"}}));
+}
+
+// Bounds are compared, never stored: they may be longer than any key.
+TEST_F(EngineScanTest, BoundsMayBeLongerThanTheLongestKey) {
+  const std::string after_c = "c" + std::string(kMaxKeySize + 10, 'x');
+  EXPECT_EQ(ScanRange(db_.get(), after_c, "f"), ModelRange(model_, "d", "f"));
+  EXPECT_EQ(ScanRange(db_.get(), "b", after_c), ModelRange(model_, "b", "d"));
+  auto it = db_->NewIterator();
+  it->Seek(after_c);
+  ASSERT_TRUE(it->Valid());
+  EXPECT_EQ(it->key(), "d");
+}
+
+// An iterator owns what it reads: it stays usable after Close and after the
+// engine object is gone.
+TEST_F(EngineScanTest, IteratorOutlivesTheEngine) {
+  auto before_close = db_->NewIterator();
+  auto range = db_->Scan("c", "f");
+  ASSERT_OK(db_->Close());
+  before_close->SeekToFirst();
+  EXPECT_EQ(Collect(before_close.get()), model_);
+  db_.reset();
+  before_close->SeekToFirst();
+  EXPECT_EQ(Collect(before_close.get()), model_);
+  EXPECT_EQ(Collect(range.get()), ModelRange(model_, "c", "f"));
+}
+
+// The same with tables that a compaction made obsolete: the iterator deletes
+// them when it is destroyed, after the engine.
+TEST_F(EngineScanTest, IteratorThatOutlivesTheEngineDeletesObsoleteTables) {
+  auto it = db_->NewIterator();
+  ASSERT_OK(db_->CompactAll());
+  const int live = static_cast<int>(db_->GetStats().level1_files);
+  db_.reset();
+  EXPECT_GT(CountFiles(FileType::kTableFile), live);
+  it->SeekToFirst();
+  EXPECT_EQ(Collect(it.get()), model_);
+  it.reset();
+  EXPECT_EQ(CountFiles(FileType::kTableFile), live);
+}
+
+// ----------------------------------------------- how much a read has to read
+
+// 100 keys in Level 1, one entry per block and ten per table, no cache: every
+// block that a read needs is one RandomAccessFile read.
+class EngineReadCostTest : public EngineTest {
+ protected:
+  void SetUp() override {
+    options_.env = &fault_;
+    options_.block_size = 1;
+    options_.target_file_size = 1000;
+    options_.block_cache_capacity = 0;
+    TurnOffAutomaticCompaction(&options_);
+    Open();
+    for (int i = 0; i < 100; ++i) {
+      ASSERT_OK(db_->Put(test::NumberKey(i), std::string(50, 'v')));
+    }
+    ASSERT_OK(db_->CompactAll());
+    ASSERT_GE(db_->GetStats().level1_files, 8u);
+  }
+  template <typename Read>
+  uint64_t ReadsOf(Read read) {
+    fault_.ResetCounters();
+    read();
+    return fault_.random_reads();
+  }
+};
+
+// Level 1 is one sorted sequence, so a scan needs blocks of the tables that
+// hold its range, and of no other.
+TEST_F(EngineReadCostTest, ScanOfOneKeyReadsOneTable) {
+  const uint64_t reads = ReadsOf([&] {
+    EXPECT_EQ(
+        ScanRange(db_.get(), test::NumberKey(55), test::NumberKey(56)).size(),
+        1u);
+  });
+  EXPECT_LE(reads, 2u);  // its block, and the one that ends the range
+  EXPECT_LE(ReadsOf([&] {
+              EXPECT_TRUE(ScanRange(db_.get(), "a", "b").empty());
+              EXPECT_TRUE(ScanRange(db_.get(), "x", "z").empty());
+            }),
+            1u);
+}
+
+TEST_F(EngineReadCostTest, ScanOfEverythingReadsEachBlockOnce) {
+  EXPECT_EQ(ReadsOf([&] { EXPECT_EQ(ScanAll(db_.get()).size(), 100u); }), 100u);
+}
+
+// A Level-0 table whose key range does not meet the range of the scan.
+TEST_F(EngineReadCostTest, ScanSkipsLevel0TablesOutsideItsRange) {
+  for (const char* key : {"a", "b", "c", "y", "z"}) {
+    ASSERT_OK(db_->Put(key, "v"));
+    ASSERT_OK(db_->FlushMemTable());
+  }
+  ASSERT_EQ(db_->GetStats().level0_files, 5u);
+  EXPECT_LE(ReadsOf([&] {
+              EXPECT_EQ(
+                  ScanRange(db_.get(), test::NumberKey(55), test::NumberKey(56))
+                      .size(),
+                  1u);
+            }),
+            2u);
+  // A table that begins at the end of the range is outside it; one that ends
+  // at its start is not. So: a block of one Level-0 table, and the first one
+  // of Level 1, whose key ends the scan.
+  EXPECT_EQ(ReadsOf([&] {
+              EXPECT_EQ(ScanRange(db_.get(), "b", "c"), (KVMap{{"b", "v"}}));
+            }),
+            2u);
+  EXPECT_EQ(ScanRange(db_.get(), "a", "b"), (KVMap{{"a", "v"}}));
+}
+
+// Once its table is live, a flushed MemTable is let go: its memory is free,
+// and the entry comes from the table.
+TEST_F(EngineReadCostTest, GetAfterAFlushReadsTheTable) {
+  ASSERT_OK(db_->Put("a", "v"));
+  EXPECT_EQ(ReadsOf([&] { EXPECT_EQ(Get("a"), "v"); }), 0u);
+  ASSERT_OK(db_->FlushMemTable());
+  EXPECT_EQ(ReadsOf([&] { EXPECT_EQ(Get("a"), "v"); }), 1u);
+}
+
+// The filter answers for nearly every key that a table does not hold.
+TEST_F(EngineReadCostTest, GetOfAMissingKeyRarelyReadsABlock) {
+  const uint64_t reads = ReadsOf([&] {
+    for (int i = 0; i < 99; ++i) {
+      EXPECT_EQ(Get(test::NumberKey(i) + "x"), "NOT_FOUND");
+    }
+  });
+  EXPECT_LE(reads, 10u);  // about 1 % of 99
+  EXPECT_EQ(ReadsOf([&] { EXPECT_EQ(Get(test::NumberKey(55)).size(), 50u); }),
+            1u);
+}
+
 // ================================================= Options and lifecycle
 
 TEST_F(EngineTest, CreateIfMissingAndErrorIfExists) {
   options_.create_if_missing = false;
-  EXPECT_TRUE(TryOpen().is_invalid_argument());
+  EXPECT_INVALID_ARGUMENT(TryOpen());
   EXPECT_TRUE(Files().empty());  // nothing was created
   options_.create_if_missing = true;
   Open();
   ASSERT_OK(db_->Close());
   options_.error_if_exists = true;
-  EXPECT_TRUE(TryOpen().is_invalid_argument());
+  EXPECT_INVALID_ARGUMENT(TryOpen());
   options_.error_if_exists = false;
   options_.create_if_missing = false;
   Open();
 }
 
 TEST_F(EngineTest, OptionsOutOfRangeAreInvalidArgument) {
-  const std::vector<std::pair<const char*, std::function<void(Options*)>>> bad = {
-      {"null comparator", [](Options* o) { o->comparator = nullptr; }},
-      {"write buffer", [](Options* o) { o->write_buffer_size = 1023; }},
-      {"block size", [](Options* o) { o->block_size = 0; }},
-      {"negative bloom bits", [](Options* o) { o->bloom_bits_per_key = -1; }},
-      {"restart interval", [](Options* o) { o->block_restart_interval = 0; }},
-      {"compaction trigger", [](Options* o) { o->level0_compaction_trigger = 1; }},
-      {"stop trigger", [](Options* o) {
-         o->level0_compaction_trigger = 4;
-         o->level0_stop_writes_trigger = 4;
-       }},
-      {"target file size", [](Options* o) { o->target_file_size = 0; }},
-      {"negative shard bits", [](Options* o) { o->cache_shard_bits = -1; }},
-      {"too many shard bits", [](Options* o) { o->cache_shard_bits = 9; }},
-  };
+  const std::vector<std::pair<const char*, std::function<void(Options*)>>> bad =
+      {
+          {"null comparator", [](Options* o) { o->comparator = nullptr; }},
+          {"write buffer", [](Options* o) { o->write_buffer_size = 1023; }},
+          {"block size", [](Options* o) { o->block_size = 0; }},
+          {"huge block size",
+           [](Options* o) { o->block_size = kMaxBlockSize + 1; }},
+          {"negative bloom bits",
+           [](Options* o) { o->bloom_bits_per_key = -1; }},
+          {"too many bloom bits",
+           [](Options* o) { o->bloom_bits_per_key = 65; }},
+          {"huge bloom bits",
+           [](Options* o) { o->bloom_bits_per_key = INT_MAX; }},
+          {"restart interval",
+           [](Options* o) { o->block_restart_interval = 0; }},
+          {"compaction trigger",
+           [](Options* o) { o->level0_compaction_trigger = 1; }},
+          {"stop trigger",
+           [](Options* o) {
+             o->level0_compaction_trigger = 4;
+             o->level0_stop_writes_trigger = 4;
+           }},
+          {"target file size", [](Options* o) { o->target_file_size = 0; }},
+          {"negative shard bits", [](Options* o) { o->cache_shard_bits = -1; }},
+          {"too many shard bits", [](Options* o) { o->cache_shard_bits = 9; }},
+          {"no open files", [](Options* o) { o->max_open_files = 0; }},
+          {"negative open files", [](Options* o) { o->max_open_files = -1; }},
+          {"a database that must not exist and must not be created",
+           [](Options* o) {
+             o->error_if_exists = true;
+             o->create_if_missing = false;
+           }},
+      };
   for (const auto& [name, change] : bad) {
     Options o = options_;
     change(&o);
     std::unique_ptr<StorageEngine> db;
-    EXPECT_TRUE(StorageEngine::Open(kDb, o, &db).is_invalid_argument()) << name;
+    EXPECT_INVALID_ARGUMENT(StorageEngine::Open(kDb, o, &db)) << name;
     EXPECT_EQ(db, nullptr) << name;
   }
   EXPECT_TRUE(Files().empty());
+}
 
-  // The boundaries themselves are accepted.
-  options_.write_buffer_size = 1024;
+TEST_F(EngineTest, EmptyPathIsInvalidArgument) {
+  EXPECT_INVALID_ARGUMENT(StorageEngine::Open("", options_, &db_));
+  EXPECT_EQ(db_, nullptr);
+}
+
+// The bounds that lsm/options.h states belong to the range: the engine works
+// with every option at its smallest value, and at its largest.
+class EngineOptionBoundsTest : public EngineTest {
+ protected:
+  void ExpectTheEngineWorks() {
+    Open();
+    KVMap model;
+    for (int i = 0; i < 300; ++i) {
+      const std::string key = test::NumberKey(i % 100);
+      model[key] = std::to_string(i);
+      ASSERT_OK(db_->Put(key, model[key]));
+      if (i == 100) {
+        ASSERT_OK(db_->FlushMemTable());
+      }
+    }
+    EXPECT_EQ(ScanAll(db_.get()), model);
+    ASSERT_OK(db_->CompactAll());
+    EXPECT_EQ(ScanAll(db_.get()), model);
+    Reopen();
+    EXPECT_EQ(ScanAll(db_.get()), model);
+    EXPECT_EQ(Get(test::NumberKey(5)), model[test::NumberKey(5)]);
+    EXPECT_OK(db_->CheckInvariants());
+  }
+};
+
+TEST_F(EngineOptionBoundsTest, EveryOptionAtItsSmallestValue) {
+  options_.write_buffer_size = kMinWriteBufferSize;
+  options_.block_size = 1;
   options_.bloom_bits_per_key = 0;
   options_.block_restart_interval = 1;
   options_.level0_compaction_trigger = 2;
   options_.level0_stop_writes_trigger = 3;
-  options_.cache_shard_bits = 8;
+  options_.target_file_size = 1;
   options_.block_cache_capacity = 0;
-  Open();
-  ASSERT_OK(db_->Put("k", "v"));
-  ASSERT_OK(db_->CompactAll());
-  EXPECT_EQ(Get("k"), "v");
-  options_.cache_shard_bits = 0;  // the lower end, with a cache this time
-  options_.block_cache_capacity = 1 << 20;
-  Reopen();
-  EXPECT_EQ(Get("k"), "v");
+  options_.cache_shard_bits = 0;
+  options_.max_open_files = 1;
+  ExpectTheEngineWorks();
+}
+
+TEST_F(EngineOptionBoundsTest, EveryOptionAtItsLargestValue) {
+  options_.write_buffer_size = SIZE_MAX;
+  options_.block_size = kMaxBlockSize;
+  options_.bloom_bits_per_key = kMaxBloomBitsPerKey;
+  options_.block_restart_interval = INT_MAX;
+  options_.level0_compaction_trigger = INT_MAX - 1;
+  options_.level0_stop_writes_trigger = INT_MAX;
+  options_.target_file_size = SIZE_MAX;
+  options_.block_cache_capacity = SIZE_MAX;
+  options_.cache_shard_bits = kMaxCacheShardBits;
+  options_.max_open_files = INT_MAX;
+  ExpectTheEngineWorks();
 }
 
 // A failed Open empties *db, also when it held an engine before.
@@ -673,7 +769,7 @@ TEST_F(EngineTest, FailedOpenLeavesNoEngine) {
   ASSERT_OK(db_->Put("k", "v"));
   Options bad = options_;
   bad.write_buffer_size = 0;
-  EXPECT_TRUE(StorageEngine::Open(kDb, bad, &db_).is_invalid_argument());
+  EXPECT_INVALID_ARGUMENT(StorageEngine::Open(kDb, bad, &db_));
   EXPECT_EQ(db_, nullptr);
   Open();  // the engine was closed, so the lock is free
   EXPECT_EQ(Get("k"), "v");
@@ -683,7 +779,7 @@ TEST_F(EngineTest, SecondOpenFailsWhileTheDatabaseIsLocked) {
   Open();
   std::unique_ptr<StorageEngine> other;
   const Status s = StorageEngine::Open(kDb, options_, &other);
-  EXPECT_TRUE(s.is_io_error()) << s.to_string();
+  EXPECT_IO_ERROR(s);
   EXPECT_EQ(other, nullptr);
   ASSERT_OK(db_->Put("k", "v"));  // the first engine is unaffected
   ASSERT_OK(db_->Close());
@@ -691,27 +787,50 @@ TEST_F(EngineTest, SecondOpenFailsWhileTheDatabaseIsLocked) {
   EXPECT_EQ(GetString(other.get(), "k"), "v");
 }
 
-class ReverseComparator final : public Comparator {
- public:
-  int Compare(std::string_view a, std::string_view b) const override {
-    return BytewiseComparator()->Compare(b, a);
-  }
-  const char* Name() const override { return "test.ReverseComparator"; }
-};
-
 TEST_F(EngineTest, OtherComparatorIsRejectedAtOpen) {
   Open();
   ASSERT_OK(db_->Put("k", "v"));
   ASSERT_OK(db_->FlushMemTable());
   ASSERT_OK(db_->Close());
-  static const ReverseComparator reverse;
+  static const test::ReverseComparator reverse;
   options_.comparator = &reverse;
   const Status s = TryOpen();
-  EXPECT_TRUE(s.is_invalid_argument()) << s.to_string();
+  EXPECT_INVALID_ARGUMENT(s);
+}
+
+// Keys that the comparator calls equal are one key, wherever it is stored: in
+// the MemTable, in Level 0, in Level 1 and after a reopen. The Bloom filter
+// hashes bytes, so it must not answer for such a comparator.
+TEST_F(EngineTest, EqualKeysWithDifferentBytesAreOneKey) {
+  static const test::CaseFoldComparator fold;
+  options_.comparator = &fold;
+  ASSERT_GT(options_.bloom_bits_per_key, 0);
+  Open();
+  ASSERT_OK(db_->Put("Alpha", "1"));
+  const auto expect_value = [&](const char* value, const char* where) {
+    for (const char* spelling : {"Alpha", "alpha", "ALPHA"}) {
+      EXPECT_EQ(Get(spelling), value) << where;
+    }
+  };
+  expect_value("1", "MemTable");
+  ASSERT_OK(db_->FlushMemTable());
+  expect_value("1", "Level 0");
+  ASSERT_OK(db_->CompactAll());
+  expect_value("1", "Level 1");
+  ASSERT_OK(db_->Put("aLPHA", "2"));  // overwrites the same key
+  expect_value("2", "MemTable over Level 1");
+  ASSERT_OK(db_->CompactAll());
+  EXPECT_EQ(CollectEntries(db_->Scan("ALPHA", "beta").get()),
+            (Entries{{"aLPHA", "2"}}));
+  Reopen();
+  expect_value("2", "reopened");
+  ASSERT_OK(db_->Delete("alphA"));
+  ASSERT_OK(db_->FlushMemTable());
+  expect_value("NOT_FOUND", "deleted");
 }
 
 TEST_F(EngineTest, ReverseComparatorOrdersScans) {
-  static const ReverseComparator reverse;
+  static const test::ReverseComparator reverse;
   options_.comparator = &reverse;
   Open();
   for (const char* k : {"a", "b", "c"}) {
@@ -731,21 +850,23 @@ TEST_F(EngineTest, CloseIsFinal) {
   Open();
   ASSERT_OK(db_->Put("a", "1"));
   ASSERT_OK(db_->Close());
-  EXPECT_TRUE(db_->Close().is_invalid_argument());
-  EXPECT_TRUE(db_->Put("b", "2").is_invalid_argument());
-  EXPECT_TRUE(db_->Delete("a").is_invalid_argument());
+  EXPECT_INVALID_ARGUMENT(db_->Close());
+  EXPECT_INVALID_ARGUMENT(db_->Put("b", "2"));
+  EXPECT_INVALID_ARGUMENT(db_->Delete("a"));
   std::string value;
-  EXPECT_TRUE(db_->Get("a", &value).is_invalid_argument());
-  EXPECT_TRUE(db_->Sync().is_invalid_argument());
-  EXPECT_TRUE(db_->FlushMemTable().is_invalid_argument());
-  EXPECT_TRUE(db_->CompactAll().is_invalid_argument());
+  EXPECT_INVALID_ARGUMENT(db_->Get("a", &value));
+  EXPECT_INVALID_ARGUMENT(db_->Sync());
+  EXPECT_INVALID_ARGUMENT(db_->FlushMemTable());
+  EXPECT_INVALID_ARGUMENT(db_->CompactAll());
+  EXPECT_INVALID_ARGUMENT(db_->CheckInvariants());
+  EXPECT_EQ(db_->GetStats().last_sequence, 1u);  // has no status: still works
   std::vector<std::unique_ptr<Iterator>> its;
   its.push_back(db_->Scan("a", "z"));
   its.push_back(db_->NewIterator());
   for (auto& it : its) {
     it->SeekToFirst();
     EXPECT_FALSE(it->Valid());
-    EXPECT_TRUE(it->status().is_invalid_argument());
+    EXPECT_INVALID_ARGUMENT(it->status());
   }
   Open();
   EXPECT_EQ(Get("a"), "1");
@@ -770,43 +891,33 @@ TEST_F(EngineTest, WritesWaitWhileLevel0IsFull) {
 // While Level 0 holds level0_stop_writes_trigger files, a write that needs
 // a new MemTable waits for the compaction. The compaction is held at its
 // first read of a table, so the wait is certain.
-TEST_F(EngineTest, WritesWaitWhileLevel0IsAtTheStopTrigger) {
-  // Three Level-0 tables, made with compactions off.
-  options_.write_buffer_size = 1024;
-  options_.level0_compaction_trigger = 100;
-  options_.level0_stop_writes_trigger = 101;
-  Open();
-  for (const char* key : {"a", "b", "c"}) {
-    ASSERT_OK(db_->Put(key, "v"));
-    ASSERT_OK(db_->FlushMemTable());
-  }
-  ASSERT_OK(db_->Close());
-
-  struct Gate {
-    std::mutex mu;
-    std::condition_variable cv;
-    bool held = false;  // the compaction waits at its first read
-    bool open = false;
-  };
-  auto gate = std::make_shared<Gate>();
-  fault_.SetReadHook([gate](const std::string& fname, uint64_t offset) {
-    if (!fname.ends_with(".sst") || offset != 0) {
-      return;  // not a data block: Table::Open reads the footer and index
+class EngineHeldCompactionTest : public EngineTest {
+ protected:
+  // Opens a database with three Level-0 tables ("a", "b" and "c") and returns
+  // while their compaction is held. By default three is the stop trigger.
+  void OpenWithAHeldCompaction(int stop_writes_trigger = 3) {
+    options_.write_buffer_size = 1024;
+    TurnOffAutomaticCompaction(&options_);
+    Open();
+    for (const char* key : {"a", "b", "c"}) {
+      ASSERT_OK(db_->Put(key, "v"));
+      ASSERT_OK(db_->FlushMemTable());
     }
-    std::unique_lock<std::mutex> lock(gate->mu);
-    gate->held = true;
-    gate->cv.notify_all();
-    gate->cv.wait(lock, [&] { return gate->open; });
-  });
-  options_.env = &fault_;
-  options_.level0_compaction_trigger = 2;
-  options_.level0_stop_writes_trigger = 3;
-  Open();  // the compaction of the three tables starts at once
-  {
-    std::unique_lock<std::mutex> lock(gate->mu);
-    EXPECT_TRUE(gate->cv.wait_for(lock, std::chrono::seconds(30),
-                                  [&] { return gate->held; }));
+    ASSERT_OK(db_->Close());
+    gate_.emplace(&fault_);
+    options_.env = &fault_;
+    options_.level0_compaction_trigger = 2;
+    options_.level0_stop_writes_trigger = stop_writes_trigger;
+    Open();  // the compaction starts at once
+    ASSERT_TRUE(gate_->WaitUntilHeld());
   }
+  void TearDown() override { gate_->Open(); }
+
+  std::optional<test::TableReadGate> gate_;
+};
+
+TEST_F(EngineHeldCompactionTest, WritesWaitWhileLevel0IsAtTheStopTrigger) {
+  OpenWithAHeldCompaction();
   const int logs = CountFiles(FileType::kWalFile);
   const std::string value(100, 'x');
   std::thread writer([&] {
@@ -816,17 +927,14 @@ TEST_F(EngineTest, WritesWaitWhileLevel0IsAtTheStopTrigger) {
   });
   // The writer fills the MemTable, then waits: no new WAL, and so no new
   // MemTable, while the compaction is held.
-  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+  const auto until =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
   while (std::chrono::steady_clock::now() < until &&
          CountFiles(FileType::kWalFile) == logs) {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
   EXPECT_EQ(CountFiles(FileType::kWalFile), logs);
-  {
-    std::lock_guard<std::mutex> lock(gate->mu);
-    gate->open = true;
-  }
-  gate->cv.notify_all();
+  gate_->Open();
   writer.join();
   for (int i = 0; i < 50; ++i) {
     EXPECT_EQ(Get(test::NumberKey(i)), value);
@@ -834,6 +942,124 @@ TEST_F(EngineTest, WritesWaitWhileLevel0IsAtTheStopTrigger) {
   EXPECT_EQ(Get("a"), "v");
   EXPECT_LE(db_->GetStats().level0_files, 3u);
   ASSERT_OK(db_->CheckInvariants());
+}
+
+// An error of the WAL ends the waits that only a flush or a compaction would
+// end otherwise: after the error neither runs any more.
+TEST_F(EngineHeldCompactionTest, WalErrorWakesTheThreadsThatWait) {
+  OpenWithAHeldCompaction();
+  ASSERT_OK(db_->Put("d", "v"));
+  std::atomic<bool> returned{false};
+  Status flushed;
+  std::thread flusher([&] {
+    flushed = db_->FlushMemTable();  // waits: Level 0 is full
+    returned = true;
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_FALSE(returned);
+  fault_.SetFailSync(true);
+  EXPECT_IO_ERROR(db_->Sync());
+  // The compaction is still held, so nothing but the error can end the wait.
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (!returned && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_TRUE(returned);
+  gate_->Open();
+  flusher.join();
+  EXPECT_IO_ERROR(flushed);
+}
+
+// What fails after the first error may be only its consequence, so the first
+// one stays.
+TEST_F(EngineHeldCompactionTest, LaterErrorsDoNotReplaceTheFirst) {
+  OpenWithAHeldCompaction();
+  ASSERT_OK(db_->Put("d", "v"));
+  fault_.SetFailSync(true);
+  const Status first = db_->Sync();  // of the log
+  EXPECT_IO_ERROR(first);
+  gate_->Open();  // now the compaction fails too: it cannot sync its table
+  EXPECT_EQ(db_->Close(), first);
+  EXPECT_EQ(db_->GetStats().compactions, 0u);
+}
+
+// Close ends the wait of a flush or a compaction that cannot run any more.
+TEST_F(EngineHeldCompactionTest, CloseEndsTheWaitOfFlushAndCompactAll) {
+  OpenWithAHeldCompaction();
+  ASSERT_OK(db_->Put("d", "v"));
+  Status flushed;
+  Status compacted;
+  std::thread flusher([&] { flushed = db_->FlushMemTable(); });
+  std::thread compactor([&] { compacted = db_->CompactAll(); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  std::thread closer([&] { EXPECT_OK(db_->Close()); });
+  // Close waits for the compaction that runs; the other two must not.
+  flusher.join();
+  compactor.join();
+  gate_->Open();
+  closer.join();
+  EXPECT_INVALID_ARGUMENT(flushed);
+  EXPECT_INVALID_ARGUMENT(compacted);
+  Open();
+  for (const char* key : {"a", "b", "c", "d"}) {
+    EXPECT_EQ(Get(key), "v") << key;
+  }
+}
+
+// The same for a flush whose MemTable is already switched, but which did not
+// start: it is not done, so FlushMemTable must not say OK.
+TEST_F(EngineHeldCompactionTest, CloseEndsTheWaitForAFlushThatDidNotStart) {
+  OpenWithAHeldCompaction(/*stop_writes_trigger=*/10);
+  const int logs = CountFiles(FileType::kWalFile);
+  ASSERT_OK(db_->Put("d", "v"));
+  Status flushed;
+  std::thread flusher([&] { flushed = db_->FlushMemTable(); });
+  while (CountFiles(FileType::kWalFile) == logs) {  // until the switch
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  std::thread closer([&] { EXPECT_OK(db_->Close()); });
+  flusher.join();
+  gate_->Open();
+  closer.join();
+  EXPECT_INVALID_ARGUMENT(flushed);
+  Open();
+  EXPECT_EQ(Get("d"), "v");  // from the log
+}
+
+// And for a compaction that did not start; the one that runs began before
+// CompactAll was called.
+TEST_F(EngineHeldCompactionTest,
+       CloseEndsTheWaitForACompactionThatDidNotStart) {
+  OpenWithAHeldCompaction();
+  Status compacted;
+  std::thread compactor([&] { compacted = db_->CompactAll(); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  std::thread closer([&] { EXPECT_OK(db_->Close()); });
+  compactor.join();
+  gate_->Open();
+  closer.join();
+  EXPECT_INVALID_ARGUMENT(compacted);
+}
+
+// When both are due, the flush comes first: writers may be waiting for it.
+TEST_F(EngineHeldCompactionTest, FlushComesBeforeACompaction) {
+  OpenWithAHeldCompaction(/*stop_writes_trigger=*/10);
+  std::thread compactor([&] { EXPECT_OK(db_->CompactAll()); });
+  // There is nothing to flush, so the request for the next compaction is in
+  // soon. If it is not, the test checks less, but does not fail.
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  const int logs = CountFiles(FileType::kWalFile);
+  for (int i = 0; CountFiles(FileType::kWalFile) == logs; ++i) {
+    ASSERT_LT(i, 1000);
+    EXPECT_OK(db_->Put(test::NumberKey(i), std::string(100, 'x')));
+  }
+  gate_->Open();
+  compactor.join();
+  // The compaction came after the flush, so it took the new table along.
+  const EngineStats stats = db_->GetStats();
+  EXPECT_GE(stats.flushes, 1u);
+  EXPECT_EQ(stats.level0_files, 0u);
 }
 
 // A compaction starts as soon as Level 0 holds level0_compaction_trigger
@@ -846,7 +1072,8 @@ TEST_F(EngineTest, CompactionStartsWhenLevel0ReachesTheTrigger) {
     ASSERT_OK(db_->Put(key, "v"));
     ASSERT_OK(db_->FlushMemTable());
   }
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(30);
   while (db_->GetStats().compactions == 0) {
     ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "no compaction";
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -907,7 +1134,20 @@ TEST_F(EngineTest, CheckInvariantsFindsATableOfTheWrongSize) {
       ASSERT_OK(file->Close());
     }
   }
-  EXPECT_TRUE(db_->CheckInvariants().is_corruption());
+  EXPECT_CORRUPTION(db_->CheckInvariants());
+}
+
+TEST_F(EngineTest, CheckInvariantsFindsAMissingLog) {
+  Open();
+  ASSERT_OK(db_->Put("k", "v"));
+  ASSERT_OK(db_->CheckInvariants());
+  ASSERT_EQ(CountFiles(FileType::kWalFile), 1);
+  for (const auto& name : Files()) {
+    if (name.ends_with(".log")) {
+      ASSERT_OK(env_->RemoveFile(std::string(kDb) + "/" + name));
+    }
+  }
+  EXPECT_CORRUPTION(db_->CheckInvariants());
 }
 
 // A database written by hand: a manifest whose last sequence number is
@@ -941,7 +1181,7 @@ TEST_F(EngineTest, SequenceNumbersEndAtTheMaximum) {
   WriteDatabase(env_.get(), kMaxSequenceNumber - 1, {});
   Open();
   ASSERT_OK(db_->Put("a", "1"));
-  EXPECT_TRUE(db_->Put("b", "2").is_invalid_argument());
+  EXPECT_INVALID_ARGUMENT(db_->Put("b", "2"));
   EXPECT_EQ(Get("a"), "1");
   EXPECT_EQ(Get("b"), "NOT_FOUND");
   Reopen();
@@ -953,7 +1193,7 @@ TEST_F(EngineTest, SequenceNumbersEndAtTheMaximum) {
 TEST_F(EngineTest, ReplayPastTheLastSequenceNumberIsCorruption) {
   WriteDatabase(env_.get(), kMaxSequenceNumber - 1, {"a", "b"});
   const Status s = TryOpen();
-  EXPECT_TRUE(s.is_corruption()) << s.to_string();
+  EXPECT_CORRUPTION(s);
 }
 
 // Close syncs the WAL and reports a failed sync.
@@ -962,7 +1202,7 @@ TEST_F(EngineTest, CloseReportsAFailedWalSync) {
   Open();
   ASSERT_OK(db_->Put("k", "v"));
   fault_.SetFailSync(true);
-  EXPECT_TRUE(db_->Close().is_io_error());
+  EXPECT_IO_ERROR(db_->Close());
   fault_.ClearFaults();
   Open();
   EXPECT_EQ(Get("k"), "v");  // appended before the sync
@@ -975,14 +1215,83 @@ TEST_F(EngineTest, CallsAfterCloseAreInvalidArgumentAfterAnErrorToo) {
   Open();
   ASSERT_OK(db_->Put("k", "v"));
   fault_.SetFailSync(true);
-  EXPECT_TRUE(db_->Sync().is_io_error());  // sticky from now on
+  EXPECT_IO_ERROR(db_->Sync());  // sticky from now on
   fault_.ClearFaults();
-  EXPECT_TRUE(db_->Close().is_io_error());
-  EXPECT_TRUE(db_->Put("k", "v").is_invalid_argument());
-  EXPECT_TRUE(db_->Delete("k").is_invalid_argument());
-  EXPECT_TRUE(db_->Sync().is_invalid_argument());
-  EXPECT_TRUE(db_->FlushMemTable().is_invalid_argument());
-  EXPECT_TRUE(db_->CompactAll().is_invalid_argument());
+  EXPECT_IO_ERROR(db_->Close());
+  EXPECT_INVALID_ARGUMENT(db_->Put("k", "v"));
+  EXPECT_INVALID_ARGUMENT(db_->Delete("k"));
+  std::string value;
+  EXPECT_INVALID_ARGUMENT(db_->Get("k", &value));
+  EXPECT_INVALID_ARGUMENT(db_->Scan("a", "z")->status());
+  EXPECT_INVALID_ARGUMENT(db_->NewIterator()->status());
+  EXPECT_INVALID_ARGUMENT(db_->Sync());
+  EXPECT_INVALID_ARGUMENT(db_->FlushMemTable());
+  EXPECT_INVALID_ARGUMENT(db_->CompactAll());
+  EXPECT_INVALID_ARGUMENT(db_->CheckInvariants());
+  EXPECT_INVALID_ARGUMENT(db_->Close());
+}
+
+// No key longer than kMaxKeySize was ever stored, so it is absent: Get needs
+// no other answer for it.
+TEST_F(EngineTest, GetOfAKeyAboveTheLimitIsNotFound) {
+  Open();
+  const std::string max_key(kMaxKeySize, 'k');
+  ASSERT_OK(db_->Put(max_key, "v"));
+  for (int round = 0; round < 2; ++round) {
+    EXPECT_EQ(Get(max_key), "v");
+    EXPECT_EQ(Get(max_key + "k"), "NOT_FOUND");
+    EXPECT_EQ(Get(std::string(2 * kMaxKeySize, 'k')), "NOT_FOUND");
+    ASSERT_OK(db_->CompactAll());
+  }
+}
+
+// Get, Scan and an iterator over many tables, none of them kept open for
+// longer than its turn.
+TEST_F(EngineTest, MaxOpenFilesLimitsTheOpenTables) {
+  options_.env = &fault_;
+  options_.max_open_files = 3;
+  options_.target_file_size = 500;
+  options_.block_size = 100;
+  options_.block_cache_capacity = 0;
+  Open();
+  KVMap model;
+  for (int i = 0; i < 400; ++i) {
+    model[test::NumberKey(i)] = std::string(20, 'v');
+    ASSERT_OK(db_->Put(test::NumberKey(i), model[test::NumberKey(i)]));
+  }
+  ASSERT_OK(db_->CompactAll());
+  ASSERT_GT(db_->GetStats().level1_files, 10u);
+  EXPECT_EQ(ScanAll(db_.get()), model);
+  for (int i = 0; i < 400; i += 7) {
+    EXPECT_EQ(Get(test::NumberKey(i)), model[test::NumberKey(i)]);
+  }
+  Reopen();
+  EXPECT_EQ(ScanAll(db_.get()), model);
+  EXPECT_LE(fault_.open_random_files(), 3);
+  // One more while a new table is read back before it is published.
+  EXPECT_LE(fault_.max_open_random_files(), 4);
+}
+
+// The system may allow the process fewer open files than the option asks for.
+TEST_F(EngineTest, TablesTakeAtMostHalfOfTheFilesTheSystemAllows) {
+  options_.env = &fault_;
+  options_.target_file_size = 500;
+  options_.block_size = 100;
+  options_.block_cache_capacity = 0;
+  ASSERT_GT(options_.max_open_files, 10);
+  for (const size_t limit : {9, 1}) {  // the half of 1 is still one table
+    fault_.SetMaxOpenFiles(limit);
+    Open();
+    KVMap model;
+    for (int i = 0; i < 400; ++i) {
+      model[test::NumberKey(i)] = std::string(20, 'v');
+      ASSERT_OK(db_->Put(test::NumberKey(i), model[test::NumberKey(i)]));
+    }
+    ASSERT_OK(db_->CompactAll());
+    ASSERT_GT(db_->GetStats().level1_files, 10u);
+    EXPECT_EQ(ScanAll(db_.get()), model);
+    EXPECT_EQ(fault_.open_random_files(), limit == 9 ? 4 : 1);
+  }
 }
 
 // A block read once is served by the block cache; without a cache every
@@ -1005,598 +1314,208 @@ TEST_F(EngineTest, BlockCacheServesRepeatedReads) {
   EXPECT_EQ(fault_.random_reads(), 1u);
 }
 
-// Open fails if the manifest cannot be updated; the WAL it made for the
-// new session is removed again, and the next Open works.
-TEST_F(EngineTest, FailedManifestUpdateAtOpenRemovesTheNewWal) {
+// Open fails if the manifest cannot be updated. The WAL it made for the new
+// session stays, because the manifest may name it all the same; the next Open
+// works and leaves one WAL.
+TEST_F(EngineTest, FailedManifestUpdateAtOpenIsRepairedByTheNextOpen) {
   Open();
   ASSERT_OK(db_->Put("k", "v"));
   ASSERT_OK(db_->FlushMemTable());  // an empty WAL: Open flushes nothing
   ASSERT_OK(db_->Close());
-  const int logs = CountFiles(FileType::kWalFile);
   options_.env = &fault_;
-  fault_.SetFailing(test::FaultOp::kRename, true);  // CURRENT is renamed into place
+  fault_.SetFailing(test::FaultOp::kRename,
+                    true);  // CURRENT is renamed into place
   const Status s = TryOpen();
-  EXPECT_TRUE(s.is_io_error()) << s.to_string();
+  EXPECT_IO_ERROR(s);
   EXPECT_EQ(db_, nullptr);
-  EXPECT_EQ(CountFiles(FileType::kWalFile), logs);
   EXPECT_EQ(CountFiles(FileType::kTempFile), 0);
   fault_.ClearFaults();
   Open();
   EXPECT_EQ(Get("k"), "v");
+  EXPECT_EQ(CountFiles(FileType::kWalFile), 1);
+  EXPECT_EQ(CountFiles(FileType::kManifestFile), 1);
+}
+
+// The tables that Open wrote from the log are of no use without a new log:
+// the old one still has their contents.
+TEST_F(EngineTest, FailedLogCreationAtOpenLeavesNoFile) {
+  Open();
+  ASSERT_OK(db_->Put("k", "v"));
+  ASSERT_OK(db_->Close());
+  const std::vector<std::string> files = Files();
+  options_.env = &fault_;
+  fault_.SetFaultSuffix(".log");
+  fault_.SetFailing(test::FaultOp::kOpenWrite, true);
+  EXPECT_IO_ERROR(TryOpen());
+  fault_.ClearFaults();
+  EXPECT_EQ(Files(), files);
+  Open();
+  EXPECT_EQ(Get("k"), "v");
+}
+
+// A full MemTable needs a new log. If its name cannot be made durable, the
+// write fails, the new file goes, and a later write tries again.
+TEST_F(EngineTest, FailedLogCreationFailsOneWriteOnly) {
+  options_.env = &fault_;
+  options_.write_buffer_size = 4 * 1024;
+  Open();
+  const std::vector<std::string> files = Files();
+  fault_.SetFailing(test::FaultOp::kSyncDir, true);
+  const std::string value(500, 'v');
+  int n = 0;
+  Status s;
+  while (s.ok() && n < 100) {
+    s = db_->Put(test::NumberKey(n), value);
+    n += s.ok() ? 1 : 0;
+  }
+  EXPECT_IO_ERROR(s);
+  EXPECT_GT(n, 1);
+  EXPECT_EQ(Files(), files);
+  fault_.ClearFaults();
+  ASSERT_OK(db_->Put(test::NumberKey(n), value));
+  Reopen();
+  for (int i = 0; i <= n; ++i) {
+    EXPECT_EQ(Get(test::NumberKey(i)), value);
+  }
+  EXPECT_EQ(Get(test::NumberKey(n + 1)), "NOT_FOUND");
 }
 
 // ===================================================================== D-01
 
-// 50,000 random puts and deletes on 500 keys, with small buffers and files
-// so that flushes and compactions run all the time. After every operation:
-// the touched key, a random key and a random small range are compared with
-// a std::map model; every 1,000 operations the whole state, the
-// invariants, and an iterator taken 1,000 operations earlier (an old
-// snapshot); every 10,000 operations (from op 5,000) the engine is
-// reopened.
-TEST_F(EngineTest, D01_MatchesStdMapAfterEveryOperation) {
-  options_.write_buffer_size = 8 * 1024;
-  options_.block_size = 512;
-  options_.level0_compaction_trigger = 3;
-  options_.level0_stop_writes_trigger = 6;
-  options_.target_file_size = 16 * 1024;
-  Open();
-  Random rnd(301);
-  KVMap model;
-  std::unique_ptr<Iterator> snapshot;
-  KVMap snapshot_model;
-  constexpr int kOps = 50000;
-  constexpr uint64_t kKeys = 500;
-  for (int i = 0; i < kOps; ++i) {
-    const std::string key = test::NumberKey(rnd.Uniform(kKeys));
-    if (rnd.Uniform(10) < 7) {
-      const std::string value = test::RandomString(&rnd, rnd.Uniform(120));
-      ASSERT_OK(db_->Put(key, value));
-      model[key] = value;
-    } else {
-      ASSERT_OK(db_->Delete(key));
-      model.erase(key);
+// Random puts and deletes with small buffers and files, so that flushes and
+// compactions run all the time. The model is a std::map with the order of the
+// engine's comparator. After every operation the touched key, a random key and
+// a random small range are compared with it; every 1,000 operations the whole
+// state, the invariants, and an iterator taken 1,000 operations earlier (an
+// old snapshot); every 5,000 operations the engine is reopened. Scans are
+// compared entry by entry, so their order counts.
+class EngineModelTest : public EngineTest {
+ protected:
+  struct Less {
+    const Comparator* cmp;
+    bool operator()(const std::string& a, const std::string& b) const {
+      return cmp->Compare(a, b) < 0;
     }
-    ASSERT_EQ(Get(key), Expected(model, key)) << "op " << i;
-    const std::string probe = test::NumberKey(rnd.Uniform(kKeys + 20));
-    ASSERT_EQ(Get(probe), Expected(model, probe)) << "op " << i;
-    const uint64_t lo = rnd.Uniform(kKeys);
-    const std::string start = test::NumberKey(lo);
-    const std::string end = test::NumberKey(lo + rnd.Uniform(8));
-    ASSERT_EQ(ScanRange(db_.get(), start, end), ModelRange(model, start, end))
-        << "op " << i;
+  };
+  using Model = std::map<std::string, std::string, Less>;
 
-    if (i % 1000 == 999) {
-      ASSERT_EQ(ScanAll(db_.get()), model) << "op " << i;
-      ASSERT_OK(db_->CheckInvariants());
-      if (snapshot) {
-        snapshot->SeekToFirst();
-        ASSERT_EQ(Collect(snapshot.get()), snapshot_model) << "op " << i;
+  void Run(const Comparator* cmp, std::vector<std::string> keys, int num_ops) {
+    options_.comparator = cmp;
+    options_.write_buffer_size = 8 * 1024;
+    options_.block_size = 512;
+    options_.level0_compaction_trigger = 3;
+    options_.level0_stop_writes_trigger = 6;
+    options_.target_file_size = 16 * 1024;
+    Open();
+    const Less less{cmp};
+    std::sort(keys.begin(), keys.end(), less);
+    Random rnd(301);
+    const std::vector<size_t> lengths = test::LengthsAroundVarintBoundary();
+    const auto any_key = [&] { return keys[rnd.Uniform(keys.size())]; };
+    const auto any_value = [&] {
+      // One value in 200 is as long as two write buffers.
+      const size_t n = rnd.Uniform(8) != 0 ? rnd.Uniform(120)
+                       : rnd.Uniform(25) != 0
+                           ? lengths[rnd.Uniform(lengths.size() - 1)]
+                           : lengths.back();
+      return test::RandomBytes(&rnd, n);
+    };
+
+    Model model(less);
+    std::unique_ptr<Iterator> snapshot;
+    Entries snapshot_model;
+    const auto scan_all = [&] {
+      auto it = db_->NewIterator();
+      it->SeekToFirst();
+      return CollectEntries(it.get());
+    };
+    for (int i = 0; i < num_ops; ++i) {
+      SCOPED_TRACE("operation " + std::to_string(i));
+      const std::string key = any_key();
+      model.erase(key);  // the newest spelling of a key replaces the older one
+      if (rnd.Uniform(10) < 7) {
+        const std::string value = any_value();
+        ASSERT_OK(db_->Put(key, value));
+        model.emplace(key, value);
+      } else {
+        ASSERT_OK(db_->Delete(key));
       }
-      snapshot = db_->NewIterator();
-      snapshot_model = model;
+      ASSERT_EQ(Get(key), Expected(model, key));
+      const std::string probe = any_key() + (rnd.Uniform(8) == 0 ? "?" : "");
+      ASSERT_EQ(Get(probe), Expected(model, probe));
+      const size_t first = rnd.Uniform(keys.size());
+      const size_t last = std::min(first + rnd.Uniform(8), keys.size() - 1);
+      ASSERT_EQ(CollectEntries(db_->Scan(keys[first], keys[last]).get()),
+                Entries(model.lower_bound(keys[first]),
+                        model.lower_bound(keys[last])));
+
+      if (i % 1000 == 999) {
+        ASSERT_EQ(scan_all(), Entries(model.begin(), model.end()));
+        ASSERT_OK(db_->CheckInvariants());
+        if (snapshot) {
+          snapshot->SeekToFirst();
+          ASSERT_EQ(CollectEntries(snapshot.get()), snapshot_model);
+        }
+        snapshot = db_->NewIterator();
+        snapshot_model = Entries(model.begin(), model.end());
+      }
+      if (i % 5000 == 2499) {
+        snapshot.reset();  // the next session deletes the files it may need
+        Reopen();
+        ASSERT_EQ(scan_all(), Entries(model.begin(), model.end()));
+      }
     }
-    if (i % 10000 == 4999) {
-      snapshot.reset();  // iterators end before the engine
-      Reopen();
-      ASSERT_EQ(ScanAll(db_.get()), model) << "after reopen at op " << i;
-    }
+    // Counted since the last reopen.
+    const EngineStats stats = db_->GetStats();
+    EXPECT_GT(stats.flushes, 5u);
+    EXPECT_GT(stats.compactions, 2u);
   }
-  const EngineStats stats = db_->GetStats();
-  // Counted since the last reopen (5,000 operations).
-  EXPECT_GT(stats.flushes, 20u);
-  EXPECT_GT(stats.compactions, 5u);
-}
-
-// ======================================================== Crash workloads
-
-struct WorkOp {
-  enum Kind { kPut, kDelete, kFlush, kCompact } kind;
-  std::string key;
-  std::string value;
 };
 
-std::vector<WorkOp> CrashWorkload(int n) {
-  Random rnd(17);
-  std::vector<WorkOp> ops;
-  for (int i = 0; i < n; ++i) {
-    WorkOp op{WorkOp::kPut, test::NumberKey(rnd.Uniform(30)), ""};
-    const uint64_t r = rnd.Uniform(25);
-    if (r == 0) {
-      op.kind = WorkOp::kFlush;
-    } else if (r == 1) {
-      op.kind = WorkOp::kCompact;
-    } else if (r < 6) {
-      op.kind = WorkOp::kDelete;
-    } else {
-      op.value = test::RandomString(&rnd, 10 + rnd.Uniform(60));
-    }
-    ops.push_back(std::move(op));
-  }
-  return ops;
+TEST_F(EngineModelTest, D01_MatchesStdMapAfterEveryOperation) {
+  Run(BytewiseComparator(), test::KeysOfEveryShape(300), 50000);
 }
 
-Status Execute(StorageEngine* db, const WorkOp& op) {
-  switch (op.kind) {
-    case WorkOp::kPut:
-      return db->Put(op.key, op.value);
-    case WorkOp::kDelete:
-      return db->Delete(op.key);
-    case WorkOp::kFlush:
-      return db->FlushMemTable();
-    case WorkOp::kCompact:
-      return db->CompactAll();
-  }
-  return Status::OK();
+TEST_F(EngineModelTest, MatchesStdMapInReverseOrder) {
+  static const test::ReverseComparator reverse;
+  Run(&reverse, test::KeysOfEveryShape(300), 10000);
 }
 
-void ApplyOp(KVMap* model, const WorkOp& op) {
-  if (op.kind == WorkOp::kPut) {
-    (*model)[op.key] = op.value;
-  } else if (op.kind == WorkOp::kDelete) {
-    model->erase(op.key);
-  }
-}
-
-KVMap ModelAfter(const std::vector<WorkOp>& ops, size_t n) {
-  KVMap model;
-  for (size_t i = 0; i < n && i < ops.size(); ++i) {
-    ApplyOp(&model, ops[i]);
-  }
-  return model;
-}
-
-// Small buffers and files: the workload flushes and compacts often.
-Options CrashOptions(Env* env) {
-  Options options;
-  options.env = env;
-  options.write_buffer_size = 1024;
-  options.block_size = 1024;
-  options.level0_compaction_trigger = 2;
-  options.level0_stop_writes_trigger = 3;
-  options.target_file_size = 2048;
-  return options;
-}
-
-// Opens the database in the image and checks that it is usable: a new
-// write survives a further reopen. Returns the recovered contents.
-KVMap RecoverImage(const test::PowerCutEnv::Image& image, uint64_t crash_point) {
-  auto env = NewMemEnv();
-  EXPECT_OK(test::PowerCutEnv::Restore(image, env.get()));
-  const Options options = CrashOptions(env.get());
-  std::unique_ptr<StorageEngine> db;
-  const Status s = StorageEngine::Open(kDb, options, &db);
-  EXPECT_OK(s) << "crash point " << crash_point;
-  if (!s.ok()) {
-    return {{"<open failed>", s.to_string()}};
-  }
-  const KVMap state = ScanAll(db.get());
-  EXPECT_OK(db->CheckInvariants()) << "crash point " << crash_point;
-  EXPECT_OK(db->Put("zzz-after-crash", "x"));
-  EXPECT_OK(db->Close());
-  db.reset();
-  EXPECT_OK(StorageEngine::Open(kDb, options, &db));
-  if (db) {
-    KVMap expected = state;
-    expected["zzz-after-crash"] = "x";
-    EXPECT_EQ(ScanAll(db.get()), expected) << "crash point " << crash_point;
-  }
-  return state;
-}
-
-// A power cut before each mutating file-system call of a workload with
-// sync_wal: recovery returns exactly the acknowledged writes (plus, at
-// most, the one write in flight at the cut). Covers flushes, compactions,
-// WAL switches and manifest updates.
-TEST(EngineCrashTest, EveryCrashPointKeepsTheAcknowledgedWrites) {
-  const auto ops = CrashWorkload(60);
-  uint64_t n = 1;
-  for (;; ++n) {
-    ASSERT_LT(n, 50000u);
-    auto base = NewMemEnv();
-    test::PowerCutEnv env(base.get());
-    env.SetCrashPoint(n);
-    Options options = CrashOptions(&env);
-    options.sync_wal = true;
-    std::unique_ptr<StorageEngine> db;
-    ASSERT_OK(StorageEngine::Open(kDb, options, &db));
-    size_t acked = 0;  // ops that returned before the cut
-    for (size_t i = 0; i < ops.size(); ++i) {
-      ASSERT_OK(Execute(db.get(), ops[i]));
-      if (env.mutating_ops() < n) {
-        acked = i + 1;
-      }
-    }
-    ASSERT_OK(db->Close());
-    db.reset();
-    const auto image = env.crash_image();
-    if (!image) {
-      break;  // this run had fewer than n mutating calls
-    }
-    const KVMap state = RecoverImage(*image, n);
-    const KVMap before = ModelAfter(ops, acked);
-    const KVMap after = ModelAfter(ops, acked + 1);
-    ASSERT_TRUE(state == before || state == after)
-        << "crash point " << n << ", " << acked << " ops acknowledged, "
-        << state.size() << " keys recovered, expected " << before.size();
-  }
-  EXPECT_GT(n, 200u);
-  std::printf("crash points: %llu\n", static_cast<unsigned long long>(n));
-}
-
-// Without sync_wal, Sync() is the durability point: after a power cut the
-// state is the model after some prefix of the writes that includes every
-// write before the last completed Sync().
-TEST(EngineCrashTest, EveryCrashPointKeepsTheWritesBeforeSync) {
-  auto ops = CrashWorkload(60);
-  for (size_t i = 0; i < ops.size(); i += 10) {
-    ops[i].kind = WorkOp::kFlush;  // a flush also syncs; keep some
-  }
-  uint64_t n = 1;
-  for (;; n += 2) {
-    ASSERT_LT(n, 50000u);
-    auto base = NewMemEnv();
-    test::PowerCutEnv env(base.get());
-    env.SetCrashPoint(n);
-    std::unique_ptr<StorageEngine> db;
-    ASSERT_OK(StorageEngine::Open(kDb, CrashOptions(&env), &db));
-    size_t synced = 0;
-    for (size_t i = 0; i < ops.size(); ++i) {
-      ASSERT_OK(Execute(db.get(), ops[i]));
-      if (i % 7 == 6) {
-        ASSERT_OK(db->Sync());
-        if (env.mutating_ops() < n) {
-          synced = i + 1;
-        }
-      }
-    }
-    ASSERT_OK(db->Close());
-    db.reset();
-    const auto image = env.crash_image();
-    if (!image) {
-      break;
-    }
-    const KVMap state = RecoverImage(*image, n);
-    bool is_prefix = false;
-    for (size_t m = synced; m <= ops.size() && !is_prefix; ++m) {
-      is_prefix = state == ModelAfter(ops, m);
-    }
-    ASSERT_TRUE(is_prefix) << "crash point " << n << ", synced through op "
-                           << synced;
-  }
-  EXPECT_GT(n, 100u);
-}
-
-TEST(EngineDurabilityTest, SyncCoversWritesOfEarlierMemTables) {
-  auto base = NewMemEnv();
-  test::PowerCutEnv env(base.get());
-  Options options = CrashOptions(&env);
-  options.level0_compaction_trigger = 100;
-  options.level0_stop_writes_trigger = 101;
-  std::unique_ptr<StorageEngine> db;
-  ASSERT_OK(StorageEngine::Open(kDb, options, &db));
-  KVMap model;
-  for (int i = 0; i < 200; ++i) {
-    model[test::NumberKey(i)] = std::string(20, 'v');
-    ASSERT_OK(db->Put(test::NumberKey(i), model[test::NumberKey(i)]));
-  }
-  ASSERT_OK(db->Sync());
-  const auto image = env.DurableImage();
-  ASSERT_OK(db->Put("unsynced", "x"));
-  EXPECT_EQ(RecoverImage(image, 0), model);
-  ASSERT_OK(db->Close());
-}
-
-// ========================================================= Failed calls
-
-// Fail each file-system call of a workload in turn (a process crash keeps
-// everything written). Every operation returns OK or the I/O error; the
-// next Open succeeds and returns the acknowledged writes, plus at most the
-// write that failed while it was being logged.
-TEST(EngineFaultTest, EveryFailedCallKeepsTheAcknowledgedWrites) {
-  const auto ops = CrashWorkload(40);
-  uint64_t k = 1;
-  for (;; ++k) {
-    ASSERT_LT(k, 50000u);
-    auto base = NewMemEnv();
-    test::FaultInjectionEnv env(base.get());
-    Options options = CrashOptions(&env);
-    options.sync_wal = true;
-    std::unique_ptr<StorageEngine> db;
-    ASSERT_OK(StorageEngine::Open(kDb, options, &db));
-    env.FailNthCall(k);
-    KVMap acked;
-    std::optional<WorkOp> in_flight;  // failed write that may be logged
-    for (const auto& op : ops) {
-      const Status s = Execute(db.get(), op);
-      if (s.ok()) {
-        ApplyOp(&acked, op);
-        in_flight.reset();
-      } else {
-        ASSERT_TRUE(s.is_io_error()) << "call " << k << ": " << s.to_string();
-        if (!in_flight && (op.kind == WorkOp::kPut || op.kind == WorkOp::kDelete)) {
-          in_flight = op;
-        }
-      }
-    }
-    const Status close_status = db->Close();
-    db.reset();
-    const bool injected = env.fault_injected();
-    env.ClearFaults();
-    if (!injected) {
-      ASSERT_OK(close_status);
-    }
-
-    ASSERT_OK(StorageEngine::Open(kDb, options, &db)) << "call " << k;
-    const KVMap state = ScanAll(db.get());
-    KVMap with_in_flight = acked;
-    if (in_flight) {
-      ApplyOp(&with_in_flight, *in_flight);
-    }
-    ASSERT_TRUE(state == acked || state == with_in_flight) << "call " << k;
-    ASSERT_OK(db->CheckInvariants()) << "call " << k;
-    ASSERT_OK(db->Close());  // waits for background work of this session
-    // Open removed what the failed session left behind.
-    for (const auto& name : test::ListDir(base.get(), kDb)) {
-      EXPECT_EQ(name.find(".tmp"), std::string::npos) << "call " << k;
-    }
-    if (!injected) {
-      break;
+// Every key has several spellings.
+TEST_F(EngineModelTest, MatchesStdMapWhenEqualKeysDifferInBytes) {
+  static const test::CaseFoldComparator fold;
+  std::vector<std::string> keys;
+  for (int i = 0; i < 150; ++i) {
+    for (const char* prefix : {"key", "Key", "KEY"}) {
+      keys.push_back(prefix + std::to_string(i));
     }
   }
-  EXPECT_GT(k, 200u);
-}
-
-// Fail each call of a recovery that replays and flushes several MemTables.
-// Open returns the error or succeeds; either way the next Open succeeds
-// with every write.
-TEST(EngineFaultTest, EveryFailedCallDuringRecoveryIsHarmless) {
-  FileImage saved;
-  KVMap model;
-  {
-    auto env = NewMemEnv();
-    Options options = CrashOptions(env.get());
-    options.write_buffer_size = 1 << 20;  // all in the WAL
-    std::unique_ptr<StorageEngine> db;
-    ASSERT_OK(StorageEngine::Open(kDb, options, &db));
-    for (int i = 0; i < 50; ++i) {
-      model[test::NumberKey(i)] = std::string(40, 'v');
-      ASSERT_OK(db->Put(test::NumberKey(i), model[test::NumberKey(i)]));
-    }
-    ASSERT_OK(db->Close());
-    saved = SaveFiles(env.get(), kDb);
-  }
-  uint64_t k = 1;
-  for (;; ++k) {
-    ASSERT_LT(k, 50000u);
-    auto base = NewMemEnv();
-    LoadFiles(base.get(), kDb, saved);
-    test::FaultInjectionEnv env(base.get());
-    Options options = CrashOptions(&env);  // 1 KiB: several flushes
-    // No compaction after the recovery: only Open's own calls can fail.
-    options.level0_compaction_trigger = 100;
-    options.level0_stop_writes_trigger = 101;
-    env.FailNthCall(k);
-    std::unique_ptr<StorageEngine> db;
-    const Status s = StorageEngine::Open(kDb, options, &db);
-    const bool injected = env.fault_injected();
-    env.ClearFaults();
-    if (s.ok()) {
-      EXPECT_EQ(ScanAll(db.get()), model) << "call " << k;
-      db->Close().IgnoreError();
-      db.reset();
-    }
-    ASSERT_OK(StorageEngine::Open(kDb, options, &db)) << "call " << k;
-    ASSERT_EQ(ScanAll(db.get()), model) << "call " << k;
-    ASSERT_OK(db->CheckInvariants()) << "call " << k;
-    ASSERT_OK(db->Close());
-    if (!injected) {
-      ASSERT_OK(s);
-      break;
-    }
-  }
-  EXPECT_GT(k, 50u);
-}
-
-// A flush that fails (disk full) stops further writes with the error; the
-// writes stay in the WAL and come back at the next Open.
-TEST(EngineFaultTest, FailedFlushStopsWritesAndReopenRecoversThem) {
-  auto base = NewMemEnv();
-  test::FaultInjectionEnv env(base.get());
-  Options options = CrashOptions(&env);
-  std::unique_ptr<StorageEngine> db;
-  ASSERT_OK(StorageEngine::Open(kDb, options, &db));
-  for (int i = 0; i < 10; ++i) {
-    ASSERT_OK(db->Put(test::NumberKey(i), "v"));
-  }
-  env.SetFaultSuffix(".tmp");  // table files are written as .tmp first
-  env.SetFailing(test::FaultOp::kAppend, true);
-  const Status flush = db->FlushMemTable();
-  EXPECT_TRUE(flush.is_io_error()) << flush.to_string();
-  EXPECT_TRUE(db->Put("later", "x").is_io_error());  // sticky
-  EXPECT_EQ(GetString(db.get(), test::NumberKey(3)), "v");  // reads go on
-  EXPECT_TRUE(db->Close().is_io_error());
-  db.reset();
-  env.ClearFaults();
-  ASSERT_OK(StorageEngine::Open(kDb, options, &db));
-  for (int i = 0; i < 10; ++i) {
-    EXPECT_EQ(GetString(db.get(), test::NumberKey(i)), "v");
-  }
-  EXPECT_EQ(GetString(db.get(), "later"), "NOT_FOUND");
-}
-
-// A failed Sync is reported, and the engine stops taking writes: it cannot
-// tell what of the WAL is durable. Reads go on, and a reopen recovers what
-// the WAL holds.
-TEST(EngineFaultTest, FailedSyncIsStickyAndReopenRecovers) {
-  auto base = NewMemEnv();
-  test::FaultInjectionEnv env(base.get());
-  Options options;
-  options.env = &env;
-  std::unique_ptr<StorageEngine> db;
-  ASSERT_OK(StorageEngine::Open(kDb, options, &db));
-  ASSERT_OK(db->Put("a", "1"));
-  ASSERT_OK(db->Sync());
-  ASSERT_OK(db->Put("b", "2"));
-  env.SetFailSync(true);
-  const Status sync = db->Sync();
-  EXPECT_TRUE(sync.is_io_error()) << sync.to_string();
-  env.ClearFaults();
-  EXPECT_TRUE(db->Put("c", "3").is_io_error());  // sticky
-  EXPECT_TRUE(db->Sync().is_io_error());
-  EXPECT_EQ(GetString(db.get(), "b"), "2");
-  EXPECT_TRUE(db->Close().is_io_error());
-  db.reset();
-  ASSERT_OK(StorageEngine::Open(kDb, options, &db));
-  EXPECT_EQ(GetString(db.get(), "a"), "1");
-  EXPECT_EQ(GetString(db.get(), "b"), "2");  // appended before the failure
-  EXPECT_EQ(GetString(db.get(), "c"), "NOT_FOUND");
-}
-
-// ===================================================================== S-02
-
-// 16 threads at once (design doc 6.2): 6 writers on their own keys, 7
-// readers checking that a key's version never goes back, 2 scanners
-// checking order and the shape of values, and one thread forcing flushes
-// and compactions. Afterwards the state is exactly the last write of each
-// key, also after a reopen. CI runs this under ThreadSanitizer.
-TEST(EngineConcurrencyTest, S02_SixteenThreadsMixed) {
-  auto env = NewMemEnv();
-  Options options;
-  options.env = env.get();
-  options.write_buffer_size = 8 * 1024;
-  options.level0_compaction_trigger = 3;
-  options.level0_stop_writes_trigger = 8;
-  options.target_file_size = 16 * 1024;
-  std::unique_ptr<StorageEngine> db;
-  ASSERT_OK(StorageEngine::Open(kDb, options, &db));
-
-  constexpr int kWriters = 6, kReaders = 7, kScanners = 2;
-  constexpr int kThreads = kWriters + kReaders + kScanners + 1;
-  static_assert(kThreads == 16);
-  constexpr int kKeysPerWriter = 40;
-  constexpr int kWritesPerWriter = 2000;
-  auto key_of = [](int w, int j) {
-    return "w" + std::to_string(w) + "-" + test::NumberKey(j, 3);
-  };
-  // value = key ":" version
-  auto version_of = [](const std::string& key, const std::string& value) -> long {
-    if (value.compare(0, key.size() + 1, key + ":") != 0) {
-      return -1;
-    }
-    return std::stol(value.substr(key.size() + 1));
-  };
-
-  std::latch start(kThreads);
-  std::atomic<int> writers_done{0};
-  std::atomic<int> errors{0};
-  std::vector<std::thread> threads;
-  for (int w = 0; w < kWriters; ++w) {
-    threads.emplace_back([&, w] {
-      start.arrive_and_wait();
-      for (int i = 0; i < kWritesPerWriter; ++i) {
-        const std::string key = key_of(w, i % kKeysPerWriter);
-        const Status s = i % 50 == 49 ? db->Delete(key)
-                                      : db->Put(key, key + ":" + std::to_string(i));
-        if (!s.ok()) {
-          ++errors;
-        }
-      }
-      ++writers_done;
-    });
-  }
-  for (int r = 0; r < kReaders; ++r) {
-    threads.emplace_back([&, r] {
-      Random rnd(100 + r);
-      std::map<std::string, long> last_seen;
-      start.arrive_and_wait();
-      while (writers_done.load() < kWriters) {
-        const std::string key =
-            key_of(static_cast<int>(rnd.Uniform(kWriters)), static_cast<int>(rnd.Uniform(kKeysPerWriter)));
-        std::string value;
-        const Status s = db->Get(key, &value);
-        if (s.is_not_found()) {
-          continue;  // deleted (deletes also have increasing positions)
-        }
-        const long v = s.ok() ? version_of(key, value) : -1;
-        if (v < 0 || v < last_seen[key]) {
-          ++errors;
-        }
-        last_seen[key] = v;
-      }
-    });
-  }
-  for (int sc = 0; sc < kScanners; ++sc) {
-    threads.emplace_back([&, sc] {
-      Random rnd(200 + sc);
-      start.arrive_and_wait();
-      while (writers_done.load() < kWriters) {
-        const int w = static_cast<int>(rnd.Uniform(kWriters));
-        auto it = db->Scan(key_of(w, 0), key_of(w + 1, 0));
-        std::string prev;
-        for (; it->Valid(); it->Next()) {
-          const std::string key(it->key());
-          if ((!prev.empty() && key <= prev) || version_of(key, std::string(it->value())) < 0) {
-            ++errors;
-          }
-          prev = key;
-        }
-        if (!it->status().ok()) {
-          ++errors;
-        }
-      }
-    });
-  }
-  threads.emplace_back([&] {
-    start.arrive_and_wait();
-    for (int i = 0; writers_done.load() < kWriters; ++i) {
-      const Status s = i % 3 == 2 ? db->CompactAll() : db->FlushMemTable();
-      if (!s.ok()) {
-        ++errors;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
-  });
-  for (auto& t : threads) {
-    t.join();
-  }
-  EXPECT_EQ(errors.load(), 0);
-
-  KVMap expected;
-  for (int w = 0; w < kWriters; ++w) {
-    for (int i = 0; i < kWritesPerWriter; ++i) {
-      const std::string key = key_of(w, i % kKeysPerWriter);
-      if (i % 50 == 49) {
-        expected.erase(key);
-      } else {
-        expected[key] = key + ":" + std::to_string(i);
-      }
-    }
-  }
-  EXPECT_EQ(ScanAll(db.get()), expected);
-  ASSERT_OK(db->CheckInvariants());
-  ASSERT_OK(db->Close());
-  db.reset();
-  ASSERT_OK(StorageEngine::Open(kDb, options, &db));
-  EXPECT_EQ(ScanAll(db.get()), expected);
+  Run(&fold, keys, 10000);
 }
 
 // ========================================================= Real file system
 
-TEST(EngineStdEnvTest, WorksOnTheRealFileSystem) {
-  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-  const std::string dir = (std::filesystem::temp_directory_path() /
-                           ("lsm_engine_test_" + std::to_string(stamp)))
-                              .generic_string();
-  struct Cleanup {
-    std::string dir;
-    ~Cleanup() {
-      std::error_code ec;
-      std::filesystem::remove_all(dir, ec);
-    }
-  } cleanup{dir};
+// A directory of its own, removed with its contents afterwards.
+class EngineStdEnvTest : public ::testing::Test {
+ protected:
+  EngineStdEnvTest()
+      : dir_(
+            (std::filesystem::temp_directory_path() /
+             ("lsm_engine_test_" +
+              std::to_string(
+                  std::chrono::steady_clock::now().time_since_epoch().count())))
+                .generic_string()) {}
+  ~EngineStdEnvTest() override {
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
+  }
 
-  Options options;  // env = nullptr: Env::Default()
+  const std::string dir_;
+};
+
+TEST_F(EngineStdEnvTest, WorksOnTheRealFileSystem) {
+  const std::string& dir = dir_;
+  Options options;                      // env = nullptr: Env::Default()
   options.write_buffer_size = 1 << 20;  // few fsyncs: they are slow
   options.level0_compaction_trigger = 2;
   options.level0_stop_writes_trigger = 4;
@@ -1605,7 +1524,7 @@ TEST(EngineStdEnvTest, WorksOnTheRealFileSystem) {
     std::unique_ptr<StorageEngine> db;
     ASSERT_OK(StorageEngine::Open(dir, options, &db));
     std::unique_ptr<StorageEngine> second;
-    EXPECT_TRUE(StorageEngine::Open(dir, options, &second).is_io_error());
+    EXPECT_IO_ERROR(StorageEngine::Open(dir, options, &second));
     for (int i = 0; i < 1000; ++i) {
       const std::string key = test::NumberKey(i % 300);
       model[key] = std::to_string(i);
@@ -1627,6 +1546,97 @@ TEST(EngineStdEnvTest, WorksOnTheRealFileSystem) {
   EXPECT_EQ(ScanAll(db.get()), model);
   ASSERT_OK(db->CheckInvariants());
 }
+
+#if !defined(_WIN32)
+// While it lives, the process may open only this many files more.
+class LimitOpenFiles {
+ public:
+  explicit LimitOpenFiles(int more) {
+    EXPECT_EQ(getrlimit(RLIMIT_NOFILE, &saved_), 0);
+    const int next_free = dup(0);  // the smallest number that is not in use
+    EXPECT_GE(next_free, 0);
+    EXPECT_EQ(close(next_free), 0);
+    const rlimit low{static_cast<rlim_t>(next_free + more), saved_.rlim_max};
+    EXPECT_EQ(setrlimit(RLIMIT_NOFILE, &low), 0);
+  }
+  ~LimitOpenFiles() { setrlimit(RLIMIT_NOFILE, &saved_); }
+
+ private:
+  rlimit saved_{};
+};
+
+Options ManySmallTables() {
+  Options options;
+  options.write_buffer_size = 4 << 20;
+  options.block_size = 256;
+  options.target_file_size = 1024;
+  return options;
+}
+
+// A database with more tables than the process may have files open: the
+// engine stays at max_open_files and a few more (options.h).
+TEST_F(EngineStdEnvTest, ManyTablesUnderALowLimitOfOpenFiles) {
+  Options options = ManySmallTables();
+  options.max_open_files = 8;
+  std::unique_ptr<StorageEngine> db;
+  ASSERT_OK(StorageEngine::Open(dir_, options, &db));
+  KVMap model;
+  auto write = [&](int from, int to) {
+    for (int i = from; i < to; ++i) {
+      model[test::NumberKey(i)] = std::string(50, 'v');
+      ASSERT_OK(db->Put(test::NumberKey(i), model[test::NumberKey(i)]));
+    }
+  };
+  write(0, 1500);
+  ASSERT_OK(db->CompactAll());
+  ASSERT_GT(db->GetStats().level1_files, 50u);
+
+  // The tables that are open now already have their numbers. Leave room for
+  // the rest of the 8, and for the 6 other files.
+  const LimitOpenFiles limit(14);
+
+  EXPECT_EQ(ScanAll(db.get()), model);
+  write(1000, 1100);
+  ASSERT_OK(db->CompactAll());
+  for (int i = 0; i < 1500; i += 13) {
+    EXPECT_EQ(GetString(db.get(), test::NumberKey(i)), std::string(50, 'v'));
+  }
+  ASSERT_OK(db->Close());
+  db.reset();
+  ASSERT_OK(StorageEngine::Open(dir_, options, &db));
+  EXPECT_EQ(ScanAll(db.get()), model);
+  ASSERT_OK(db->CheckInvariants());
+}
+
+// The same with the default max_open_files, which is above the limit: nobody
+// has to know the option to open a large database.
+TEST_F(EngineStdEnvTest, DefaultOptionsFitTheLimitOfOpenFiles) {
+  const Options options = ManySmallTables();
+  KVMap model;
+  auto write = [&](StorageEngine* db, const std::string& value) {
+    for (int i = 0; i < 1500; ++i) {
+      model[test::NumberKey(i)] = value;
+      ASSERT_OK(db->Put(test::NumberKey(i), value));
+    }
+    ASSERT_OK(db->CompactAll());
+    ASSERT_GT(db->GetStats().level1_files, 50u);
+  };
+  std::unique_ptr<StorageEngine> db;
+  ASSERT_OK(StorageEngine::Open(dir_, options, &db));
+  write(db.get(), std::string(50, 'v'));
+  ASSERT_OK(db->Close());
+  db.reset();
+  const LimitOpenFiles limit(40);
+  ASSERT_GT(static_cast<size_t>(options.max_open_files),
+            Env::Default()->MaxOpenFiles());
+  ASSERT_OK(StorageEngine::Open(dir_, options, &db));
+  EXPECT_EQ(ScanAll(db.get()), model);
+  write(db.get(), std::string(60, 'w'));
+  EXPECT_EQ(ScanAll(db.get()), model);
+  ASSERT_OK(db->CheckInvariants());
+  ASSERT_OK(db->Close());
+}
+#endif
 
 }  // namespace
 }  // namespace lsm

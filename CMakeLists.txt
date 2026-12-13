@@ -16,6 +16,7 @@ endif()
 
 option(LSM_BUILD_TESTS "Build the test suite" ON)
 option(LSM_WITH_RAPIDCHECK "Build property-based tests (RapidCheck)" ON)
+option(LSM_WITH_ROCKSDB "Compare scans with RocksDB (D-02; needs librocksdb-dev)" OFF)
 option(LSM_BUILD_FUZZERS "Build the fuzz targets with their standalone driver" ON)
 option(LSM_LIBFUZZER "Also build libFuzzer binaries of the fuzz targets (clang)" OFF)
 option(LSM_BUILD_BENCHMARKS "Build the benchmark program (B-01..B-03)" ON)
@@ -88,11 +89,13 @@ add_library(lsm STATIC
   src/env/env.cc
   src/env/env_std.cc
   src/env/mem_env.cc
-  src/db/dbformat.cc
+  src/format/dbformat.cc
   src/db/filename.cc
   src/db/builder.cc
   src/db/version_edit.cc
   src/db/version_set.cc
+  src/db/level_iterator.cc
+  src/db/recovery.cc
   src/db/db_iter.cc
   src/db/db_impl.cc
   src/compaction/merging_iterator.cc
@@ -102,6 +105,7 @@ add_library(lsm STATIC
   src/wal/log_reader.cc
   src/filter/bloom_filter.cc
   src/cache/lru_cache.cc
+  src/cache/file_cache.cc
   src/sstable/format.cc
   src/sstable/block_builder.cc
   src/sstable/block.cc

@@ -84,17 +84,21 @@ class Soak {
     if (cfg_.dir.empty()) {
       const auto stamp = Clock::now().time_since_epoch().count();
       cfg_.dir =
-          (fs::temp_directory_path() / ("lsm_soak_" + std::to_string(stamp))).generic_string();
+          (fs::temp_directory_path() / ("lsm_soak_" + std::to_string(stamp)))
+              .generic_string();
     }
     std::error_code ec;
     if (fs::exists(cfg_.dir, ec)) {
-      std::fprintf(stderr, "%s already exists; use a new --dir\n", cfg_.dir.c_str());
+      std::fprintf(stderr, "%s already exists; use a new --dir\n",
+                   cfg_.dir.c_str());
       return 2;
     }
-    std::printf("soak in %s: %s operations, %s seconds, %llu keys, reopen every %llu\n",
-                cfg_.dir.c_str(), cfg_.ops ? std::to_string(cfg_.ops).c_str() : "unlimited",
-                cfg_.seconds ? std::to_string(cfg_.seconds).c_str() : "unlimited",
-                static_cast<ull>(cfg_.keys), static_cast<ull>(cfg_.reopen_every));
+    std::printf(
+        "soak in %s: %s operations, %s seconds, %llu keys, reopen every %llu\n",
+        cfg_.dir.c_str(),
+        cfg_.ops ? std::to_string(cfg_.ops).c_str() : "unlimited",
+        cfg_.seconds ? std::to_string(cfg_.seconds).c_str() : "unlimited",
+        static_cast<ull>(cfg_.keys), static_cast<ull>(cfg_.reopen_every));
     std::fflush(stdout);
     if (!Open()) {
       return 1;
@@ -104,7 +108,8 @@ class Soak {
     for (; cfg_.ops == 0 || i < cfg_.ops; ++i) {
       if (i % 256 == 0) {
         const auto now = Clock::now();
-        if (cfg_.seconds > 0 && now - start_ >= std::chrono::seconds(cfg_.seconds)) {
+        if (cfg_.seconds > 0 &&
+            now - start_ >= std::chrono::seconds(cfg_.seconds)) {
           break;
         }
         if (now - last_report_ >= std::chrono::seconds(10)) {
@@ -112,11 +117,12 @@ class Soak {
         }
       }
       if (!Step(i)) {
-        std::fprintf(stderr, "failed at operation %llu; kept %s\n", static_cast<ull>(i),
-                     cfg_.dir.c_str());
+        std::fprintf(stderr, "failed at operation %llu; kept %s\n",
+                     static_cast<ull>(i), cfg_.dir.c_str());
         return 1;
       }
-      if (cfg_.reopen_every > 0 && (i + 1) % cfg_.reopen_every == 0 && !Reopen()) {
+      if (cfg_.reopen_every > 0 && (i + 1) % cfg_.reopen_every == 0 &&
+          !Reopen()) {
         return 1;
       }
     }
@@ -125,12 +131,14 @@ class Soak {
       std::fprintf(stderr, "final check failed; kept %s\n", cfg_.dir.c_str());
       return 1;
     }
-    const double secs = std::chrono::duration<double>(Clock::now() - start_).count();
-    std::printf("passed: %llu operations in %.1f s (%.0f ops/s), every result matched "
-                "std::map; %llu flushes, %llu compactions, %.1f MB on disk\n",
-                static_cast<ull>(i), secs, static_cast<double>(i) / secs,
-                static_cast<ull>(flushes_), static_cast<ull>(compactions_),
-                static_cast<double>(DirSize(cfg_.dir)) / 1e6);
+    const double secs =
+        std::chrono::duration<double>(Clock::now() - start_).count();
+    std::printf(
+        "passed: %llu operations in %.1f s (%.0f ops/s), every result matched "
+        "std::map; %llu flushes, %llu compactions, %.1f MB on disk\n",
+        static_cast<ull>(i), secs, static_cast<double>(i) / secs,
+        static_cast<ull>(flushes_), static_cast<ull>(compactions_),
+        static_cast<double>(DirSize(cfg_.dir)) / 1e6);
     if (!cfg_.keep) {
       fs::remove_all(cfg_.dir, ec);
     }
@@ -145,7 +153,10 @@ class Soak {
     return s.ok();
   }
 
-  bool Open() { return Check(lsm::StorageEngine::Open(cfg_.dir, EngineOptions(), &db_), "open"); }
+  bool Open() {
+    return Check(lsm::StorageEngine::Open(cfg_.dir, EngineOptions(), &db_),
+                 "open");
+  }
 
   bool Reopen() {
     const lsm::EngineStats st = db_->GetStats();
@@ -182,12 +193,14 @@ class Soak {
       std::string value;
       const lsm::Status s = db_->Get(key, &value);
       const auto it = model_.find(key);
-      if (it == model_.end() ? s.is_not_found() : (s.ok() && value == it->second)) {
+      if (it == model_.end() ? s.is_not_found()
+                             : (s.ok() && value == it->second)) {
         return true;
       }
-      std::fprintf(stderr, "Get(%s) = %s %s, expected %s\n", key.c_str(),
-                   s.to_string().c_str(), Shorten(value).c_str(),
-                   it == model_.end() ? "NotFound" : Shorten(it->second).c_str());
+      std::fprintf(
+          stderr, "Get(%s) = %s %s, expected %s\n", key.c_str(),
+          s.to_string().c_str(), Shorten(value).c_str(),
+          it == model_.end() ? "NotFound" : Shorten(it->second).c_str());
       return false;
     }
     const std::string end = KeyName(k + 1 + rnd_() % 50);
@@ -195,9 +208,11 @@ class Soak {
     auto expected = model_.lower_bound(key);
     const auto stop = model_.lower_bound(end);
     for (; it->Valid(); it->Next(), ++expected) {
-      if (expected == stop || it->key() != expected->first || it->value() != expected->second) {
-        std::fprintf(stderr, "Scan(%s, %s) returned %s = %s, expected %s\n", key.c_str(),
-                     end.c_str(), Shorten(it->key()).c_str(), Shorten(it->value()).c_str(),
+      if (expected == stop || it->key() != expected->first ||
+          it->value() != expected->second) {
+        std::fprintf(stderr, "Scan(%s, %s) returned %s = %s, expected %s\n",
+                     key.c_str(), end.c_str(), Shorten(it->key()).c_str(),
+                     Shorten(it->value()).c_str(),
                      expected == stop ? "the end" : expected->first.c_str());
         return false;
       }
@@ -206,8 +221,8 @@ class Soak {
       return false;
     }
     if (expected != stop) {
-      std::fprintf(stderr, "Scan(%s, %s) ended before %s\n", key.c_str(), end.c_str(),
-                   expected->first.c_str());
+      std::fprintf(stderr, "Scan(%s, %s) ended before %s\n", key.c_str(),
+                   end.c_str(), expected->first.c_str());
       return false;
     }
     return true;
@@ -215,15 +230,17 @@ class Soak {
 
   void Report(uint64_t done, Clock::time_point now) {
     const double total = std::chrono::duration<double>(now - start_).count();
-    const double window = std::chrono::duration<double>(now - last_report_).count();
+    const double window =
+        std::chrono::duration<double>(now - last_report_).count();
     const lsm::EngineStats st = db_->GetStats();
-    std::printf("[%6.0f s] %10llu ops, %7.0f ops/s (last %.0f s: %7.0f ops/s), "
-                "%zu keys, L0 %zu L1 %zu files, %.1f MB on disk\n",
-                total, static_cast<ull>(done), total > 0 ? static_cast<double>(done) / total : 0,
-                window,
-                window > 0 ? static_cast<double>(done - reported_ops_) / window : 0,
-                model_.size(), st.level0_files, st.level1_files,
-                static_cast<double>(DirSize(cfg_.dir)) / 1e6);
+    std::printf(
+        "[%6.0f s] %10llu ops, %7.0f ops/s (last %.0f s: %7.0f ops/s), "
+        "%zu keys, L0 %zu L1 %zu files, %.1f MB on disk\n",
+        total, static_cast<ull>(done),
+        total > 0 ? static_cast<double>(done) / total : 0, window,
+        window > 0 ? static_cast<double>(done - reported_ops_) / window : 0,
+        model_.size(), st.level0_files, st.level1_files,
+        static_cast<double>(DirSize(cfg_.dir)) / 1e6);
     std::fflush(stdout);
     last_report_ = now;
     reported_ops_ = done;
@@ -244,15 +261,17 @@ class Soak {
       return false;
     }
     if (expected != model_.end()) {
-      std::fprintf(stderr, "full scan %s: missing %s\n", when, expected->first.c_str());
+      std::fprintf(stderr, "full scan %s: missing %s\n", when,
+                   expected->first.c_str());
       return false;
     }
     return true;
   }
 
   bool Finish() {
-    return Check(db_->CheckInvariants(), "invariants") && FullScanMatches("before reopen") &&
-           Reopen() && FullScanMatches("after reopen") && Check(db_->Close(), "close");
+    return Check(db_->CheckInvariants(), "invariants") &&
+           FullScanMatches("before reopen") && Reopen() &&
+           FullScanMatches("after reopen") && Check(db_->Close(), "close");
   }
 
   Config cfg_;
@@ -305,10 +324,11 @@ int main(int argc, char** argv) {
   Config cfg;
   for (int i = 1; i < argc; ++i) {
     if (!ParseFlag(argv[i], &cfg)) {
-      std::fprintf(stderr,
-                   "bad argument: %s\nusage: %s [--dir=PATH] [--ops=N] [--seconds=S] "
-                   "[--keys=K] [--seed=S] [--reopen-every=N] [--keep]\n",
-                   argv[i], argv[0]);
+      std::fprintf(
+          stderr,
+          "bad argument: %s\nusage: %s [--dir=PATH] [--ops=N] [--seconds=S] "
+          "[--keys=K] [--seed=S] [--reopen-every=N] [--keep]\n",
+          argv[i], argv[0]);
       return 2;
     }
   }

@@ -1,7 +1,7 @@
 // In-memory Env. File handles share ownership of the file contents, so (as on
 // POSIX) a removed file stays readable through handles that are still open.
 // Error codes follow the contract in lsm/env.h; data is never lost (Sync is a
-// no-op), see PowerCutEnv in tests/fault_env.h for an Env that simulates power loss.
+// no-op). PowerCutEnv in tests/fault_env.h is an Env that simulates power loss.
 #include <algorithm>
 #include <cstring>
 #include <map>
@@ -101,70 +101,89 @@ class MemEnv;
 
 class MemFileLock final : public FileLock {
  public:
-  MemFileLock(MemEnv* env, std::string fname)
-      : env_(env), fname_(std::move(fname)) {}
+  MemFileLock(MemEnv* env, std::string path)
+      : env_(env), path_(std::move(path)) {}
   ~MemFileLock() override;
 
  private:
   MemEnv* env_;
-  std::string fname_;
+  std::string path_;
 };
+
+// Every entry is kept under one spelling of its path: "/a/b". The root is ""
+// and is also the current directory, so "a" and "/a" name the same entry.
+std::string NormalPath(const std::string& name) {
+  std::string path;
+  size_t begin = 0;
+  while (begin < name.size()) {
+    const size_t end = std::min(name.find('/', begin), name.size());
+    const std::string part = name.substr(begin, end - begin);
+    if (!part.empty() && part != ".") {
+      path += "/" + part;
+    }
+    begin = end + 1;
+  }
+  return path;
+}
+
+// "/a/b" -> "/a"; "/a" -> "" (the root).
+std::string ParentPath(const std::string& path) {
+  return path.substr(0, path.rfind('/'));
+}
 
 class MemEnv final : public Env {
  public:
   Status NewSequentialFile(const std::string& fname,
                            std::unique_ptr<SequentialFile>* result) override {
-    auto file = Find(fname);
-    if (!file) {
-      result->reset();
-      return Status::NotFound(fname);
+    result->reset();
+    std::shared_ptr<MemFile> file;
+    Status s = Find(fname, &file);
+    if (s.ok()) {
+      *result = std::make_unique<MemSequentialFile>(std::move(file));
     }
-    *result = std::make_unique<MemSequentialFile>(std::move(file));
-    return Status::OK();
+    return s;
   }
 
   Status NewRandomAccessFile(
       const std::string& fname,
       std::unique_ptr<RandomAccessFile>* result) override {
-    auto file = Find(fname);
-    if (!file) {
-      result->reset();
-      return Status::NotFound(fname);
+    result->reset();
+    std::shared_ptr<MemFile> file;
+    Status s = Find(fname, &file);
+    if (s.ok()) {
+      *result = std::make_unique<MemRandomAccessFile>(std::move(file));
     }
-    *result = std::make_unique<MemRandomAccessFile>(std::move(file));
-    return Status::OK();
+    return s;
   }
 
   Status NewWritableFile(const std::string& fname,
                          std::unique_ptr<WritableFile>* result) override {
-    return Open(fname, /*truncate=*/true, result);
+    return OpenForWrite(fname, /*truncate=*/true, result);
   }
 
   Status NewAppendableFile(const std::string& fname,
                            std::unique_ptr<WritableFile>* result) override {
-    return Open(fname, /*truncate=*/false, result);
+    return OpenForWrite(fname, /*truncate=*/false, result);
   }
 
   bool FileExists(const std::string& fname) override {
+    const std::string path = NormalPath(fname);
     std::lock_guard<std::mutex> lock(mu_);
-    return files_.count(fname) > 0 || dirs_.count(fname) > 0;
+    return files_.count(path) > 0 || IsDirLocked(path);
   }
 
   Status GetChildren(const std::string& dir,
                      std::vector<std::string>* result) override {
     result->clear();
+    const std::string path = NormalPath(dir);
     std::lock_guard<std::mutex> lock(mu_);
-    if (!DirExistsLocked(dir)) {
-      return Status::NotFound(dir);
+    Status s = CheckDirLocked(path);
+    if (!s.ok()) {
+      return s;
     }
-    const std::string prefix = dir + "/";
-    auto collect = [&](const std::string& name) {
-      if (name.size() > prefix.size() &&
-          name.compare(0, prefix.size(), prefix) == 0) {
-        const std::string rest = name.substr(prefix.size());
-        if (rest.find('/') == std::string::npos) {
-          result->push_back(rest);
-        }
+    const auto collect = [&](const std::string& entry) {
+      if (ParentPath(entry) == path) {
+        result->push_back(entry.substr(path.size() + 1));
       }
     };
     for (const auto& [name, file] : files_) {
@@ -177,118 +196,141 @@ class MemEnv final : public Env {
   }
 
   Status RemoveFile(const std::string& fname) override {
+    const std::string path = NormalPath(fname);
     std::lock_guard<std::mutex> lock(mu_);
-    if (dirs_.count(fname) > 0) {
-      return Status::IOError(fname + ": is a directory");
+    Status s = CheckFileLocked(path);
+    if (s.ok()) {
+      files_.erase(path);
     }
-    if (files_.erase(fname) == 0) {
-      return Status::NotFound(fname);
-    }
-    return Status::OK();
+    return s;
   }
 
   Status CreateDir(const std::string& dirname) override {
+    const std::string path = NormalPath(dirname);
     std::lock_guard<std::mutex> lock(mu_);
-    // Like the real file system, a file in the path creates nothing.
-    for (std::string d = dirname; !d.empty(); d = DirName(d)) {
+    for (std::string d = path; !d.empty(); d = ParentPath(d)) {
       if (files_.count(d) > 0) {
-        return Status::IOError(d + ": is a file");
+        return Status::IOError(d + ": is not a directory");
       }
     }
-    for (std::string d = dirname; !d.empty(); d = DirName(d)) {
+    for (std::string d = path; !d.empty(); d = ParentPath(d)) {
       dirs_.insert(d);
     }
     return Status::OK();
   }
 
   Status GetFileSize(const std::string& fname, uint64_t* size) override {
-    auto file = Find(fname);
-    if (!file) {
-      *size = 0;
-      return Status::NotFound(fname);
+    *size = 0;
+    std::shared_ptr<MemFile> file;
+    Status s = Find(fname, &file);
+    if (s.ok()) {
+      std::lock_guard<std::mutex> lock(file->mu);
+      *size = file->data.size();
     }
-    std::lock_guard<std::mutex> lock(file->mu);
-    *size = file->data.size();
-    return Status::OK();
+    return s;
   }
 
-  Status RenameFile(const std::string& src, const std::string& target) override {
+  Status RenameFile(const std::string& src,
+                    const std::string& target) override {
+    const std::string from = NormalPath(src);
+    const std::string to = NormalPath(target);
     std::lock_guard<std::mutex> lock(mu_);
-    auto it = files_.find(src);
-    if (it == files_.end()) {
-      return Status::NotFound(src);
+    Status s = CheckFileLocked(from);
+    if (s.ok()) {
+      s = CheckFileToCreateLocked(to);
     }
-    if (!DirExistsLocked(DirName(target))) {
-      return Status::NotFound(target);
+    if (s.ok() && from != to) {
+      files_[to] = std::move(files_[from]);
+      files_.erase(from);
     }
-    if (dirs_.count(target) > 0) {
-      return Status::IOError(target + ": is a directory");
-    }
-    auto file = it->second;
-    files_.erase(it);
-    files_[target] = std::move(file);
-    return Status::OK();
+    return s;
   }
 
   Status SyncDir(const std::string& dirname) override {
     std::lock_guard<std::mutex> lock(mu_);
-    return DirExistsLocked(dirname) ? Status::OK() : Status::NotFound(dirname);
+    return CheckDirLocked(NormalPath(dirname));
   }
 
   Status LockFile(const std::string& fname,
                   std::unique_ptr<FileLock>* lock) override {
     lock->reset();
+    const std::string path = NormalPath(fname);
     std::lock_guard<std::mutex> guard(mu_);
-    if (!DirExistsLocked(DirName(fname))) {
-      return Status::NotFound(fname);
+    Status s = CheckFileToCreateLocked(path);
+    if (!s.ok()) {
+      return s;
     }
-    if (!locks_.insert(fname).second) {
+    if (!locks_.insert(path).second) {
       return Status::IOError(fname + ": already locked");
     }
-    auto& slot = files_[fname];
+    std::shared_ptr<MemFile>& slot = files_[path];
     if (!slot) {
       slot = std::make_shared<MemFile>();
     }
-    *lock = std::make_unique<MemFileLock>(this, fname);
+    *lock = std::make_unique<MemFileLock>(this, path);
     return Status::OK();
   }
 
-  void Unlock(const std::string& fname) {
+  void Unlock(const std::string& path) {
     std::lock_guard<std::mutex> guard(mu_);
-    locks_.erase(fname);
+    locks_.erase(path);
   }
 
  private:
-  bool DirExistsLocked(const std::string& dir) const {
-    return dir.empty() || dirs_.count(dir) > 0;
+  bool IsDirLocked(const std::string& path) const {
+    return path.empty() || dirs_.count(path) > 0;
   }
 
-  Status Open(const std::string& fname, bool truncate,
-              std::unique_ptr<WritableFile>* result) {
-    result->reset();
-    std::shared_ptr<MemFile> file;
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (!DirExistsLocked(DirName(fname))) {
-        return Status::NotFound(fname);
-      }
-      if (dirs_.count(fname) > 0) {
-        return Status::IOError(fname + ": is a directory");
-      }
-      auto& slot = files_[fname];
-      if (!slot || truncate) {
-        slot = std::make_shared<MemFile>();
-      }
-      file = slot;
+  Status CheckDirLocked(const std::string& path) const {
+    if (files_.count(path) > 0) {
+      return Status::IOError(path + ": is not a directory");
     }
-    *result = std::make_unique<MemWritableFile>(std::move(file));
+    return IsDirLocked(path) ? Status::OK() : Status::NotFound(path);
+  }
+
+  Status CheckFileLocked(const std::string& path) const {
+    if (IsDirLocked(path)) {
+      return Status::IOError(path + ": is a directory");
+    }
+    return files_.count(path) > 0 ? Status::OK() : Status::NotFound(path);
+  }
+
+  Status CheckFileToCreateLocked(const std::string& path) const {
+    if (IsDirLocked(path)) {
+      return Status::IOError(path + ": is a directory");
+    }
+    return IsDirLocked(ParentPath(path)) ? Status::OK()
+                                         : Status::NotFound(path);
+  }
+
+  Status OpenForWrite(const std::string& fname, bool truncate,
+                      std::unique_ptr<WritableFile>* result) {
+    result->reset();
+    const std::string path = NormalPath(fname);
+    std::lock_guard<std::mutex> lock(mu_);
+    Status s = CheckFileToCreateLocked(path);
+    if (!s.ok()) {
+      return s;
+    }
+    std::shared_ptr<MemFile>& slot = files_[path];
+    if (!slot) {
+      slot = std::make_shared<MemFile>();
+    } else if (truncate) {
+      std::lock_guard<std::mutex> file_lock(slot->mu);
+      slot->data.clear();
+    }
+    *result = std::make_unique<MemWritableFile>(slot);
     return Status::OK();
   }
 
-  std::shared_ptr<MemFile> Find(const std::string& fname) {
+  Status Find(const std::string& fname, std::shared_ptr<MemFile>* file) {
+    const std::string path = NormalPath(fname);
     std::lock_guard<std::mutex> lock(mu_);
-    auto it = files_.find(fname);
-    return it == files_.end() ? nullptr : it->second;
+    Status s = CheckFileLocked(path);
+    if (s.ok()) {
+      *file = files_[path];
+    }
+    return s;
   }
 
   std::mutex mu_;
@@ -297,7 +339,7 @@ class MemEnv final : public Env {
   std::set<std::string> locks_;
 };
 
-MemFileLock::~MemFileLock() { env_->Unlock(fname_); }
+MemFileLock::~MemFileLock() { env_->Unlock(path_); }
 
 }  // namespace
 

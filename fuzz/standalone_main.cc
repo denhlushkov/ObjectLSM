@@ -109,7 +109,8 @@ int main(int argc, char** argv) {
       const std::filesystem::path dir = arg.substr(14);
       std::filesystem::create_directories(dir);
       for (size_t n = 0; n < pool.size(); ++n) {
-        std::ofstream out(dir / ("seed-" + std::to_string(n)), std::ios::binary);
+        std::ofstream out(dir / ("seed-" + std::to_string(n)),
+                          std::ios::binary);
         out.write(pool[n].data(), static_cast<std::streamsize>(pool[n].size()));
       }
       std::printf("wrote %zu seeds to %s\n", pool.size(), dir.string().c_str());

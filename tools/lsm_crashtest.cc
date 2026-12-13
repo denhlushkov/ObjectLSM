@@ -52,8 +52,8 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
 #include <io.h>
+#include <windows.h>
 #else
 #include <signal.h>
 #include <sys/types.h>
@@ -89,7 +89,9 @@ struct Config {
   bool keep = false;
 };
 
-std::string DbPath(const std::string& dir) { return (fs::path(dir) / "db").generic_string(); }
+std::string DbPath(const std::string& dir) {
+  return (fs::path(dir) / "db").generic_string();
+}
 std::string AckPath(const std::string& dir) {
   return (fs::path(dir) / "acks.txt").generic_string();
 }
@@ -174,7 +176,8 @@ int RunWriter(const Config& cfg) {
   std::error_code ec;
   fs::create_directories(cfg.dir, ec);
   std::unique_ptr<lsm::StorageEngine> db;
-  lsm::Status s = lsm::StorageEngine::Open(DbPath(cfg.dir), EngineOptions(cfg.sync), &db);
+  lsm::Status s =
+      lsm::StorageEngine::Open(DbPath(cfg.dir), EngineOptions(cfg.sync), &db);
   if (!s.ok()) {
     std::fprintf(stderr, "writer: open: %s\n", s.to_string().c_str());
     return 1;
@@ -216,7 +219,8 @@ bool ReadAcked(const std::string& path, uint64_t* acked) {
   std::fclose(f);
   bool found = false;
   size_t pos = 0;
-  for (size_t nl = data.find('\n'); nl != std::string::npos; nl = data.find('\n', pos)) {
+  for (size_t nl = data.find('\n'); nl != std::string::npos;
+       nl = data.find('\n', pos)) {
     const std::string line = data.substr(pos, nl - pos);
     if (line.rfind("start ", 0) == 0) {
       *acked = std::strtoull(line.c_str() + 6, nullptr, 10);
@@ -235,7 +239,8 @@ std::string Shorten(const std::string& s) {
   return s.size() <= 32 ? s : s.substr(0, 32) + "...";
 }
 
-void ReportDifference(const Model& state, const Model& expected, uint64_t acked) {
+void ReportDifference(const Model& state, const Model& expected,
+                      uint64_t acked) {
   std::fprintf(stderr,
                "recovered state (%zu keys) is neither the model after %llu "
                "operations (%zu keys) nor after %llu\n",
@@ -245,8 +250,8 @@ void ReportDifference(const Model& state, const Model& expected, uint64_t acked)
   auto b = expected.begin();
   while (a != state.end() || b != expected.end()) {
     if (b == expected.end() || (a != state.end() && a->first < b->first)) {
-      std::fprintf(stderr, "  first difference: extra key %s = %s\n", a->first.c_str(),
-                   Shorten(a->second).c_str());
+      std::fprintf(stderr, "  first difference: extra key %s = %s\n",
+                   a->first.c_str(), Shorten(a->second).c_str());
       return;
     }
     if (a == state.end() || b->first < a->first) {
@@ -274,8 +279,8 @@ struct CheckResult {
 // Opens the database and checks it against the model after `acked`
 // operations and after acked + 1. *model holds the state after *model_n
 // operations (*model_n <= acked); both are advanced to the recovered state.
-bool CheckRecovery(const Config& cfg, uint64_t acked, Model* model, uint64_t* model_n,
-                   CheckResult* out) {
+bool CheckRecovery(const Config& cfg, uint64_t acked, Model* model,
+                   uint64_t* model_n, CheckResult* out) {
   while (*model_n < acked) {
     Apply(model, (*model_n)++);
   }
@@ -283,7 +288,8 @@ bool CheckRecovery(const Config& cfg, uint64_t acked, Model* model, uint64_t* mo
   Apply(&plus, acked);
 
   std::unique_ptr<lsm::StorageEngine> db;
-  lsm::Status s = lsm::StorageEngine::Open(DbPath(cfg.dir), EngineOptions(false), &db);
+  lsm::Status s =
+      lsm::StorageEngine::Open(DbPath(cfg.dir), EngineOptions(false), &db);
   if (!s.ok()) {
     std::fprintf(stderr, "check: open: %s\n", s.to_string().c_str());
     return false;
@@ -295,7 +301,8 @@ bool CheckRecovery(const Config& cfg, uint64_t acked, Model* model, uint64_t* mo
       state.emplace(std::string(it->key()), std::string(it->value()));
     }
     if (!it->status().ok()) {
-      std::fprintf(stderr, "check: scan: %s\n", it->status().to_string().c_str());
+      std::fprintf(stderr, "check: scan: %s\n",
+                   it->status().to_string().c_str());
       return false;
     }
   }
@@ -314,11 +321,13 @@ bool CheckRecovery(const Config& cfg, uint64_t acked, Model* model, uint64_t* mo
     std::string value;
     s = db->Get(key, &value);
     const auto it = model->find(key);
-    const bool ok = it == model->end() ? s.is_not_found() : (s.ok() && value == it->second);
+    const bool ok =
+        it == model->end() ? s.is_not_found() : (s.ok() && value == it->second);
     if (!ok) {
-      std::fprintf(stderr, "check: Get(%s) = %s %s, expected %s\n", key.c_str(),
-                   s.to_string().c_str(), Shorten(value).c_str(),
-                   it == model->end() ? "NotFound" : Shorten(it->second).c_str());
+      std::fprintf(
+          stderr, "check: Get(%s) = %s %s, expected %s\n", key.c_str(),
+          s.to_string().c_str(), Shorten(value).c_str(),
+          it == model->end() ? "NotFound" : Shorten(it->second).c_str());
       return false;
     }
   }
@@ -381,8 +390,8 @@ class Child {
     STARTUPINFOA si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessA(self, line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
-                        &si, &pi)) {
+    if (!CreateProcessA(self, line.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                        nullptr, &si, &pi)) {
       return false;
     }
     CloseHandle(pi.hThread);
@@ -443,7 +452,8 @@ class Child {
       return true;
     }
     exited_ = true;
-    exit_code_ = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    exit_code_ =
+        WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
     return false;
   }
   void Kill() {
@@ -466,23 +476,28 @@ class Child {
 
 int RunLoop(Config cfg) {
   if (cfg.dir.empty()) {
-    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    cfg.dir = (fs::temp_directory_path() / ("lsm_crashtest_" + std::to_string(stamp)))
-                  .generic_string();
+    const auto stamp =
+        std::chrono::steady_clock::now().time_since_epoch().count();
+    cfg.dir =
+        (fs::temp_directory_path() / ("lsm_crashtest_" + std::to_string(stamp)))
+            .generic_string();
   }
   std::error_code ec;
   if (fs::exists(DbPath(cfg.dir), ec)) {
-    std::fprintf(stderr, "%s already holds a database; use a new --dir\n", cfg.dir.c_str());
+    std::fprintf(stderr, "%s already holds a database; use a new --dir\n",
+                 cfg.dir.c_str());
     return 2;
   }
   fs::create_directories(cfg.dir, ec);
   if (ec) {
-    std::fprintf(stderr, "cannot create %s: %s\n", cfg.dir.c_str(), ec.message().c_str());
+    std::fprintf(stderr, "cannot create %s: %s\n", cfg.dir.c_str(),
+                 ec.message().c_str());
     return 2;
   }
-  std::printf("crash loop in %s: %llu rounds, kill after %d-%d ms, sync_wal %s\n",
-              cfg.dir.c_str(), static_cast<ull>(cfg.rounds), cfg.min_ms, cfg.max_ms,
-              cfg.sync ? "on" : "off");
+  std::printf(
+      "crash loop in %s: %llu rounds, kill after %d-%d ms, sync_wal %s\n",
+      cfg.dir.c_str(), static_cast<ull>(cfg.rounds), cfg.min_ms, cfg.max_ms,
+      cfg.sync ? "on" : "off");
   std::fflush(stdout);
 
   std::mt19937_64 rnd(cfg.seed);
@@ -501,16 +516,21 @@ int RunLoop(Config cfg) {
     }
     Child child;
     if (!child.Start(args)) {
-      std::fprintf(stderr, "round %llu: cannot start the writer\n", static_cast<ull>(round));
+      std::fprintf(stderr, "round %llu: cannot start the writer\n",
+                   static_cast<ull>(round));
       return 2;
     }
     const int delay =
-        cfg.min_ms + static_cast<int>(rnd() % static_cast<uint64_t>(cfg.max_ms - cfg.min_ms + 1));
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay);
+        cfg.min_ms + static_cast<int>(rnd() % static_cast<uint64_t>(
+                                                  cfg.max_ms - cfg.min_ms + 1));
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(delay);
     while (std::chrono::steady_clock::now() < deadline) {
       if (!child.Running()) {
-        std::fprintf(stderr, "round %llu: the writer exited by itself (code %d); kept %s\n",
-                     static_cast<ull>(round), child.exit_code(), cfg.dir.c_str());
+        std::fprintf(
+            stderr,
+            "round %llu: the writer exited by itself (code %d); kept %s\n",
+            static_cast<ull>(round), child.exit_code(), cfg.dir.c_str());
         return 1;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -524,22 +544,26 @@ int RunLoop(Config cfg) {
     }
     CheckResult r;
     if (!CheckRecovery(cfg, acked, &model, &model_n, &r)) {
-      std::fprintf(stderr, "round %llu failed after %llu acknowledged operations; kept %s\n",
-                   static_cast<ull>(round), static_cast<ull>(acked), cfg.dir.c_str());
+      std::fprintf(
+          stderr,
+          "round %llu failed after %llu acknowledged operations; kept %s\n",
+          static_cast<ull>(round), static_cast<ull>(acked), cfg.dir.c_str());
       return 1;
     }
-    std::printf("round %3llu: killed after %4d ms, %8llu acknowledged (+%llu), "
-                "recovered %llu, files L0 %zu L1 %zu\n",
-                static_cast<ull>(round), delay, static_cast<ull>(acked),
-                static_cast<ull>(acked - next), static_cast<ull>(r.recovered),
-                r.level0_files, r.level1_files);
+    std::printf(
+        "round %3llu: killed after %4d ms, %8llu acknowledged (+%llu), "
+        "recovered %llu, files L0 %zu L1 %zu\n",
+        static_cast<ull>(round), delay, static_cast<ull>(acked),
+        static_cast<ull>(acked - next), static_cast<ull>(r.recovered),
+        r.level0_files, r.level1_files);
     std::fflush(stdout);
     next = r.recovered;
   }
-  std::printf("passed: %llu kills, %llu operations, every acknowledged write recovered "
-              "(%llu kills came before the first write of their round)\n",
-              static_cast<ull>(cfg.rounds), static_cast<ull>(next),
-              static_cast<ull>(empty_rounds));
+  std::printf(
+      "passed: %llu kills, %llu operations, every acknowledged write recovered "
+      "(%llu kills came before the first write of their round)\n",
+      static_cast<ull>(cfg.rounds), static_cast<ull>(next),
+      static_cast<ull>(empty_rounds));
   if (!cfg.keep) {
     fs::remove_all(cfg.dir, ec);
   }
@@ -551,7 +575,8 @@ int RunLoop(Config cfg) {
 int Usage() {
   std::fprintf(stderr,
                "usage:\n"
-               "  %s loop  [--dir=PATH] [--rounds=N] [--min-ms=A] [--max-ms=B] [--seed=S]"
+               "  %s loop  [--dir=PATH] [--rounds=N] [--min-ms=A] [--max-ms=B] "
+               "[--seed=S]"
                " [--sync] [--keep]\n"
                "  %s write --dir=PATH --start=N [--sync]\n"
                "  %s check --dir=PATH [--acked=N]\n",

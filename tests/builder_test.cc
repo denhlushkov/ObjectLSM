@@ -1,17 +1,21 @@
 // Tests for writing SSTables: the flush of a MemTable (design doc: 3.1,
 // FI-02) and the publication of a file (WriteFileAtomically).
-#include <memory>
-#include <optional>
-#include <string>
+#include "db/builder.h"
 
 #include <gtest/gtest.h>
 
-#include "db/builder.h"
-#include "db/dbformat.h"
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+
 #include "db/filename.h"
 #include "fault_env.h"
+#include "format/dbformat.h"
 #include "memtable/memtable.h"
 #include "sstable/table.h"
+#include "sstable/table_builder.h"
+#include "table_fixtures.h"
 #include "test_util.h"
 
 namespace lsm {
@@ -35,7 +39,8 @@ class BuilderTest : public ::testing::Test {
   void FillMemTable() {
     SequenceNumber seq = 1;
     for (int i = 0; i < 1000; ++i) {
-      ASSERT_OK(mem_->Put(seq++, test::NumberKey(i), "value" + std::to_string(i)));
+      ASSERT_OK(
+          mem_->Put(seq++, test::NumberKey(i), "value" + std::to_string(i)));
     }
     ASSERT_OK(mem_->Put(seq++, test::NumberKey(5), "updated"));
     ASSERT_OK(mem_->Delete(seq++, test::NumberKey(7)));
@@ -48,7 +53,8 @@ class BuilderTest : public ::testing::Test {
 
   std::shared_ptr<Table> OpenTable(const FileMetaData& meta) {
     std::unique_ptr<RandomAccessFile> file;
-    EXPECT_OK(base_env_->NewRandomAccessFile(TableFileName(kDb, meta.number), &file));
+    EXPECT_OK(
+        base_env_->NewRandomAccessFile(TableFileName(kDb, meta.number), &file));
     std::shared_ptr<Table> table;
     EXPECT_OK(Table::Open(EngineTableOptions(), std::move(file), meta.file_size,
                           nullptr, &table));
@@ -72,7 +78,9 @@ class BuilderTest : public ::testing::Test {
     return result;
   }
 
-  std::vector<std::string> Files() { return test::ListDir(base_env_.get(), kDb); }
+  std::vector<std::string> Files() {
+    return test::ListDir(base_env_.get(), kDb);
+  }
 
   const std::string kDb = "/db";
   std::unique_ptr<Env> base_env_;
@@ -107,7 +115,8 @@ TEST_F(BuilderTest, FlushedTableIteratesLikeTheMemTable) {
   auto expected = mem_->NewIterator();
   auto actual = table->NewIterator();
   expected->SeekToFirst();
-  for (actual->SeekToFirst(); actual->Valid(); actual->Next(), expected->Next()) {
+  for (actual->SeekToFirst(); actual->Valid();
+       actual->Next(), expected->Next()) {
     ASSERT_TRUE(expected->Valid());
     ASSERT_EQ(actual->key(), expected->key());
     ASSERT_EQ(actual->value(), expected->value());
@@ -128,7 +137,7 @@ TEST_F(BuilderTest, LookupInFlushedTableFindsNewestVersion) {
   EXPECT_EQ(value, "updated");
 }
 
-// Sabotage 17: the flush keeps tombstones.
+// The flush keeps tombstones.
 TEST_F(BuilderTest, LookupInFlushedTableFindsTombstone) {
   FillMemTable();
   std::optional<FileMetaData> meta;
@@ -147,7 +156,8 @@ TEST_F(BuilderTest, FilterOfFlushedTableRejectsAbsentKey) {
   ASSERT_OK(Flush(FileNumber(3), &meta));
   auto table = OpenTable(*meta);
   ASSERT_TRUE(table->has_filter());
-  EXPECT_TRUE(table->KeyMayMatch(LookupKey(test::NumberKey(5), 1).internal_key()));
+  EXPECT_TRUE(
+      table->KeyMayMatch(LookupKey(test::NumberKey(5), 1).internal_key()));
   int rejected = 0;
   for (int i = 0; i < 100; ++i) {
     rejected += table->KeyMayMatch(
@@ -169,22 +179,24 @@ TEST_F(BuilderTest, EmptyMemTableWritesNoFile) {
 
 TEST_F(BuilderTest, ReusedFileNumberIsRejected) {
   FillMemTable();
-  ASSERT_OK(WriteStringToFile(base_env_.get(), "existing", TableFileName(kDb, FileNumber(3))));
+  ASSERT_OK(WriteStringToFile(base_env_.get(), "existing",
+                              TableFileName(kDb, FileNumber(3))));
   std::optional<FileMetaData> meta;
-  EXPECT_TRUE(Flush(FileNumber(3), &meta).is_invalid_argument());
+  EXPECT_INVALID_ARGUMENT(Flush(FileNumber(3), &meta));
   std::string contents;
-  ASSERT_OK(ReadFileToString(base_env_.get(), TableFileName(kDb, FileNumber(3)), &contents));
+  ASSERT_OK(ReadFileToString(base_env_.get(), TableFileName(kDb, FileNumber(3)),
+                             &contents));
   EXPECT_EQ(contents, "existing");
 }
 
 TEST_F(BuilderTest, MalformedInternalKeyIsCorruptionAndLeavesNoFile) {
-  test::VectorIterator input({{MakeInternalKey("a", 1, kTypeValue), "1"},
-                              {"abc", "short key"}},
-                             Status::OK(), &icmp_);
+  test::VectorIterator input(
+      {{MakeInternalKey("a", 1, kTypeValue), "1"}, {"abc", "short key"}},
+      Status::OK(), &icmp_);
   std::optional<FileMetaData> meta = FileMetaData{};
-  const Status s = BuildTable(env_, kDb, EngineTableOptions(), &input,
-                              FileNumber(4), &meta);
-  EXPECT_TRUE(s.is_corruption()) << s;
+  const Status s =
+      BuildTable(env_, kDb, EngineTableOptions(), &input, FileNumber(4), &meta);
+  EXPECT_CORRUPTION(s);
   EXPECT_FALSE(meta.has_value());
   EXPECT_TRUE(Files().empty());
 }
@@ -193,9 +205,9 @@ TEST_F(BuilderTest, InputErrorIsReturnedAndLeavesNoFile) {
   test::VectorIterator input({{MakeInternalKey("a", 1, kTypeValue), "1"}},
                              Status::IOError("source failed"), &icmp_);
   std::optional<FileMetaData> meta;
-  const Status s = BuildTable(env_, kDb, EngineTableOptions(), &input,
-                              FileNumber(4), &meta);
-  EXPECT_TRUE(s.is_io_error()) << s;
+  const Status s =
+      BuildTable(env_, kDb, EngineTableOptions(), &input, FileNumber(4), &meta);
+  EXPECT_IO_ERROR(s);
   EXPECT_EQ(s.message(), "source failed");
   EXPECT_TRUE(Files().empty());
 }
@@ -208,7 +220,7 @@ TEST_F(BuilderTest, DiskFullReportsErrorAndKeepsData) {
   env_.SetWriteBudget(1000);
   std::optional<FileMetaData> meta;
   const Status s = Flush(FileNumber(4), &meta);
-  EXPECT_TRUE(s.is_io_error()) << s;
+  EXPECT_IO_ERROR(s);
   EXPECT_NE(s.message().find("No space left"), std::string::npos);
   EXPECT_FALSE(meta.has_value());
   EXPECT_TRUE(Files().empty());  // neither .sst nor .tmp
@@ -223,7 +235,7 @@ TEST_F(BuilderTest, FsyncFailureIsReportedAndLeavesNoFile) {
   FillMemTable();
   env_.SetFailSync(true);
   std::optional<FileMetaData> meta;
-  EXPECT_TRUE(Flush(FileNumber(4), &meta).is_io_error());
+  EXPECT_IO_ERROR(Flush(FileNumber(4), &meta));
   EXPECT_TRUE(Files().empty());
 }
 
@@ -244,7 +256,7 @@ TEST_F(BuilderTest, EveryFailedCallLeavesNoFileAndRetrySucceeds) {
     }
     SCOPED_TRACE("failed call " + std::to_string(k));
     ASSERT_FALSE(s.ok());
-    EXPECT_TRUE(s.is_io_error()) << s;
+    EXPECT_IO_ERROR(s);
     EXPECT_FALSE(meta.has_value());
     EXPECT_TRUE(Files().empty()) << Files().front();
     EXPECT_EQ(mem_->NumEntries(), 1002u);
@@ -256,7 +268,7 @@ TEST_F(BuilderTest, EveryFailedCallLeavesNoFileAndRetrySucceeds) {
   }
 }
 
-// Cluster E: after a successful flush, the table survives a power cut.
+// After a successful flush, the table survives a power cut.
 TEST_F(BuilderTest, FlushedTableSurvivesPowerCut) {
   FillMemTable();
   test::PowerCutEnv pc(base_env_.get());
@@ -296,7 +308,7 @@ TEST_F(VerifyTableFileTest, WrongEntryCountIsCorruption) {
   FileMetaData wrong = meta_;
   wrong.num_entries += 1;
   const Status s = Verify(wrong);
-  EXPECT_TRUE(s.is_corruption());
+  EXPECT_CORRUPTION(s);
   EXPECT_NE(s.message().find("number of entries"), std::string::npos) << s;
 }
 
@@ -304,23 +316,58 @@ TEST_F(VerifyTableFileTest, WrongSmallestKeyIsCorruption) {
   FileMetaData wrong = meta_;
   wrong.smallest = MakeInternalKey("a", 1, kTypeValue);
   const Status s = Verify(wrong);
-  EXPECT_TRUE(s.is_corruption());
+  EXPECT_CORRUPTION(s);
   EXPECT_NE(s.message().find("key range"), std::string::npos) << s;
 }
 
 TEST_F(VerifyTableFileTest, WrongLargestKeyIsCorruption) {
   FileMetaData wrong = meta_;
   wrong.largest = MakeInternalKey("zzz", 1, kTypeValue);
-  EXPECT_TRUE(Verify(wrong).is_corruption());
+  EXPECT_CORRUPTION(Verify(wrong));
 }
 
-// R4: a bit flipped in a written data block is caught by the verification.
+// The table builder refuses keys that do not increase, so these tables are
+// built with a comparator that has the right name and calls every key greater
+// than the one before.
+TEST_F(VerifyTableFileTest, KeysOutOfOrderAreCorruption) {
+  class AnyOrder final : public Comparator {
+   public:
+    int Compare(std::string_view, std::string_view) const override { return 1; }
+    const char* Name() const override { return BytewiseComparator()->Name(); }
+  };
+  const AnyOrder any_order;
+  const InternalKeyComparator icmp(&any_order);
+  for (const auto& [first, second] :
+       {std::pair("b", "a"), std::pair("b", "b")}) {
+    SCOPED_TRACE(std::string(first) + ", then " + second);
+    FileMetaData meta;
+    meta.number = FileNumber(4);
+    meta.smallest = MakeInternalKey(first, 1, kTypeValue);
+    meta.largest = MakeInternalKey(second, 1, kTypeValue);
+    meta.num_entries = 2;
+    const std::string fname = TableFileName(kDb, meta.number);
+    std::unique_ptr<WritableFile> file;
+    ASSERT_OK(base_env_->NewWritableFile(fname, &file));
+    TableBuilder builder(TableOptions::ForEngine(options_, &icmp), file.get());
+    builder.Add(meta.smallest, "1");
+    builder.Add(meta.largest, "2");
+    ASSERT_OK(builder.Finish());
+    ASSERT_OK(file->Close());
+    meta.file_size = builder.FileSize();
+    const Status s = VerifyTableFile(env_, fname, EngineTableOptions(),
+                                     meta.file_size, meta);
+    EXPECT_CORRUPTION(s);
+    EXPECT_NE(s.message().find("order"), std::string::npos) << s;
+  }
+}
+
+// A bit flipped in a written data block is caught by the verification.
 TEST_F(VerifyTableFileTest, DamagedDataBlockIsCorruption) {
   std::string contents;
   ASSERT_OK(ReadFileToString(base_env_.get(), fname_, &contents));
   contents[20] ^= 0x04;
   ASSERT_OK(WriteStringToFile(base_env_.get(), contents, fname_));
-  EXPECT_TRUE(Verify(meta_).is_corruption());
+  EXPECT_CORRUPTION(Verify(meta_));
 }
 
 // ------------------------------------------------------ WriteFileAtomically
@@ -357,28 +404,27 @@ TEST_F(WriteFileAtomicallyTest, VerifySeesTheClosedTempFile) {
 }
 
 TEST_F(WriteFileAtomicallyTest, FailedVerifyRemovesTheTempFile) {
-  const Status s = Publish([](const std::string&, uint64_t) {
-    return Status::Corruption("bad");
-  });
-  EXPECT_TRUE(s.is_corruption());
+  const Status s = Publish(
+      [](const std::string&, uint64_t) { return Status::Corruption("bad"); });
+  EXPECT_CORRUPTION(s);
   EXPECT_TRUE(Files().empty());
 }
 
 TEST_F(WriteFileAtomicallyTest, FailedRenameLeavesNoFile) {
   env_.SetFailing(test::FaultOp::kRename, true);
-  EXPECT_TRUE(Publish().is_io_error());
+  EXPECT_IO_ERROR(Publish());
   EXPECT_TRUE(Files().empty());
 }
 
 TEST_F(WriteFileAtomicallyTest, FailedDirectorySyncLeavesNoFile) {
   env_.SetFailing(test::FaultOp::kSyncDir, true);
-  EXPECT_TRUE(Publish().is_io_error());
+  EXPECT_IO_ERROR(Publish());
   EXPECT_TRUE(Files().empty());
 }
 
 TEST_F(WriteFileAtomicallyTest, FailedCloseLeavesNoFile) {
   env_.SetFailing(test::FaultOp::kClose, true);
-  EXPECT_TRUE(Publish().is_io_error());
+  EXPECT_IO_ERROR(Publish());
   EXPECT_TRUE(Files().empty());
 }
 
@@ -390,7 +436,8 @@ TEST_F(WriteFileAtomicallyTest, DirectoryEntryIsSyncedAfterRename) {
   };
   auto accept = [](const std::string&, uint64_t) { return Status::OK(); };
   ASSERT_OK(WriteFileAtomically(pc, kDb, FileNumber(9),
-                                TableFileName(kDb, FileNumber(9)), write, accept));
+                                TableFileName(kDb, FileNumber(9)), write,
+                                accept));
   const auto image = pc.DurableImage();
   ASSERT_EQ(image.size(), 1u);
   EXPECT_EQ(image.begin()->first, TableFileName(kDb, FileNumber(9)));

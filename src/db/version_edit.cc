@@ -13,6 +13,8 @@ enum Tag : uint32_t {
   kLastSequence = 4,
   kDeletedFile = 5,
   kNewFile = 6,
+  kNewLog = 7,
+  kClosedLog = 8,
 };
 
 bool GetLevel(std::string_view* input, int* level) {
@@ -26,7 +28,7 @@ bool GetLevel(std::string_view* input, int* level) {
 
 bool GetFileNumber(std::string_view* input, FileNumber* number) {
   uint64_t v = 0;
-  if (!GetVarint64(input, &v)) {
+  if (!GetVarint64(input, &v) || v > kMaxFileNumber) {
     return false;
   }
   *number = FileNumber(v);
@@ -65,6 +67,15 @@ void VersionEdit::EncodeTo(std::string* dst) const {
     PutVarint64(dst, meta.num_entries);
     PutLengthPrefixedSlice(dst, meta.smallest);
     PutLengthPrefixedSlice(dst, meta.largest);
+  }
+  for (const FileNumber number : new_logs) {
+    PutVarint32(dst, kNewLog);
+    PutVarint64(dst, number.value);
+  }
+  for (const auto& [number, size] : closed_logs) {
+    PutVarint32(dst, kClosedLog);
+    PutVarint64(dst, number.value);
+    PutVarint64(dst, size);
   }
 }
 
@@ -120,10 +131,24 @@ Status VersionEdit::DecodeFrom(std::string_view input) {
              GetVarint64(&input, &meta.num_entries) &&
              GetLengthPrefixedSlice(&input, &smallest) &&
              GetLengthPrefixedSlice(&input, &largest) &&
-             smallest.size() >= kTagSize && largest.size() >= kTagSize;
+             IsWellFormedInternalKey(smallest) &&
+             IsWellFormedInternalKey(largest);
         meta.smallest = std::string(smallest);
         meta.largest = std::string(largest);
         new_files.emplace_back(level, std::move(meta));
+        break;
+      }
+      case kNewLog: {
+        FileNumber n;
+        ok = GetFileNumber(&input, &n);
+        new_logs.push_back(n);
+        break;
+      }
+      case kClosedLog: {
+        FileNumber n;
+        uint64_t size = 0;
+        ok = GetFileNumber(&input, &n) && GetVarint64(&input, &size);
+        closed_logs.emplace_back(n, size);
         break;
       }
       default:

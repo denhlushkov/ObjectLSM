@@ -1,42 +1,61 @@
 #include "db/version_set.h"
 
 #include <algorithm>
-#include <cstdio>
-#include <map>
 
 #include "db/filename.h"
 #include "wal/log_reader.h"
 
 namespace lsm {
 
+namespace {
+
+// The option, unless the system allows fewer open files. Half of its limit is
+// left to the other files of the engine and of the program.
+size_t MaxOpenTables(const Options& options, const Env& env) {
+  return std::clamp<size_t>(env.MaxOpenFiles() / 2, 1,
+                            static_cast<size_t>(options.max_open_files));
+}
+
+}  // namespace
+
+ReadResources::ReadResources(const Options& options, Env* env)
+    : icmp(options.comparator),
+      block_cache(options.block_cache_capacity > 0
+                      ? std::make_unique<LRUCache>(options.block_cache_capacity,
+                                                   options.cache_shard_bits)
+                      : nullptr),
+      file_cache(FileCache::Create(env, MaxOpenTables(options, *env))) {}
+
 // ---------------------------------------------------------------------------
 // TableFile
 // ---------------------------------------------------------------------------
 
 Status TableFile::Open(Env* env, const std::string& dbname,
-                       const TableOptions& options, LRUCache* cache,
-                       const FileMetaData& meta,
+                       const TableOptions& options,
+                       const ReadResources& resources, const FileMetaData& meta,
                        std::shared_ptr<TableFile>* out) {
   out->reset();
   const std::string fname = TableFileName(dbname, meta.number);
   uint64_t size = 0;
-  Status s = env->GetFileSize(fname, &size);
-  if (s.is_not_found()) {
-    return Status::Corruption("missing table file " + fname);
-  }
-  if (!s.ok()) {
-    return s;
-  }
-  if (size != meta.file_size) {
-    return Status::Corruption("table file has the wrong size: " + fname);
-  }
   std::unique_ptr<RandomAccessFile> file;
-  s = env->NewRandomAccessFile(fname, &file);
+  Status s = env->GetFileSize(fname, &size);
+  if (s.ok() && size != meta.file_size) {
+    return Status::Corruption(fname + ": has " + std::to_string(size) +
+                              " bytes, and " + std::to_string(meta.file_size) +
+                              " in the manifest");
+  }
+  if (s.ok()) {
+    s = resources.file_cache->Open(fname, &file);
+  }
+  if (s.is_not_found()) {
+    return Status::Corruption(fname + ": missing, but the manifest names it");
+  }
   if (!s.ok()) {
     return s;
   }
   std::shared_ptr<Table> table;
-  s = Table::Open(options, std::move(file), size, cache, &table);
+  s = Table::Open(options, std::move(file), size, resources.block_cache.get(),
+                  &table);
   if (!s.ok()) {
     return s;
   }
@@ -137,19 +156,44 @@ Status Version::CheckInvariants(const Comparator* ucmp) const {
 // VersionSet
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// Applies the log fields of an edit. False if they do not fit: a log is
+// started once, and closed once, after it was started.
+bool UpdateLogs(const VersionEdit& edit, LiveLogs* logs) {
+  for (const FileNumber number : edit.new_logs) {
+    if (!logs->emplace(number, std::nullopt).second) {
+      return false;
+    }
+  }
+  for (const auto& [number, size] : edit.closed_logs) {
+    const auto it = logs->find(number);
+    if (it == logs->end() || it->second.has_value()) {
+      return false;
+    }
+    it->second = size;
+  }
+  if (edit.log_number) {
+    logs->erase(logs->begin(), logs->lower_bound(*edit.log_number));
+  }
+  return true;
+}
+
+}  // namespace
+
 VersionSet::VersionSet(std::string dbname, Env* env, const Options& options,
-                       const InternalKeyComparator* icmp, LRUCache* cache)
+                       std::shared_ptr<const ReadResources> resources)
     : dbname_(std::move(dbname)),
       env_(env),
-      icmp_(icmp),
-      cache_(cache),
-      table_options_(TableOptions::ForEngine(options, icmp)),
+      resources_(std::move(resources)),
+      icmp_(resources_->icmp),
+      table_options_(TableOptions::ForEngine(options, &icmp_)),
       current_(std::make_shared<Version>()) {}
 
 Status VersionSet::WriteCurrentFile(FileNumber manifest_number) {
-  char contents[64];
-  std::snprintf(contents, sizeof(contents), "MANIFEST-%06llu\n",
-                static_cast<unsigned long long>(manifest_number.value));
+  // ManifestFileName without the directory part.
+  const std::string contents =
+      ManifestFileName("", manifest_number).substr(1) + "\n";
   const std::string tmp = TempFileName(dbname_, manifest_number);
   Status s = WriteStringToFile(env_, contents, tmp, /*sync=*/true);
   if (s.ok()) {
@@ -166,7 +210,7 @@ Status VersionSet::WriteCurrentFile(FileNumber manifest_number) {
 
 Status VersionSet::CreateNew() {
   VersionEdit edit;
-  edit.comparator_name = icmp_->user_comparator()->Name();
+  edit.comparator_name = icmp_.user_comparator()->Name();
   edit.log_number = FileNumber(0);
   edit.next_file_number = FileNumber(2);
   edit.last_sequence = 0;
@@ -181,13 +225,14 @@ Status VersionSet::CreateNew() {
     return s;
   }
   {
-    wal::Writer writer(file.get(), /*sync_each_record=*/true);
+    wal::Writer writer(file.get(), /*sync_each_record=*/true, kManifestLimits);
     s = writer.AddPut("", record);
   }
   if (s.ok()) {
     s = file->Close();
   }
   if (!s.ok()) {
+    file.reset();  // an open file cannot be removed on Windows
     env_->RemoveFile(fname).IgnoreError();
     return s;
   }
@@ -196,145 +241,176 @@ Status VersionSet::CreateNew() {
   return WriteCurrentFile(number);
 }
 
-Status VersionSet::Recover() {
-  std::string current;
-  Status s = ReadFileToString(env_, CurrentFileName(dbname_), &current);
+Status VersionSet::ReadCurrentFile(FileNumber* manifest_number) const {
+  std::string contents;
+  Status s = ReadFileToString(env_, CurrentFileName(dbname_), &contents);
   if (!s.ok()) {
     return s;
   }
-  FileNumber manifest_number;
   FileType type;
-  if (!current.ends_with('\n') ||
-      !ParseFileName(std::string_view(current).substr(0, current.size() - 1),
-                     &manifest_number, &type) ||
+  if (!contents.ends_with('\n') ||
+      !ParseFileName(std::string_view(contents).substr(0, contents.size() - 1),
+                     manifest_number, &type) ||
       type != FileType::kManifestFile) {
-    return Status::Corruption("CURRENT file is malformed");
+    return Status::Corruption(CurrentFileName(dbname_) + ": is malformed");
   }
+  return Status::OK();
+}
 
+Status VersionSet::ReadManifest(const std::string& fname,
+                                ManifestState* state) const {
   std::unique_ptr<SequentialFile> file;
-  s = env_->NewSequentialFile(ManifestFileName(dbname_, manifest_number), &file);
+  Status s = env_->NewSequentialFile(fname, &file);
   if (s.is_not_found()) {
-    return Status::Corruption("CURRENT names a missing manifest");
+    return Status::Corruption("missing, but CURRENT names it");
   }
   if (!s.ok()) {
     return s;
   }
-
-  std::optional<FileNumber> log_number;
-  std::optional<FileNumber> next_file;
-  std::optional<SequenceNumber> last_sequence;
-  std::map<uint64_t, FileMetaData> live[kNumLevels];
-  wal::Reader reader(file.get());
+  wal::Reader reader(file.get(), kManifestLimits);
   wal::Record record;
   while (reader.ReadRecord(&record)) {
-    VersionEdit edit;
     if (record.type != wal::RecordType::kPut || !record.key.empty()) {
-      return Status::Corruption("manifest record is not a version edit");
+      return Status::Corruption("a record is not a version edit");
     }
+    VersionEdit edit;
     s = edit.DecodeFrom(record.value);
     if (!s.ok()) {
       return s;
     }
     if (edit.comparator_name &&
-        *edit.comparator_name != icmp_->user_comparator()->Name()) {
+        *edit.comparator_name != icmp_.user_comparator()->Name()) {
       return Status::InvalidArgument("database was created with comparator " +
                                      *edit.comparator_name);
     }
-    if (edit.log_number) log_number = edit.log_number;
-    if (edit.next_file_number) next_file = edit.next_file_number;
-    if (edit.last_sequence) last_sequence = edit.last_sequence;
+    // A field that an edit lacks keeps the value of the earlier edits.
+    if (edit.log_number) state->log_number = edit.log_number;
+    if (edit.next_file_number) state->next_file_number = edit.next_file_number;
+    if (edit.last_sequence) state->last_sequence = edit.last_sequence;
     for (const auto& [level, number] : edit.deleted_files) {
-      if (live[level].erase(number.value) == 0) {
-        return Status::Corruption("manifest deletes a file that is not live");
+      if (state->files[level].erase(number) == 0) {
+        return Status::Corruption("deletes a table that is not live");
       }
     }
     for (const auto& [level, meta] : edit.new_files) {
-      live[level][meta.number.value] = meta;
+      for (const auto& files : state->files) {
+        if (files.count(meta.number) > 0) {
+          return Status::Corruption("adds a table that is live");
+        }
+      }
+      state->files[level].emplace(meta.number, meta);
+    }
+    if (!UpdateLogs(edit, &state->logs)) {
+      return Status::Corruption(
+          "starts a log twice, or closes one that is "
+          "not open");
     }
   }
-  if (!reader.status().ok()) {
-    return reader.status();
+  if (reader.status().ok() && (!state->log_number || !state->next_file_number ||
+                               !state->last_sequence)) {
+    return Status::Corruption(
+        "lacks the log number, the next file number or "
+        "the last sequence number");
   }
-  if (!log_number || !next_file || !last_sequence) {
-    return Status::Corruption("manifest lacks log number, next file number "
-                              "or last sequence");
+  return reader.status();
+}
+
+Status VersionSet::Recover() {
+  FileNumber manifest_number;
+  Status s = ReadCurrentFile(&manifest_number);
+  if (!s.ok()) {
+    return s;
+  }
+  ManifestState state;
+  const std::string fname = ManifestFileName(dbname_, manifest_number);
+  s = ReadManifest(fname, &state);
+  if (s.is_corruption()) {
+    return Status::Corruption(fname + ": " + s.message());
+  }
+  if (!s.ok()) {
+    return s;
   }
 
   auto version = std::make_shared<Version>();
   for (int level = 0; level < kNumLevels; ++level) {
-    for (const auto& [number, meta] : live[level]) {
-      std::shared_ptr<TableFile> table;
-      s = TableFile::Open(env_, dbname_, table_options_, cache_, meta, &table);
+    for (const auto& [number, meta] : state.files[level]) {
+      s = AddTable(meta, level, version.get());
       if (!s.ok()) {
         return s;
       }
-      version->files[level].push_back(std::move(table));
-      MarkFileNumberUsed(FileNumber(number));
+      MarkFileNumberUsed(number);
     }
   }
-  std::sort(version->files[0].begin(), version->files[0].end(),
-            [](const auto& a, const auto& b) {
-              return a->meta().number > b->meta().number;
-            });
-  std::sort(version->files[1].begin(), version->files[1].end(),
-            [&](const auto& a, const auto& b) {
-              return icmp_->Compare(a->meta().smallest, b->meta().smallest) < 0;
-            });
-  s = version->CheckInvariants(icmp_->user_comparator());
+  s = FinishVersion(version.get());
   if (!s.ok()) {
     return s;
   }
 
   current_ = std::move(version);
-  log_number_ = *log_number;
-  last_sequence_ = *last_sequence;
+  log_number_ = *state.log_number;
+  live_logs_ = std::move(state.logs);
+  last_sequence_ = *state.last_sequence;
   manifest_number_ = manifest_number;
-  MarkFileNumberUsed(FileNumber(next_file->value - 1));
+  next_file_number_ =
+      std::max(next_file_number_, state.next_file_number->value);
   MarkFileNumberUsed(manifest_number);
   MarkFileNumberUsed(log_number_);
+  for (const auto& [number, final_size] : live_logs_) {
+    MarkFileNumberUsed(number);
+  }
   return Status::OK();
 }
 
-Status VersionSet::Apply(const Version& base, const VersionEdit& edit,
-                         std::shared_ptr<Version>* result) {
-  auto v = std::make_shared<Version>();
-  for (int level = 0; level < kNumLevels; ++level) {
-    for (const auto& f : base.files[level]) {
-      if (edit.deleted_files.count({level, f->meta().number}) == 0) {
-        v->files[level].push_back(f);
-      }
-    }
-    const size_t expected =
-        base.files[level].size() -
-        static_cast<size_t>(std::count_if(
-            edit.deleted_files.begin(), edit.deleted_files.end(),
-            [&](const auto& d) { return d.first == level; }));
-    if (v->files[level].size() != expected) {
-      return Status::InvalidArgument("edit deletes a file that is not live");
-    }
-  }
-  for (const auto& [level, meta] : edit.new_files) {
-    std::shared_ptr<TableFile> table;
-    Status s = TableFile::Open(env_, dbname_, table_options_, cache_, meta, &table);
-    if (!s.ok()) {
-      return s;
-    }
+Status VersionSet::AddTable(const FileMetaData& meta, int level,
+                            Version* v) const {
+  std::shared_ptr<TableFile> table;
+  Status s =
+      TableFile::Open(env_, dbname_, table_options_, *resources_, meta, &table);
+  if (s.ok()) {
     v->files[level].push_back(std::move(table));
   }
+  return s;
+}
+
+Status VersionSet::FinishVersion(Version* v) const {
   std::sort(v->files[0].begin(), v->files[0].end(),
             [](const auto& a, const auto& b) {
               return a->meta().number > b->meta().number;
             });
   std::sort(v->files[1].begin(), v->files[1].end(),
             [&](const auto& a, const auto& b) {
-              return icmp_->Compare(a->meta().smallest, b->meta().smallest) < 0;
+              return icmp_.Compare(a->meta().smallest, b->meta().smallest) < 0;
             });
-  Status s = v->CheckInvariants(icmp_->user_comparator());
-  if (!s.ok()) {
-    return s;
+  return v->CheckInvariants(icmp_.user_comparator());
+}
+
+Status VersionSet::Apply(const Version& base, const VersionEdit& edit,
+                         std::shared_ptr<Version>* result) const {
+  auto v = std::make_shared<Version>();
+  size_t removed = 0;
+  for (int level = 0; level < kNumLevels; ++level) {
+    for (const auto& f : base.files[level]) {
+      if (edit.deleted_files.count({level, f->meta().number}) == 0) {
+        v->files[level].push_back(f);
+      } else {
+        ++removed;
+      }
+    }
   }
-  *result = std::move(v);
-  return Status::OK();
+  if (removed != edit.deleted_files.size()) {
+    return Status::InvalidArgument("edit deletes a file that is not live");
+  }
+  for (const auto& [level, meta] : edit.new_files) {
+    Status s = AddTable(meta, level, v.get());
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  Status s = FinishVersion(v.get());
+  if (s.ok()) {
+    *result = std::move(v);
+  }
+  return s;
 }
 
 Status VersionSet::StartNewManifest() {
@@ -345,17 +421,23 @@ Status VersionSet::StartNewManifest() {
   if (!s.ok()) {
     return s;
   }
-  auto writer = std::make_unique<wal::Writer>(file.get(),
-                                              /*sync_each_record=*/true);
+  auto writer = std::make_unique<wal::Writer>(
+      file.get(), /*sync_each_record=*/true, kManifestLimits);
   // The first record is a snapshot of the whole state.
   VersionEdit snapshot;
-  snapshot.comparator_name = icmp_->user_comparator()->Name();
+  snapshot.comparator_name = icmp_.user_comparator()->Name();
   snapshot.log_number = log_number_;
   snapshot.next_file_number = FileNumber(next_file_number_);
   snapshot.last_sequence = last_sequence_;
   for (int level = 0; level < kNumLevels; ++level) {
     for (const auto& f : current_->files[level]) {
       snapshot.AddFile(level, f->meta());
+    }
+  }
+  for (const auto& [log, final_size] : live_logs_) {
+    snapshot.new_logs.push_back(log);
+    if (final_size) {
+      snapshot.closed_logs.emplace_back(log, *final_size);
     }
   }
   std::string record;
@@ -388,6 +470,15 @@ Status VersionSet::LogAndApply(VersionEdit* edit) {
   for (const auto& [level, meta] : edit->new_files) {
     MarkFileNumberUsed(meta.number);
   }
+  for (const FileNumber number : edit->new_logs) {
+    MarkFileNumberUsed(number);
+  }
+  LiveLogs logs = live_logs_;
+  if (!UpdateLogs(*edit, &logs)) {
+    return Status::InvalidArgument(
+        "edit starts a log twice, or closes one "
+        "that is not open");
+  }
   std::shared_ptr<Version> v;
   Status s = Apply(*current_, *edit, &v);
   if (!s.ok()) {
@@ -413,6 +504,7 @@ Status VersionSet::LogAndApply(VersionEdit* edit) {
   }
   current_ = std::move(v);
   log_number_ = *edit->log_number;
+  live_logs_ = std::move(logs);
   return Status::OK();
 }
 

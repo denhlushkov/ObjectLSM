@@ -9,15 +9,13 @@
 #include "db/builder.h"
 #include "db/db_iter.h"
 #include "db/filename.h"
+#include "db/level_iterator.h"
+#include "db/recovery.h"
 #include "filter/bloom_filter.h"
-#include "wal/log_format.h"
-#include "wal/log_reader.h"
 
 namespace lsm {
 
 namespace {
-
-constexpr size_t kMinWriteBufferSize = 1024;
 
 Options ResolveEnv(const Options& options) {
   Options result = options;
@@ -38,13 +36,12 @@ Status ValidateOptions(const Options& o) {
   if (o.write_buffer_size < kMinWriteBufferSize) {
     return Status::InvalidArgument("write_buffer_size must be at least 1024");
   }
-  if (o.block_size == 0) {
-    return Status::InvalidArgument("block_size must be positive");
+  if (o.block_size < 1 || o.block_size > kMaxBlockSize) {
+    return Status::InvalidArgument("block_size must be in [1, 1 GiB]");
   }
-  if (o.bloom_bits_per_key < 0 ||
-      (o.bloom_bits_per_key > 0 &&
-       !BloomFilterPolicy::Create(o.bloom_bits_per_key))) {
-    return Status::InvalidArgument("bloom_bits_per_key is out of range");
+  if (o.bloom_bits_per_key != 0 &&
+      !BloomFilterPolicy::Create(o.bloom_bits_per_key)) {
+    return Status::InvalidArgument("bloom_bits_per_key must be in [0, 64]");
   }
   if (o.block_restart_interval < 1) {
     return Status::InvalidArgument("block_restart_interval must be >= 1");
@@ -59,8 +56,15 @@ Status ValidateOptions(const Options& o) {
   if (o.target_file_size == 0) {
     return Status::InvalidArgument("target_file_size must be positive");
   }
-  if (o.cache_shard_bits < 0 || o.cache_shard_bits > LRUCache::kMaxShardBits) {
+  if (o.cache_shard_bits < 0 || o.cache_shard_bits > kMaxCacheShardBits) {
     return Status::InvalidArgument("cache_shard_bits must be in [0, 8]");
+  }
+  if (o.max_open_files < 1) {
+    return Status::InvalidArgument("max_open_files must be >= 1");
+  }
+  if (o.error_if_exists && !o.create_if_missing) {
+    return Status::InvalidArgument(
+        "error_if_exists needs create_if_missing: no Open could succeed");
   }
   return Status::OK();
 }
@@ -68,6 +72,9 @@ Status ValidateOptions(const Options& o) {
 Status StorageEngine::Open(const std::string& db_path, const Options& options,
                            std::unique_ptr<StorageEngine>* db) {
   db->reset();
+  if (db_path.empty()) {
+    return Status::InvalidArgument("the database path must not be empty");
+  }
   Status s = ValidateOptions(options);
   if (!s.ok()) {
     return s;
@@ -85,27 +92,61 @@ DBImpl::DBImpl(const Options& options, std::string dbname)
     : dbname_(std::move(dbname)),
       options_(ResolveEnv(options)),
       env_(options_.env),
-      icmp_(options_.comparator),
-      block_cache_(options_.block_cache_capacity > 0
-                       ? std::make_unique<LRUCache>(
-                             options_.block_cache_capacity,
-                             options_.cache_shard_bits)
-                       : nullptr),
-      versions_(std::make_unique<VersionSet>(dbname_, env_, options_, &icmp_,
-                                             block_cache_.get())) {}
+      resources_(std::make_shared<const ReadResources>(options_, env_)),
+      versions_(
+          std::make_unique<VersionSet>(dbname_, env_, options_, resources_)) {}
 
 DBImpl::~DBImpl() { Close().IgnoreError(); }
 
 // ---------------------------------------------------------------------------
-// Recovery
+// Open
 // ---------------------------------------------------------------------------
 
-Status DBImpl::Recover() {
-  std::unique_lock<std::mutex> lock(mutex_);
+Status DBImpl::FindDatabase(bool* exists) const {
   const std::string current = CurrentFileName(dbname_);
-  if (!options_.create_if_missing && !env_->FileExists(current)) {
-    return Status::InvalidArgument(dbname_ +
-                                   " does not exist (create_if_missing is off)");
+  *exists = env_->FileExists(current);
+  if (*exists) {
+    return Status::OK();
+  }
+  std::vector<std::string> names;
+  Status s = env_->GetChildren(dbname_, &names);
+  if (s.is_not_found()) {
+    return Status::OK();  // not even a directory
+  }
+  if (!s.ok()) {
+    return s;
+  }
+  for (const std::string& name : names) {
+    FileNumber number;
+    FileType type;
+    if (ParseFileName(name, &number, &type) &&
+        (type == FileType::kWalFile || type == FileType::kTableFile)) {
+      // The engine writes CURRENT before the first log, so this is a database
+      // that lost it. Another process may have created it just now, though.
+      *exists = env_->FileExists(current);
+      return *exists ? Status::OK()
+                     : Status::Corruption(dbname_ +
+                                          ": CURRENT is missing, but "
+                                          "there is a file " +
+                                          name);
+    }
+  }
+  // A manifest alone is what a first Open that failed leaves behind.
+  return Status::OK();
+}
+
+Status DBImpl::PrepareDirectory() {
+  bool exists = false;
+  if (!options_.create_if_missing) {
+    // Looks before it creates the directory and the LOCK file.
+    Status s = FindDatabase(&exists);
+    if (!s.ok()) {
+      return s;
+    }
+    if (!exists) {
+      return Status::InvalidArgument(
+          dbname_ + " does not exist (create_if_missing is off)");
+    }
   }
   Status s = env_->CreateDir(dbname_);
   if (!s.ok()) {
@@ -115,147 +156,96 @@ Status DBImpl::Recover() {
   if (!s.ok()) {
     return s;
   }
-  if (!env_->FileExists(current)) {
-    s = versions_->CreateNew();
-    if (!s.ok()) {
-      return s;
-    }
-  } else if (options_.error_if_exists) {
-    return Status::InvalidArgument(dbname_ +
-                                   " exists (error_if_exists is on)");
+  s = FindDatabase(&exists);
+  if (!s.ok()) {
+    return s;
+  }
+  if (exists && options_.error_if_exists) {
+    return Status::InvalidArgument(dbname_ + " exists (error_if_exists is on)");
+  }
+  return exists ? Status::OK() : versions_->CreateNew();
+}
+
+Status DBImpl::Recover() {
+  std::unique_lock<std::mutex> lock(mutex_);
+  Status s = PrepareDirectory();
+  if (!s.ok()) {
+    return s;
   }
   s = versions_->Recover();
   if (!s.ok()) {
     return s;
   }
 
-  // Every file number found on disk counts as used: a WAL file is created
-  // before the manifest records the next file number.
-  std::vector<std::string> children;
-  s = env_->GetChildren(dbname_, &children);
+  std::vector<std::string> names;
+  s = env_->GetChildren(dbname_, &names);
   if (!s.ok()) {
     return s;
   }
-  std::vector<FileNumber> logs;
-  for (const auto& name : children) {
+  std::vector<ReplayedLog> logs;
+  s = ChooseLogs(names, versions_->log_number(), versions_->live_logs(), &logs);
+  if (!s.ok()) {
+    return s;
+  }
+  // Every file number found on disk counts as used, also the numbers of files
+  // that the manifest did not get to name before a crash.
+  for (const std::string& name : names) {
     FileNumber number;
     FileType type;
-    if (!ParseFileName(name, &number, &type)) {
-      continue;
-    }
-    versions_->MarkFileNumberUsed(number);
-    if (type == FileType::kWalFile && number >= versions_->log_number()) {
-      logs.push_back(number);
+    if (ParseFileName(name, &number, &type)) {
+      versions_->MarkFileNumberUsed(number);
     }
   }
-  std::sort(logs.begin(), logs.end());
 
-  // Replay the logs in order; sequence numbers continue after the manifest's
-  // last sequence (they are not stored in the WAL, design doc 9.2).
-  VersionEdit edit;
-  std::shared_ptr<MemTable> mem;
-  SequenceNumber seq = versions_->last_sequence();
-  auto remove_new_tables = [&] {
-    for (const auto& [level, meta] : edit.new_files) {
-      env_->RemoveFile(TableFileName(dbname_, meta.number)).IgnoreError();
-    }
-  };
-  for (FileNumber number : logs) {
-    s = ReplayLogFile(number, &mem, &seq, &edit);
-    if (!s.ok()) {
-      remove_new_tables();
-      return s;
-    }
-  }
-  if (mem && !mem->Empty()) {
-    s = FlushForRecovery(*mem, &edit);
-    if (!s.ok()) {
-      remove_new_tables();
-      return s;
-    }
-  }
-  mem.reset();
-
-  // A new WAL for this session; the manifest edit makes it the first live
-  // log, so the replayed logs become obsolete only once their contents are
-  // recorded as tables.
-  versions_->SetLastSequence(seq);
-  const FileNumber log_number = versions_->NewFileNumber();
-  Status ignored;
-  s = NewLogFile(log_number, &ignored);
+  // Sequence numbers are not stored in the WAL: they continue after the last
+  // one of the manifest (design doc 9.2).
+  ReplayResult replayed;
+  s = ReplayLogs(
+      *env_, dbname_, options_, resources_->icmp, logs,
+      versions_->last_sequence(), [this] { return versions_->NewFileNumber(); },
+      &replayed);
   if (!s.ok()) {
-    remove_new_tables();
     return s;
   }
-  edit.log_number = log_number;
-  s = versions_->LogAndApply(&edit);
+  PublishSequence(replayed.last_sequence);
+  s = StartSession(replayed.tables);
   if (!s.ok()) {
-    // The new tables stay: the edit may be durable although LogAndApply
-    // failed (e.g. the manifest's fsync failed after the write). The next
-    // Open deletes them if the manifest does not name them. The new WAL is
-    // empty either way.
-    log_.reset();
-    log_file_->Close().IgnoreError();
-    log_file_.reset();
-    env_->RemoveFile(WalFileName(dbname_, log_number)).IgnoreError();
     return s;
   }
-
-  mem_ = MemTable::Create(icmp_);
-  visible_sequence_.store(seq, std::memory_order_release);
-  InstallSuperVersion();
   RemoveObsoleteFiles(/*at_open=*/true);
   bg_thread_ = std::thread([this] { BackgroundThread(); });
   return Status::OK();
 }
 
-Status DBImpl::ReplayLogFile(FileNumber number, std::shared_ptr<MemTable>* mem,
-                             SequenceNumber* seq, VersionEdit* edit) {
-  const std::string fname = WalFileName(dbname_, number);
-  std::unique_ptr<SequentialFile> file;
-  Status s = env_->NewSequentialFile(fname, &file);
+Status DBImpl::StartSession(const std::vector<FileMetaData>& replayed_tables) {
+  const FileNumber number = versions_->NewFileNumber();
+  std::unique_ptr<WritableFile> file;
+  Status s = CreateLogFile(number, &file);
   if (!s.ok()) {
+    for (const FileMetaData& meta : replayed_tables) {
+      env_->RemoveFile(TableFileName(dbname_, meta.number)).IgnoreError();
+    }
     return s;
   }
-  wal::Reader reader(file.get());
-  wal::Record record;
-  while (reader.ReadRecord(&record)) {
-    if (*seq >= kMaxSequenceNumber) {
-      return Status::Corruption("sequence numbers exhausted during replay");
-    }
-    if (!*mem) {
-      *mem = MemTable::Create(icmp_);
-    }
-    ++*seq;
-    s = (*mem)->Add(*seq, ToValueType(record.type), record.key, record.value);
-    if (!s.ok()) {
-      return s;
-    }
-    if ((*mem)->ShouldFlush(options_.write_buffer_size)) {
-      s = FlushForRecovery(**mem, edit);
-      if (!s.ok()) {
-        return s;
-      }
-      mem->reset();
-    }
+  // The edit makes the new log the first live one, so the replayed logs
+  // become obsolete only once their contents are recorded as tables.
+  VersionEdit edit;
+  edit.log_number = number;
+  edit.new_logs.push_back(number);
+  for (const FileMetaData& meta : replayed_tables) {
+    edit.AddFile(0, meta);
   }
-  s = reader.status();
-  if (s.is_corruption()) {
-    // A damaged record before the end: the records after it cannot be
-    // trusted to be the next writes, so Open refuses (design doc 9.2).
-    return Status::Corruption(fname + ": " + s.message());
+  s = versions_->LogAndApply(&edit);
+  if (!s.ok()) {
+    // The new files stay: the edit may be on the disk although LogAndApply
+    // failed (e.g. the fsync failed after the write), and then they belong to
+    // the database. The next Open deletes the ones that do not.
+    return s;
   }
-  return s;
-}
-
-Status DBImpl::FlushForRecovery(const MemTable& mem, VersionEdit* edit) {
-  const FileNumber number = versions_->NewFileNumber();
-  std::optional<FileMetaData> meta;
-  Status s = lsm::FlushMemTable(*env_, dbname_, options_, mem, number, &meta);
-  if (s.ok() && meta) {
-    edit->AddFile(0, std::move(*meta));
-  }
-  return s;
+  UseLogFile(number, std::move(file));
+  mem_ = MemTable::Create(resources_->icmp);
+  InstallSuperVersion();
+  return Status::OK();
 }
 
 void DBImpl::RemoveObsoleteFiles(bool at_open) {
@@ -338,17 +328,16 @@ Status DBImpl::Write(ValueType type, std::string_view key,
   s = type == kTypeValue ? log_->AddPut(key, value) : log_->AddDelete(key);
   if (!s.ok()) {
     // The log may end in a partial record now; nothing may follow it.
-    bg_error_ = s;
+    SetBackgroundError(s);
     return s;
   }
   s = mem_->Add(seq, type, key, value);
   if (!s.ok()) {
     // The WAL holds a record the MemTable lacks; stop accepting writes.
-    bg_error_ = s;
+    SetBackgroundError(s);
     return s;
   }
-  versions_->SetLastSequence(seq);
-  visible_sequence_.store(seq, std::memory_order_release);
+  PublishSequence(seq);
   return Status::OK();
 }
 
@@ -380,55 +369,79 @@ Status DBImpl::MakeRoomForWrite(std::unique_lock<std::mutex>& lock,
   }
 }
 
-Status DBImpl::NewLogFile(FileNumber number, Status* old_log_status) {
-  *old_log_status = Status::OK();
-  const std::string fname = WalFileName(dbname_, number);
-  std::unique_ptr<WritableFile> file;
-  Status s = env_->NewWritableFile(fname, &file);
-  if (s.ok()) {
-    // The new name must survive a power cut before any write in the file
-    // can be durable (a file's fsync does not cover its directory entry).
-    s = env_->SyncDir(dbname_);
-    if (!s.ok()) {
-      file->Close().IgnoreError();
-      file.reset();
-      env_->RemoveFile(fname).IgnoreError();
-    }
+void DBImpl::SetBackgroundError(const Status& s) {
+  if (bg_error_.ok()) {
+    bg_error_ = s;
   }
+  bg_cv_.notify_all();  // no flush or compaction will wake the waiters now
+}
+
+Status DBImpl::CreateLogFile(FileNumber number,
+                             std::unique_ptr<WritableFile>* file) {
+  const std::string fname = WalFileName(dbname_, number);
+  Status s = env_->NewWritableFile(fname, file);
   if (!s.ok()) {
     return s;
   }
-  if (log_file_) {
-    // Synced so that Sync() covers the writes of the immutable MemTable too.
-    *old_log_status = log_->Sync();
-    log_.reset();
-    Status close_status = log_file_->Close();
-    if (old_log_status->ok()) {
-      *old_log_status = close_status;
-    }
+  // The new name must survive a power cut before any write in the file can be
+  // durable (a file's fsync does not cover its directory entry).
+  s = env_->SyncDir(dbname_);
+  if (!s.ok()) {
+    file->reset();
+    env_->RemoveFile(fname).IgnoreError();
   }
+  return s;
+}
+
+void DBImpl::UseLogFile(FileNumber number, std::unique_ptr<WritableFile> file) {
   log_file_ = std::move(file);
   log_ = std::make_unique<wal::Writer>(log_file_.get(), options_.sync_wal);
   log_number_ = number;
-  return Status::OK();
 }
 
 Status DBImpl::SwitchMemTable() {
+  // The full log is made durable before a newer one exists, so only the
+  // newest log can lose its end in a crash, and Sync() covers the writes of
+  // the immutable MemTable too.
+  Status s = log_->Sync();
+  if (!s.ok()) {
+    SetBackgroundError(s);
+    return s;
+  }
   const FileNumber number = versions_->NewFileNumber();
-  Status old_log_status;
-  Status s = NewLogFile(number, &old_log_status);
+  std::unique_ptr<WritableFile> file;
+  s = CreateLogFile(number, &file);
   if (!s.ok()) {
     return s;  // nothing changed; a later write tries again
   }
+  // From here on the old log has its final size. The manifest learns that
+  // size and the name of the new log before the new log gets its first record,
+  // so Open notices if one of them is missing or cut.
+  s = log_file_->Close();
+  if (s.ok()) {
+    VersionEdit edit;
+    edit.closed_logs.emplace_back(log_number_, log_->bytes_written());
+    edit.new_logs.push_back(number);
+    s = versions_->LogAndApply(&edit);
+  }
+  if (!s.ok()) {
+    // The edit may be on the disk, so the old log must not grow any more.
+    // The new file stays for the same reason.
+    SetBackgroundError(s);
+    return s;
+  }
+  UseLogFile(number, std::move(file));
   mem_->MarkImmutable();
   imm_ = std::move(mem_);
-  mem_ = MemTable::Create(icmp_);
+  mem_ = MemTable::Create(resources_->icmp);
   InstallSuperVersion();
   bg_cv_.notify_all();
-  if (!old_log_status.ok()) {
-    bg_error_ = old_log_status;
-  }
-  return old_log_status;
+  return Status::OK();
+}
+
+void DBImpl::PublishSequence(SequenceNumber seq) {
+  versions_->SetLastSequence(seq);
+  visible_sequence_.store(seq, std::memory_order_release);
 }
 
 Status DBImpl::Sync() {
@@ -441,7 +454,7 @@ Status DBImpl::Sync() {
   }
   Status s = log_->Sync();
   if (!s.ok()) {
-    bg_error_ = s;
+    SetBackgroundError(s);
   }
   return s;
 }
@@ -451,38 +464,43 @@ Status DBImpl::Sync() {
 // ---------------------------------------------------------------------------
 
 void DBImpl::InstallSuperVersion() {
-  auto sv = std::make_shared<const SuperVersion>(
-      SuperVersion{mem_, imm_, versions_->current()});
-  std::shared_ptr<const SuperVersion> old;
-  {
-    std::lock_guard<std::mutex> lock(sv_mutex_);
-    old = std::exchange(sv_, std::move(sv));
-  }
-  // `old` is released here, outside sv_mutex_: dropping the last reference
-  // to a Version may delete obsolete table files.
+  // May drop the last reference to an older Version, which deletes its
+  // obsolete table files.
+  sv_.Store(std::make_shared<const SuperVersion>(
+      SuperVersion{resources_, mem_, imm_, versions_->current()}));
 }
 
-std::shared_ptr<const DBImpl::SuperVersion> DBImpl::GetSuperVersion() const {
-  std::lock_guard<std::mutex> lock(sv_mutex_);
-  return sv_;
+// Pins the sources first and reads the sequence number second; the order
+// matters. A compaction keeps only the newest version of a key. A reader that
+// took its sequence number first could find only versions newer than that
+// number in the tables it pins later, and report a live key as absent.
+//
+// This way round, whatever a compaction dropped from the pinned tables is
+// shadowed there by a newer version, which was published before the pin, so
+// the reader sees that one. A write that went to a newer MemTable than the
+// pinned one is missed, and so is every write after it: the reader sees the
+// writes up to one moment, all of them and no other. A write that returned
+// before the reader started is always among them.
+DBImpl::Snapshot DBImpl::PinSnapshot() const {
+  Snapshot snapshot;
+  snapshot.sv = sv_.Load();
+  snapshot.sequence = visible_sequence_.load(std::memory_order_acquire);
+  return snapshot;
 }
 
 Status DBImpl::Get(std::string_view key, std::string* value) {
   if (closed_.load(std::memory_order_acquire)) {
     return ClosedError();
   }
-  // The sequence is read before the SuperVersion: every write up to it is
-  // in that SuperVersion's MemTables or tables.
-  const SequenceNumber snapshot =
-      visible_sequence_.load(std::memory_order_acquire);
-  const auto sv = GetSuperVersion();
-  const LookupKey lkey(key, snapshot);
-  LookupResult result = sv->mem->Get(lkey, value);
-  if (result == LookupResult::kNotPresent && sv->imm) {
-    result = sv->imm->Get(lkey, value);
+  const Snapshot snapshot = PinSnapshot();
+  const SuperVersion& sv = *snapshot.sv;
+  const LookupKey lkey(key, snapshot.sequence);
+  LookupResult result = sv.mem->Get(lkey, value);
+  if (result == LookupResult::kNotPresent && sv.imm) {
+    result = sv.imm->Get(lkey, value);
   }
   if (result == LookupResult::kNotPresent) {
-    Status s = sv->version->Get(lkey, options_.comparator, value, &result);
+    Status s = sv.version->Get(lkey, options_.comparator, value, &result);
     if (!s.ok()) {
       return s;
     }
@@ -494,21 +512,25 @@ Status DBImpl::Get(std::string_view key, std::string* value) {
 }
 
 std::unique_ptr<Iterator> DBImpl::NewInternalIterator(
-    std::shared_ptr<const SuperVersion>* pinned) {
-  *pinned = GetSuperVersion();
-  const SuperVersion& sv = **pinned;
+    const SuperVersion& sv, const KeyRange* range) const {
   // Newest source first (the merge breaks ties by recency).
   std::vector<std::unique_ptr<Iterator>> children;
   children.push_back(sv.mem->NewIterator());
   if (sv.imm) {
     children.push_back(sv.imm->NewIterator());
   }
-  for (int level = 0; level < kNumLevels; ++level) {
-    for (const auto& f : sv.version->files[level]) {
+  const Comparator* const ucmp = options_.comparator;
+  for (const auto& f : sv.version->files[0]) {
+    if (range == nullptr ||
+        (ucmp->Compare(f->largest_user_key(), range->start) >= 0 &&
+         ucmp->Compare(f->smallest_user_key(), range->end) < 0)) {
       children.push_back(f->table().NewIterator());
     }
   }
-  return NewMergingIterator(&icmp_, std::move(children));
+  // Level 1 is one sorted sequence: its tables are opened as they are needed.
+  children.push_back(
+      NewLevelIterator(&sv.version->files[1], &resources_->icmp));
+  return NewMergingIterator(&resources_->icmp, std::move(children));
 }
 
 std::unique_ptr<Iterator> DBImpl::Scan(std::string_view start_key,
@@ -516,13 +538,12 @@ std::unique_ptr<Iterator> DBImpl::Scan(std::string_view start_key,
   if (closed_.load(std::memory_order_acquire)) {
     return NewErrorIterator(ClosedError());
   }
-  const SequenceNumber snapshot =
-      visible_sequence_.load(std::memory_order_acquire);
-  std::shared_ptr<const SuperVersion> sv;
-  auto internal = NewInternalIterator(&sv);
-  auto iter = NewDBIterator(std::move(internal), options_.comparator, snapshot,
-                            std::string(start_key), std::string(end_key),
-                            std::move(sv));
+  Snapshot snapshot = PinSnapshot();
+  const KeyRange range{start_key, end_key};
+  auto internal = NewInternalIterator(*snapshot.sv, &range);
+  auto iter = NewDBIterator(std::move(snapshot.sv), std::move(internal),
+                            options_.comparator, snapshot.sequence,
+                            std::string(start_key), std::string(end_key));
   iter->SeekToFirst();
   return iter;
 }
@@ -531,12 +552,11 @@ std::unique_ptr<Iterator> DBImpl::NewIterator() {
   if (closed_.load(std::memory_order_acquire)) {
     return NewErrorIterator(ClosedError());
   }
-  const SequenceNumber snapshot =
-      visible_sequence_.load(std::memory_order_acquire);
-  std::shared_ptr<const SuperVersion> sv;
-  auto internal = NewInternalIterator(&sv);
-  return NewDBIterator(std::move(internal), options_.comparator, snapshot,
-                       std::nullopt, std::nullopt, std::move(sv));
+  Snapshot snapshot = PinSnapshot();
+  auto internal = NewInternalIterator(*snapshot.sv, /*range=*/nullptr);
+  return NewDBIterator(std::move(snapshot.sv), std::move(internal),
+                       options_.comparator, snapshot.sequence, std::nullopt,
+                       std::nullopt);
 }
 
 // ---------------------------------------------------------------------------
@@ -567,7 +587,6 @@ void DBImpl::BackgroundThread() {
     }
     bg_cv_.notify_all();
   }
-  bg_cv_.notify_all();
 }
 
 void DBImpl::BackgroundFlush(std::unique_lock<std::mutex>& lock) {
@@ -593,7 +612,7 @@ void DBImpl::BackgroundFlush(std::unique_lock<std::mutex>& lock) {
     s = versions_->LogAndApply(&edit);
   }
   if (!s.ok()) {
-    bg_error_ = s;
+    SetBackgroundError(s);
     return;
   }
   imm_.reset();
@@ -644,7 +663,7 @@ void DBImpl::CompactLevel0(std::unique_lock<std::mutex>& lock, bool force) {
     s = versions_->LogAndApply(&edit);
   }
   if (!s.ok()) {
-    bg_error_ = s;
+    SetBackgroundError(s);
     return;
   }
   // The inputs are deleted once the last reader drops them.
@@ -711,6 +730,9 @@ EngineStats DBImpl::GetStats() {
 
 Status DBImpl::CheckInvariants() {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (closed_.load(std::memory_order_relaxed)) {
+    return ClosedError();
+  }
   const auto version = versions_->current();
   Status s = version->CheckInvariants(options_.comparator);
   if (!s.ok()) {
@@ -722,9 +744,16 @@ Status DBImpl::CheckInvariants() {
       const std::string fname = TableFileName(dbname_, f->meta().number);
       s = env_->GetFileSize(fname, &size);
       if (!s.ok() || size != f->meta().file_size) {
-        return Status::Corruption("live table is missing or has the wrong "
-                                  "size: " + fname);
+        return Status::Corruption(fname +
+                                  ": is live, but missing or of the "
+                                  "wrong size");
       }
+    }
+  }
+  for (const auto& [number, final_size] : versions_->live_logs()) {
+    const std::string fname = WalFileName(dbname_, number);
+    if (!env_->FileExists(fname)) {
+      return Status::Corruption(fname + ": is live, but missing");
     }
   }
   if (versions_->last_sequence() !=

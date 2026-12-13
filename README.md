@@ -14,15 +14,16 @@ All milestones **M0–M5** of the design are implemented:
 
 | Module | Contents |
 |---|---|
-| `src/util/` | Status, varint/fixed coding, CRC32 (IEEE 802.3), MurmurHash3, arena |
+| `src/util/` | Status, varint/fixed coding, CRC32 (IEEE 802.3), MurmurHash3, arena, a `shared_ptr` with lock-free loads (hazard pointers) |
 | `src/env/` | File system abstraction with a documented contract: real files (`Env::Default()`) and in-memory (`NewMemEnv()`) |
+| `src/format/` | Internal keys (user key, sequence number, type) and their order |
 | `src/memtable/` | Concurrent SkipList (p = 1/4, max height 16, bidirectional iterators); MemTable with tombstones and a flush threshold |
 | `src/wal/` | Write-ahead log writer and reader: versioned file header, header and record CRCs, torn-tail detection |
 | `src/filter/` | Bloom filter: 10 bits/key and 7 probes using Kirsch–Mitzenmacher double hashing |
-| `src/cache/` | Sharded LRU block cache (hash table + intrusive doubly linked list) |
+| `src/cache/` | Sharded LRU block cache (hash table + intrusive doubly linked list); cache of open table files (`max_open_files`) |
 | `src/sstable/` | Prefix-compressed data blocks with restart points; index, filter and a versioned footer; table builder and reader |
 | `src/compaction/` | K-way merging iterator, compaction iterator, Level 0 → Level 1 compaction |
-| `src/db/` | Internal keys, file names, flush, MANIFEST/CURRENT (`VersionSet`), the `StorageEngine` (`DBImpl`) with one background thread, recovery and snapshot iterators |
+| `src/db/` | File names, flush, MANIFEST/CURRENT (`VersionSet`), WAL replay (`recovery`), the `StorageEngine` (`DBImpl`) with one background thread, snapshot iterators |
 
 The public API is in [include/lsm/db.h](include/lsm/db.h):
 
@@ -40,6 +41,17 @@ for (auto it = db->Scan("a", "m"); it->Valid(); it->Next()) {  // [a, m)
 s = db->Close();
 ```
 
+Every method may be called from any number of threads. A read sees the
+state of one moment, and `Get` takes no lock to pin it. Keys are ordered
+bytewise, or by a `Comparator` of yours; `Scan` and the iterators return them
+in that order. The contracts are in the comments of
+[include/lsm/](include/lsm/), each option with its range.
+
+`Open` refuses a database that lost a file, or whose files do not fit
+together, with `Corruption` and the name of the file, and changes nothing.
+The end of the newest log may be cut off: that is what a crash leaves. Files
+in the directory that the engine did not write are ignored and kept.
+
 ## Building and testing
 
 You need CMake ≥ 3.20 and a C++20 compiler (tested with GCC 16 / MinGW-w64
@@ -53,11 +65,13 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-ctest runs 474 tests: 450 GoogleTest cases (`lsm_tests`), 17 RapidCheck
-properties (`lsm_property_tests`), a smoke run of each of the 5 fuzz
-targets, and short runs of the crash and soak tools on the real file system
-(see below). To replay a failing property, pass the seed that RapidCheck
-prints:
+ctest runs the GoogleTest cases (`lsm_tests`), the RapidCheck properties
+(`lsm_property_tests`), a smoke run of each of the 5 fuzz targets, and short
+runs of the three tools on the real file system (see below). On Linux it also
+runs `lsm_syscall_tests`: the engine on the real file system while each system
+call in turn fails, or is the last one before the process dies. A few other
+tests need a POSIX system too; on Windows they are left out. To replay a
+failing property, pass the seed that RapidCheck prints:
 
 ```sh
 RC_PARAMS="seed=123456789" build/tests/lsm_property_tests
@@ -69,6 +83,7 @@ Options:
 |---|---|---|
 | `LSM_BUILD_TESTS` | `ON` | Build the GoogleTest suite |
 | `LSM_WITH_RAPIDCHECK` | `ON` | Build the property-based tests |
+| `LSM_WITH_ROCKSDB` | `OFF` | Also compare range scans with RocksDB (D-02); needs its headers and library, e.g. `apt install librocksdb-dev` |
 | `LSM_BUILD_FUZZERS` | `ON` | Build the fuzz targets with a standalone driver (any compiler; runs in ctest) |
 | `LSM_LIBFUZZER` | `OFF` | Also build libFuzzer binaries of the fuzz targets (clang) |
 | `LSM_BUILD_BENCHMARKS` | `ON` | Build `bench/lsm_bench` (B-01…B-03) |
@@ -79,7 +94,11 @@ Options:
 | `LSM_WERROR` | `OFF` | Treat warnings as errors |
 
 On Linux, sanitizer runs may need address-space randomization turned off:
-`setarch "$(uname -m)" -R ctest --test-dir build`.
+`setarch "$(uname -m)" -R ctest --test-dir build`. `scripts/valgrind.sh build`
+runs every test program of a Debug build under Valgrind (memcheck).
+
+The sources are formatted with clang-format 14 ([.clang-format](.clang-format),
+Google style); CI checks it.
 
 ## Testing in a real environment
 
@@ -97,6 +116,10 @@ lsm_cli C:/data/mydb get city
 lsm_cli C:/data/mydb              # interactive: put, get, del, scan, count,
                                   # stats, flush, compact, check, help, quit
 ```
+
+`put KEY VALUE` needs both arguments. To store an empty value, pass `""` as
+the argument, or type `put KEY` and one space in the interactive shell;
+`put KEY` alone prints the usage in both modes.
 
 **Kill a writer at random moments** with `lsm_crashtest`:
 
@@ -167,13 +190,15 @@ a failing input as `fuzz-crash-input`.
   92 % of lines or 90 % of branches.
 - **Mutation testing (G-02):** see [mull.yml](mull.yml) and the `mutation`
   jobs in [.github/workflows/ci.yml](.github/workflows/ci.yml): one per
-  module, each mutating only that module and running only its unit tests.
-  Results are in [docs/DESIGN.md](docs/DESIGN.md), section 9.5; every
-  mutant that survived is triaged in section 9.9.
+  module, each mutating only that module and running only its unit tests. A
+  job fails below 80 % (85 % for `sstable`, `memtable`, `wal` and
+  `compaction`). Results are in [docs/DESIGN.md](docs/DESIGN.md), section
+  9.5; every mutant that survived is triaged in section 9.9.
 - **Benchmarks:** `build/bench/lsm_bench [--num=N] [--value_size=B]
   [--reads=R] [--dir=PATH] [--mem]` in a Release build.
 
 CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) builds and tests
-with GCC, with clang under ASan+UBSan and under TSan, and with MinGW on
-Windows; it also runs the coverage gate, libFuzzer on every target, Mull
-and the benchmarks.
+with GCC (there also against RocksDB), with clang under ASan+UBSan and under
+TSan, and with MinGW on Windows; it also runs Valgrind, the coverage gate,
+libFuzzer on every target, Mull and the benchmarks. It starts on a push to
+`main`, on a pull request, and by hand (Actions → CI → Run workflow).

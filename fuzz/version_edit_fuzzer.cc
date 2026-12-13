@@ -41,8 +41,8 @@ std::vector<std::string> SeedInputs() {
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   using namespace lsm;
   VersionEdit edit;
-  const Status s =
-      edit.DecodeFrom(std::string_view(reinterpret_cast<const char*>(data), size));
+  const Status s = edit.DecodeFrom(
+      std::string_view(reinterpret_cast<const char*>(data), size));
   if (!s.ok()) {
     FUZZ_CHECK(s.is_corruption());
     return 0;

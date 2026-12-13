@@ -16,24 +16,20 @@
 #include <string_view>
 #include <vector>
 
-#include "lsm/comparator.h"
-
 namespace lsm {
 
 class BlockBuilder {
  public:
   // REQUIRES: restart_interval >= 1 (options are validated by the engine).
-  // comparator (optional) checks the key order in debug builds; key order
-  // is a precondition here and is checked with a Status by TableBuilder.
-  explicit BlockBuilder(int restart_interval,
-                        const Comparator* comparator = nullptr);
+  explicit BlockBuilder(int restart_interval);
   BlockBuilder(const BlockBuilder&) = delete;
   BlockBuilder& operator=(const BlockBuilder&) = delete;
 
   void Reset();
 
   // REQUIRES: Finish() not called since the last Reset();
-  //           key is larger than any previously added key;
+  //           key is larger than any previously added key (TableBuilder::Add
+  //           checks it, always);
   //           key and value sizes fit in 32 bits.
   void Add(std::string_view key, std::string_view value);
 
@@ -46,8 +42,6 @@ class BlockBuilder {
 
  private:
   const int restart_interval_;
-  // Read only by an assert, which Release builds compile out.
-  [[maybe_unused]] const Comparator* comparator_;
   std::string buffer_;
   std::vector<uint32_t> restarts_;
   int counter_ = 0;  // entries since the last restart point

@@ -10,18 +10,38 @@ on:
         description: "libFuzzer time per target in seconds (G-04: 5 targets x 720 = 1 hour)"
         default: "120"
 
+env:
+  # A package mirror that does not answer must not hang a job.
+  APT: sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o DPkg::Lock::Timeout=120
+
 jobs:
+  # The sources look as .clang-format says. The version is fixed: others
+  # format a few lines differently.
+  code-style:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang-format 14
+        run: $APT update && $APT install -y clang-format-14
+      - name: Check
+        run: git ls-files '*.h' '*.cc' | xargs clang-format-14 --dry-run -Werror
+
   linux:
     name: linux-${{ matrix.name }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
+          # This job also compares range scans with RocksDB (D-02).
           - name: gcc-release
             cxx: g++
             build_type: Release
             sanitize: ""
+            packages: librocksdb-dev
+            options: -DLSM_WITH_ROCKSDB=ON
           - name: clang-asan-ubsan
             cxx: clang++
             build_type: Debug
@@ -33,7 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
+        run: $APT update && $APT install -y ninja-build ${{ matrix.packages }}
       - name: Reduce mmap entropy for sanitizers
         if: matrix.sanitize != ''
         run: sudo sysctl vm.mmap_rnd_bits=28
@@ -44,6 +64,7 @@ jobs:
           -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
           -DLSM_SANITIZE=${{ matrix.sanitize }}
           -DLSM_WERROR=ON
+          ${{ matrix.options }}
       - name: Build
         run: cmake --build build --parallel
       - name: Test
@@ -63,10 +84,11 @@ jobs:
   # with llvm-cov; fails below 92 % of lines or 90 % of branches.
   coverage:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
-        run: sudo apt-get update && sudo apt-get install -y ninja-build clang-18 llvm-18
+        run: $APT update && $APT install -y ninja-build clang-18 llvm-18
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
@@ -81,16 +103,34 @@ jobs:
           name: coverage-html
           path: build/coverage-html
 
+  # The Valgrind part of G-03: all test programs under memcheck.
+  valgrind:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: $APT update && $APT install -y ninja-build valgrind
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_COMPILER=g++ -DLSM_BUILD_BENCHMARKS=OFF
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test under memcheck
+        run: bash scripts/valgrind.sh build
+
   # F-01/F-02 with libFuzzer, ASan and UBSan, on the seed corpus of each
   # target. The standalone drivers already run in every ctest run.
   fuzz:
     runs-on: ubuntu-24.04
+    timeout-minutes: 350
     env:
       FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '120' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
+        run: $APT update && $APT install -y ninja-build
       - name: Reduce mmap entropy for sanitizers
         run: sudo sysctl vm.mmap_rnd_bits=28
       - name: Configure
@@ -116,43 +156,54 @@ jobs:
 
   # G-02: mutation testing with Mull, one job per module: only the module is
   # mutated, and only its unit tests run for each mutant, so every job fits
-  # the runner time limit. Reports the mutation score; does not gate the
-  # build yet (see docs/DESIGN.md 9.5).
+  # the runner time limit. A job fails below the score that the design doc
+  # names: 85 % for sstable, memtable, wal and compaction, 80 % for the rest.
   mutation:
     name: mutation-${{ matrix.module }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 330
-    continue-on-error: true
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
         include:
           - module: util
-            tests: "CodingTest.*:ComparatorTest.*:Crc32Test.*:MurmurHashTest.*:StatusTest.*:ArenaTest.*:RandomTest.*"
+            score: 80
+            tests: "ArenaTest.*:CodingTest.*:ComparatorTest.*:Crc32Test.*:LockFreeSharedPtrTest.*:MurmurHashTest.*:RandomTest.*:StatusTest.*"
           - module: env
-            tests: "DirNameTest.*:*EnvContractTest.*:MemEnvTest.*:StdEnvTest.*"
+            score: 80
+            tests: "DirNameTest.*:*EnvContractTest.*:MemEnvTest.*:StdEnvTest.*:WriteStringToFileTest.*"
+          - module: format
+            score: 80
+            tests: "InternalKey*:SearchKeyDeathTest.*"
           - module: memtable
+            score: 85
             tests: "SkipListTest.*:MemTableTest.*:MemTableIteratorTest.*"
           - module: wal
+            score: 85
             tests: "Wal*"
           - module: filter
+            score: 80
             tests: "BloomFilterTest.*:FilterBlockBuilderTest.*"
           - module: cache
-            tests: "LRUCacheTest.*:TableBlockCacheTest.*"
+            score: 80
+            tests: "LRUCacheTest.*:TableBlockCacheTest.*:FileCacheTest.*"
           - module: sstable
-            tests: "Block*:CraftedBlockTest.*:TableTest.*:TableBlockCacheTest.*"
+            score: 85
+            tests: "Block*:CraftedBlockTest.*:TableTest.*:TableBlockCacheTest.*:*IteratorErrorTest.*:SearchKeyDeathTest.*"
           - module: compaction
-            tests: "CompactionIteratorTest.*:CompactionTest.*:MergingIteratorTest.*"
+            score: 85
+            tests: "CompactionIteratorTest.*:CompactionTest.*:MergingIteratorTest.*:*IteratorErrorTest.*:IteratorMalformedKeyTest.*"
           - module: db
+            score: 80
             # The exhaustive crash and fault loops take seconds per run.
-            tests: "FileNameTest.*:InternalKeyTest.*:BuilderTest.*:VerifyTableFileTest.*:WriteFileAtomicallyTest.*:Version*:Engine*-EngineCrashTest.*:EngineFaultTest.*:EngineTest.D01_*:EngineStdEnvTest.*"
+            tests: "FileNameTest.*:BuilderTest.*:VerifyTableFileTest.*:WriteFileAtomicallyTest.*:Version*:LevelIteratorTest.*:*IteratorErrorTest.*:IteratorMalformedKeyTest.*:ChooseLogsTest.*:ReplayLogsTest.*:Engine*-*EngineCrashTest.*:EngineFaultTest.*:EngineModelTest.*:EngineStdEnvTest.*:EngineConcurrencyTest.*"
     steps:
       - uses: actions/checkout@v4
       - name: Install Mull 0.34.2 and clang 15
         run: |
-          sudo apt-get update && sudo apt-get install -y ninja-build clang-15
-          curl -sSLf -o mull.deb https://github.com/mull-project/mull/releases/download/0.34.2/Mull-15-0.34.2-LLVM-15.0.7-ubuntu-amd64-22.04.deb
-          sudo apt-get install -y ./mull.deb
+          $APT update && $APT install -y ninja-build clang-15
+          curl -sSLf --retry 5 -o mull.deb https://github.com/mull-project/mull/releases/download/0.34.2/Mull-15-0.34.2-LLVM-15.0.7-ubuntu-amd64-22.04.deb
+          $APT install -y ./mull.deb
       - name: Mutate only src/${{ matrix.module }}
         run: printf "includePaths:\n  - '.*/src/%s/.*'\n" "${{ matrix.module }}" >> mull.yml
       - name: Configure
@@ -171,10 +222,14 @@ jobs:
           GTEST_FAIL_FAST: "1"
         run: |
           set -o pipefail
-          mull-runner-15 --allow-surviving --reporters=Elements --reporters=IDE \
+          mull-runner-15 --mutation-score-threshold=${{ matrix.score }} \
+            --reporters=Elements --reporters=IDE \
             --report-dir=mull-report --report-name=${{ matrix.module }} \
             build/tests/lsm_tests 2>&1 | tee mull.log
-          echo "src/${{ matrix.module }}: $(grep -ho 'Survived mutants ([0-9]*/[0-9]*)' mull-report/*.txt), $(grep -ho 'Mutation score: [0-9]*%' mull-report/*.txt)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Summary
+        if: always()
+        run: |
+          echo "src/${{ matrix.module }}: $(grep -ho 'Survived mutants ([0-9]*/[0-9]*)' mull-report/*.txt), $(grep -ho 'Mutation score: [0-9]*%' mull-report/*.txt), gate ${{ matrix.score }}%" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -185,6 +240,7 @@ jobs:
 
   windows-mingw:
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Configure

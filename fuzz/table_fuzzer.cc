@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-#include "db/dbformat.h"
+#include "format/dbformat.h"
 #include "fuzz_util.h"
 #include "lsm/env.h"
 #include "sstable/table.h"
@@ -29,9 +29,8 @@ const lsm::InternalKeyComparator* InternalComparator() {
 
 lsm::TableOptions OptionsFor(uint8_t mode) {
   lsm::TableOptions options =
-      (mode & 1) == 0
-          ? lsm::TableOptions(lsm::BytewiseComparator(), false)
-          : lsm::TableOptions(InternalComparator(), true);
+      (mode & 1) == 0 ? lsm::TableOptions(lsm::BytewiseComparator(), false)
+                      : lsm::TableOptions(InternalComparator(), true);
   options.block_size = 64;  // several data blocks even in small inputs
   options.block_restart_interval = 4;
   return options;

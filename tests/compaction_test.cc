@@ -1,14 +1,16 @@
 // K-way merge, the compaction filter (newest version only, tombstones
 // dropped at the last level), picking the inputs, and running a compaction
 // with every file-system call failing in turn.
+#include "compaction/compaction.h"
+
+#include <gtest/gtest.h>
+
+#include <iterator>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include <gtest/gtest.h>
-
-#include "compaction/compaction.h"
 #include "compaction/merging_iterator.h"
 #include "db/filename.h"
 #include "db/version_set.h"
@@ -55,19 +57,27 @@ TEST(MergingIteratorTest, MergesSortedChildrenInOrder) {
                    {{"b", "2"}, {"e", "5"}},
                    {{"c", "3"}, {"f", "6"}, {"h", "8"}}});
   it->SeekToFirst();
-  EXPECT_EQ(Drain(it.get()), (Entries{{"a", "1"}, {"b", "2"}, {"c", "3"},
-                                      {"d", "4"}, {"e", "5"}, {"f", "6"},
-                                      {"g", "7"}, {"h", "8"}}));
+  EXPECT_EQ(Drain(it.get()), (Entries{{"a", "1"},
+                                      {"b", "2"},
+                                      {"c", "3"},
+                                      {"d", "4"},
+                                      {"e", "5"},
+                                      {"f", "6"},
+                                      {"g", "7"},
+                                      {"h", "8"}}));
 }
 
 TEST(MergingIteratorTest, EqualKeysComeNewestChildFirst) {
   auto it = Merge({{{"k", "new"}}, {{"k", "mid"}}, {{"k", "old"}}});
   it->SeekToFirst();
-  EXPECT_EQ(Drain(it.get()), (Entries{{"k", "new"}, {"k", "mid"}, {"k", "old"}}));
+  EXPECT_EQ(Drain(it.get()),
+            (Entries{{"k", "new"}, {"k", "mid"}, {"k", "old"}}));
   // The order does not depend on the order of insertion into the heap.
-  auto reversed = Merge({{{"a", "x"}, {"k", "new"}}, {{"k", "old"}, {"z", "y"}}});
+  auto reversed =
+      Merge({{{"a", "x"}, {"k", "new"}}, {{"k", "old"}, {"z", "y"}}});
   reversed->Seek("b");
-  EXPECT_EQ(Drain(reversed.get()), (Entries{{"k", "new"}, {"k", "old"}, {"z", "y"}}));
+  EXPECT_EQ(Drain(reversed.get()),
+            (Entries{{"k", "new"}, {"k", "old"}, {"z", "y"}}));
 }
 
 TEST(MergingIteratorTest, NoChildrenOrOnlyEmptyChildren) {
@@ -103,17 +113,17 @@ TEST(MergingIteratorTest, ChildErrorStopsTheMergeAndIsSticky) {
   const Entries got = Drain(it.get(), &s);
   // Child 1 fails when it runs out after "d"; "e" is never returned.
   EXPECT_EQ(got, (Entries{{"a", ""}, {"b", ""}, {"c", ""}, {"d", ""}}));
-  EXPECT_TRUE(s.is_corruption());
+  EXPECT_CORRUPTION(s);
   it->SeekToFirst();
   EXPECT_FALSE(it->Valid());
-  EXPECT_TRUE(it->status().is_corruption());
+  EXPECT_CORRUPTION(it->status());
 }
 
 TEST(MergingIteratorTest, ErrorOfAnEmptyChildIsReportedAtOnce) {
   auto it = Merge({{{"a", ""}}, {}}, {Status::OK(), Status::IOError("disk")});
   it->SeekToFirst();
   EXPECT_FALSE(it->Valid());
-  EXPECT_TRUE(it->status().is_io_error());
+  EXPECT_IO_ERROR(it->status());
 }
 
 // ===================================================== CompactionIterator
@@ -126,20 +136,22 @@ class CompactionIteratorTest : public ::testing::Test {
   // "user@seq=value" (or "user@seq DEL").
   std::vector<std::string> Kept(const std::vector<test::InternalEntry>& in,
                                 Status* status = nullptr) {
-    auto input = std::make_unique<VectorIterator>(test::InternalEntries(icmp_, in),
-                                                  Status::OK(), &icmp_);
+    auto input = std::make_unique<VectorIterator>(
+        test::InternalEntries(icmp_, in), Status::OK(), &icmp_);
     return Run(std::move(input), status);
   }
   std::vector<std::string> Run(std::unique_ptr<Iterator> input,
                                Status* status = nullptr) {
     stats_ = CompactionStats();
-    auto it = NewCompactionIterator(std::move(input), BytewiseComparator(), &stats_);
+    auto it =
+        NewCompactionIterator(std::move(input), BytewiseComparator(), &stats_);
     std::vector<std::string> out;
     for (it->SeekToFirst(); it->Valid(); it->Next()) {
       ParsedInternalKey p;
       EXPECT_TRUE(ParseInternalKey(it->key(), &p));
-      out.push_back(std::string(p.user_key) + "@" + std::to_string(p.sequence) +
-                    (p.type == kTypeValue ? "=" + std::string(it->value()) : " DEL"));
+      out.push_back(
+          std::string(p.user_key) + "@" + std::to_string(p.sequence) +
+          (p.type == kTypeValue ? "=" + std::string(it->value()) : " DEL"));
     }
     if (status != nullptr) {
       *status = it->status();
@@ -173,7 +185,8 @@ TEST_F(CompactionIteratorTest, NewestTombstoneDropsTheWholeKey) {
 
 // An older tombstone under a newer value is dropped; the value is kept.
 TEST_F(CompactionIteratorTest, ValueOverAnOlderTombstoneIsKept) {
-  EXPECT_EQ(Kept({PutEntry("a", 9, "new"), DeleteEntry("a", 5), PutEntry("a", 2, "old")}),
+  EXPECT_EQ(Kept({PutEntry("a", 9, "new"), DeleteEntry("a", 5),
+                  PutEntry("a", 2, "old")}),
             (std::vector<std::string>{"a@9=new"}));
 }
 
@@ -182,8 +195,9 @@ TEST_F(CompactionIteratorTest, ValueOverAnOlderTombstoneIsKept) {
 TEST_F(CompactionIteratorTest, SeekSkipsDroppedEntries) {
   auto it = NewCompactionIterator(
       std::make_unique<VectorIterator>(
-          test::InternalEntries(icmp_, {PutEntry("a", 1, "a1"), DeleteEntry("b", 4),
-                                        PutEntry("b", 2, "b2"), PutEntry("c", 3, "c3")}),
+          test::InternalEntries(
+              icmp_, {PutEntry("a", 1, "a1"), DeleteEntry("b", 4),
+                      PutEntry("b", 2, "b2"), PutEntry("c", 3, "c3")}),
           Status::OK(), &icmp_),
       BytewiseComparator(), &stats_);
   it->Seek(MakeInternalKey("b", kMaxSequenceNumber, kValueTypeForSeek));
@@ -204,7 +218,7 @@ TEST_F(CompactionIteratorTest, MalformedKeyIsCorruption) {
   Status s;
   const auto kept = Run(std::make_unique<VectorIterator>(in), &s);
   EXPECT_EQ(kept, (std::vector<std::string>{"a@1=v"}));
-  EXPECT_TRUE(s.is_corruption()) << s.to_string();
+  EXPECT_CORRUPTION(s);
 }
 
 TEST_F(CompactionIteratorTest, InputErrorIsReported) {
@@ -213,7 +227,7 @@ TEST_F(CompactionIteratorTest, InputErrorIsReported) {
           test::InternalEntries(icmp_, {PutEntry("a", 1, "v")}),
           Status::IOError("read failed"), &icmp_),
       &s);
-  EXPECT_TRUE(s.is_io_error());
+  EXPECT_IO_ERROR(s);
 }
 
 // ===================================================== Picking and running
@@ -232,15 +246,15 @@ class CompactionTest : public ::testing::Test {
     const FileMetaData meta =
         test::BuildInternalTable(env_.get(), kDb, *topts_, number, in);
     std::shared_ptr<TableFile> f;
-    EXPECT_OK(TableFile::Open(env_.get(), kDb, *topts_, nullptr, meta, &f));
+    EXPECT_OK(TableFile::Open(env_.get(), kDb, *topts_, resources_, meta, &f));
     return f;
   }
 
   Status Run(Env* env, const CompactionInputs& inputs, size_t target,
              CompactionResult* result) {
-    return RunCompaction(*env, kDb, *topts_, BytewiseComparator(), inputs,
-                         target, [this] { return FileNumber(next_number_++); },
-                         result);
+    return RunCompaction(
+        *env, kDb, *topts_, BytewiseComparator(), inputs, target,
+        [this] { return FileNumber(next_number_++); }, result);
   }
 
   // Reads the outputs back: user key -> value, checking order and ranges.
@@ -249,7 +263,8 @@ class CompactionTest : public ::testing::Test {
     std::string prev_largest;
     for (const auto& meta : r.outputs) {
       std::shared_ptr<TableFile> f;
-      EXPECT_OK(TableFile::Open(env_.get(), kDb, *topts_, nullptr, meta, &f));
+      EXPECT_OK(
+          TableFile::Open(env_.get(), kDb, *topts_, resources_, meta, &f));
       if (!f) {
         continue;
       }
@@ -262,7 +277,9 @@ class CompactionTest : public ::testing::Test {
         ParsedInternalKey p;
         EXPECT_TRUE(ParseInternalKey(it->key(), &p));
         EXPECT_EQ(p.type, kTypeValue);  // no tombstone at the last level
-        EXPECT_TRUE(out.emplace(std::string(p.user_key), std::string(it->value())).second)
+        EXPECT_TRUE(
+            out.emplace(std::string(p.user_key), std::string(it->value()))
+                .second)
             << "two versions of " << p.user_key;
       }
       EXPECT_OK(it->status());
@@ -272,34 +289,39 @@ class CompactionTest : public ::testing::Test {
 
   std::unique_ptr<Env> env_;
   InternalKeyComparator icmp_;
+  const ReadResources resources_{Options(), env_.get()};
   std::optional<TableOptions> topts_;
   uint64_t next_number_ = 100;
 };
 
 TEST_F(CompactionTest, PickWaitsForTheTriggerUnlessForced) {
   Version v;
-  v.files[0] = {Table(3, {PutEntry("b", 3, "v")}), Table(2, {PutEntry("a", 2, "v")})};
+  v.files[0] = {Table(3, {PutEntry("b", 3, "v")}),
+                Table(2, {PutEntry("a", 2, "v")})};
   EXPECT_FALSE(PickCompaction(v, BytewiseComparator(), 3, false).has_value());
   const auto at_trigger = PickCompaction(v, BytewiseComparator(), 2, false);
   ASSERT_TRUE(at_trigger.has_value());
   EXPECT_EQ(at_trigger->level0.size(), 2u);
-  EXPECT_EQ(at_trigger->level0[0]->meta().number, FileNumber(3));  // newest first
+  EXPECT_EQ(at_trigger->level0[0]->meta().number,
+            FileNumber(3));  // newest first
   EXPECT_TRUE(PickCompaction(v, BytewiseComparator(), 3, true).has_value());
 
   Version empty;
-  EXPECT_FALSE(PickCompaction(empty, BytewiseComparator(), 2, true).has_value());
+  EXPECT_FALSE(
+      PickCompaction(empty, BytewiseComparator(), 2, true).has_value());
 }
 
 // Every Level-1 file that overlaps the Level-0 key range is an input, so no
 // older version of a merged key stays outside the compaction.
 TEST_F(CompactionTest, PickTakesExactlyTheOverlappingLevel1Files) {
+  // Level 0 covers [d, k]: table 2 ends at d, 3 is inside, 4 starts at k.
   Version v;
   v.files[0] = {Table(10, {PutEntry("d", 10, "v"), PutEntry("f", 10, "v")}),
                 Table(9, {PutEntry("e", 9, "v"), PutEntry("k", 9, "v")})};
   v.files[1] = {Table(1, {PutEntry("a", 1, "v"), PutEntry("c", 1, "v")}),
-                Table(2, {PutEntry("c1", 1, "v"), PutEntry("d", 1, "v")}),  // ends at d
-                Table(3, {PutEntry("g", 1, "v"), PutEntry("h", 1, "v")}),   // inside
-                Table(4, {PutEntry("k", 1, "v"), PutEntry("m", 1, "v")}),   // starts at k
+                Table(2, {PutEntry("c1", 1, "v"), PutEntry("d", 1, "v")}),
+                Table(3, {PutEntry("g", 1, "v"), PutEntry("h", 1, "v")}),
+                Table(4, {PutEntry("k", 1, "v"), PutEntry("m", 1, "v")}),
                 Table(5, {PutEntry("n", 1, "v"), PutEntry("z", 1, "v")})};
   const auto inputs = PickCompaction(v, BytewiseComparator(), 2, false);
   ASSERT_TRUE(inputs.has_value());
@@ -310,17 +332,42 @@ TEST_F(CompactionTest, PickTakesExactlyTheOverlappingLevel1Files) {
   EXPECT_EQ(numbers, (std::vector<uint64_t>{2, 3, 4}));
 }
 
+// The key range is the one of all Level-0 files, whichever of them has the
+// smallest or the largest key.
+TEST_F(CompactionTest, PickUsesTheRangeOfEveryLevel0File) {
+  const auto narrow_1 = Table(10, {PutEntry("m", 10, "v")});
+  const auto narrow_2 = Table(9, {PutEntry("n", 9, "v")});
+  const auto wide = Table(8, {PutEntry("c", 8, "v"), PutEntry("x", 8, "v")});
+  const auto low = Table(1, {PutEntry("a", 1, "v"), PutEntry("c", 1, "v")});
+  const auto high = Table(2, {PutEntry("x", 1, "v"), PutEntry("z", 1, "v")});
+  const std::vector<std::shared_ptr<TableFile>> orders[] = {
+      {wide, narrow_1, narrow_2},
+      {narrow_1, wide, narrow_2},
+      {narrow_1, narrow_2, wide}};
+  for (size_t i = 0; i < std::size(orders); ++i) {
+    Version v;
+    v.files[0] = orders[i];
+    v.files[1] = {low, high};
+    const auto inputs = PickCompaction(v, BytewiseComparator(), 3, false);
+    ASSERT_TRUE(inputs.has_value());
+    EXPECT_EQ(inputs->level1, v.files[1]) << "the wide file is number " << i;
+  }
+}
+
 TEST_F(CompactionTest, MergesLevelsKeepingTheNewestValues) {
   CompactionInputs inputs;
-  inputs.level0 = {Table(5, {PutEntry("a", 50, "a-new"), DeleteEntry("b", 51)}),
-                   Table(4, {PutEntry("a", 40, "a-mid"), PutEntry("c", 41, "c-new")})};
-  inputs.level1 = {Table(1, {PutEntry("a", 1, "a-old"), PutEntry("b", 2, "b-old"),
-                             PutEntry("c", 3, "c-old"), PutEntry("d", 4, "d-old")})};
+  inputs.level0 = {
+      Table(5, {PutEntry("a", 50, "a-new"), DeleteEntry("b", 51)}),
+      Table(4, {PutEntry("a", 40, "a-mid"), PutEntry("c", 41, "c-new")})};
+  inputs.level1 = {
+      Table(1, {PutEntry("a", 1, "a-old"), PutEntry("b", 2, "b-old"),
+                PutEntry("c", 3, "c-old"), PutEntry("d", 4, "d-old")})};
   CompactionResult result;
   ASSERT_OK(Run(env_.get(), inputs, 1 << 20, &result));
   ASSERT_EQ(result.outputs.size(), 1u);
-  EXPECT_EQ(ReadOutputs(result), (std::map<std::string, std::string>{
-                                     {"a", "a-new"}, {"c", "c-new"}, {"d", "d-old"}}));
+  EXPECT_EQ(ReadOutputs(result),
+            (std::map<std::string, std::string>{
+                {"a", "a-new"}, {"c", "c-new"}, {"d", "d-old"}}));
   EXPECT_EQ(result.stats.entries_in, 8u);
   EXPECT_EQ(result.stats.entries_dropped, 5u);  // a@40, a@1, b@51, b@2, c@3
   EXPECT_EQ(result.outputs[0].num_entries, 3u);
@@ -422,26 +469,33 @@ TEST_F(CompactionTest, EveryFailedCallLeavesNoOutput) {
 }
 
 TEST_F(CompactionTest, InputCorruptionFailsTheCompaction) {
-  // A Level-1 input whose data block is damaged (Open reads only the
-  // index, the filter and the footer, so it succeeds).
+  // A Level-1 input of two data blocks, the second of them damaged (Open reads
+  // only the index, the filter and the footer, so it succeeds).
+  const std::string block_size_value(topts_->block_size, 'w');
   const FileMetaData meta = test::BuildInternalTable(
-      env_.get(), kDb, *topts_, 2, {PutEntry("b", 1, std::string(100, 'w'))});
+      env_.get(), kDb, *topts_, 2,
+      {PutEntry("b", 1, block_size_value), PutEntry("c", 1, block_size_value)});
   const std::string fname = TableFileName(kDb, FileNumber(2));
   std::string contents;
   ASSERT_OK(ReadFileToString(env_.get(), fname, &contents));
-  contents[10] = static_cast<char>(contents[10] ^ 0x01);
+  contents[topts_->block_size * 3 / 2] ^= 0x01;
   ASSERT_OK(WriteStringToFile(env_.get(), contents, fname, false));
   std::shared_ptr<TableFile> damaged;
-  ASSERT_OK(TableFile::Open(env_.get(), kDb, *topts_, nullptr, meta, &damaged));
+  ASSERT_OK(
+      TableFile::Open(env_.get(), kDb, *topts_, resources_, meta, &damaged));
 
   CompactionInputs inputs;
   inputs.level0 = {Table(3, {PutEntry("a", 2, std::string(100, 'v'))})};
   inputs.level1 = {damaged};
   const auto before = test::ListDir(env_.get(), kDb);
 
+  // The output that was begun is given up, not published and then deleted: a
+  // rename would fail with another error.
+  test::FaultInjectionEnv no_rename(env_.get());
+  no_rename.SetFailing(test::FaultOp::kRename, true);
   CompactionResult result;
-  const Status s = Run(env_.get(), inputs, 1 << 20, &result);
-  EXPECT_TRUE(s.is_corruption()) << s.to_string();
+  const Status s = Run(&no_rename, inputs, 1 << 20, &result);
+  EXPECT_CORRUPTION(s);
   EXPECT_TRUE(result.outputs.empty());
   EXPECT_EQ(test::ListDir(env_.get(), kDb), before);
 }

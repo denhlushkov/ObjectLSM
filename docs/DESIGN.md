@@ -6,7 +6,7 @@
 - **Тип документа**: Архітектурний дизайн-документ і стратегія комплексного тестування ПЗ
 - **Статус**: Реалізовано (M0–M5), див. розділ 9
 - **Мова і стандарт**: C++20 (без зовнішніх бібліотек часу виконання чи СУБД)
-- **Специфікація / Оракули**: Алгоритмічна модель LSM-Tree (Patrick O'Neil et al., 1996), власний блочний формат у стилі LevelDB (не читається LevelDB/RocksDB і не сумісний з ними, див. 9.2); оракули: in-memory модель на базі `std::map` (RocksDB як оракул не використано, див. 9.7).
+- **Специфікація / Оракули**: Алгоритмічна модель LSM-Tree (Patrick O'Neil et al., 1996), власний блочний формат у стилі LevelDB (не читається LevelDB/RocksDB і не сумісний з ними, див. 9.2); оракули: in-memory модель на базі `std::map` і RocksDB (сканування діапазонів, D-02, див. 9.4).
 - **Цільові метрики**: Алгоритмічне ядро ≥ 3 500 рядків коду (без урахування тестів і бенчмарків); Branch Coverage ядра ≥ 90%; Mutation Score ≥ 80% (для підсистем SkipList, SSTable, WAL, Compaction ≥ 85%).
 
 ---
@@ -30,7 +30,7 @@
 1. **Write-Ahead Log (WAL)**:
    - Бінарне append-only логування операцій до їх фіксації в оперативній пам'яті.
    - Формат (розділ 4.1): заголовок файлу з magic і версією; запис — CRC32 запису, тип операції (Put/Delete), довжина ключа (`uint32`), довжина значення (`uint32`), CRC32 заголовка, корисне навантаження.
-   - Механізм Crash Recovery Replay: послідовне відновлення стану після апаратного перезапуску або збою процесу. Обрізаний кінець журналу (torn write) коректно завершує replay; пошкоджений запис усередині журналу — `Open` повертає `Status::Corruption` і не змінює жодного файлу (9.2).
+   - Механізм Crash Recovery Replay: послідовне відновлення стану після апаратного перезапуску або збою процесу. Обрізаний кінець останнього журналу (torn write) коректно завершує replay; пошкоджений запис усередині журналу, відсутній журнал або обрізаний журнал, після якого є пізніші записи, — `Open` повертає `Status::Corruption` і не змінює жодного файлу (9.2, п. 5 і 21).
 2. **MemTable (Concurrent SkipList)**:
    - Власна реалізація SkipList із підтримкою ймовірнісного розподілу висоти вузлів (параметр *p* = 0.25, MaxLevel = 16).
    - Підтримка операцій `Put`, `Get`, `Delete` (маркери Tombstone) та двонаправлених ітераторів.
@@ -57,7 +57,9 @@
 
 - **Багатопотоковий доступ до StorageEngine (Single-Writer / Multiple-Readers або Thread-Safe Facade):**
   - `Put`, `Delete`: потокобезпечні (Thread-safe). Захищаються внутрішнім м'ютексом на рівні запису в WAL та заміни активної MemTable. Завдяки Concurrent SkipList операції запису в пам'ять можуть бути lock-free або fine-grained locked, проте послідовність у WAL синхронізується для забезпечення лінеаризованого порядку транзакцій.
-  - `Get` та ітератори: беруть внутрішній м'ютекс лише на час закріплення (pin) поточних MemTable, Immutable MemTable і версії списку файлів (`shared_ptr`), а далі читають без блокувань і ніколи не чекають на письменників чи фонову роботу. Читання з MemTable та SSTables є потокобезпечним для будь-якої кількості потоків.
+  - `Get`: повністю lock-free / non-blocking відносно читачів. `Get` та ітератори закріплюють (pin) поточні MemTable, Immutable MemTable і версію списку файлів без м'ютекса: вони копіюють один `shared_ptr` із `LockFreeSharedPtr` (hazard pointers, `src/util/lock_free_ptr.h`). Читач не чекає ні на письменника, ні на іншого читача, ні на фонову роботу, навіть якщо інший потік зупинено посеред такої самої операції. Номер послідовності читач бере після закріплення (9.2, п. 14). Читання з MemTable та SSTables є потокобезпечним для будь-якої кількості потоків.
+  - Читання таблиць проходить через два спільні кеші — блоків і відкритих файлів. Їхні таблиці захищено короткими м'ютексами, під якими немає вводу-виводу. Чекати читачеві доводиться в одному випадку: коли одночасно читаються вже `max_open_files` файлів (9.2, п. 22).
+  - Усі методи можна викликати одночасно, також поки інший потік викликає `Close`. Лише знищувати об'єкт рушія можна тоді, коли всі виклики повернулися.
   - MemTable заморожує (робить Immutable) лише письменник, під тим самим м'ютексом, під яким пише в неї, тож запис і заморожування не перетинаються.
 - **Фонові потоки рушія:**
   - Один фоновий потік виконує по черзі і Flush (скидання Immutable MemTable у L0 SSTable), і Compaction (злиття L0 → L1 за алгоритмом K-way Merge); flush має пріоритет. Читачі й письменники координуються з ним через версіонування списку активних файлів (`Version` за `shared_ptr` + журнал змін MANIFEST).
@@ -71,9 +73,10 @@
 1. Користувач викликає `db.Put(key, value)` або `db.Delete(key)`.
 2. Запис серіалізується, розраховується контрольна сума CRC32, і він додається в кінець поточного файлу WAL (`NNNNNN.log`) з опційним викликом `fsync`.
 3. Запис додається до in-memory структури `MemTable` (SkipList).
-4. Якщо розмір `MemTable` перевищує `options.write_buffer_size`:
+4. Якщо розмір `MemTable` (байти, зайняті записами, 9.2, п. 26) досягає `options.write_buffer_size`:
    - Поточна `MemTable` позначається як `Immutable MemTable`.
-   - Створюється нова активна `MemTable` та новий WAL-файл.
+   - Поточний WAL-файл синхронізується і закривається, створюється новий. MANIFEST записує остаточний розмір закритого журналу і номер нового ще до першого запису в ньому (9.2, п. 21).
+   - Створюється нова активна `MemTable`.
    - Фоновий потік скидає `Immutable MemTable` у новий файл `.sst` нульового рівня (Level 0), будуючи Index Block та Bloom Filter, і записує новий файл у MANIFEST; старий WAL після цього видаляється.
 
 ### 3.2. Конвеєр читання (Read Pipeline)
@@ -86,6 +89,8 @@
    - Звернення до `LRU Block Cache`: якщо блоку немає — дискове зчитування та збереження в кеш.
    - Бінарний/лінійний пошук всередині 4 КБ блоку даних.
 4. Повернення знайденого значення або помилки `Status::NotFound`.
+
+`Scan` та ітератори зливають (K-way merge) обидві MemTable, таблиці L0, чий діапазон ключів перетинається з діапазоном сканування, і весь L1 як одну впорядковану послідовність: таблиця L1 відкривається, лише коли сканування до неї доходить (9.2, п. 23).
 
 ### 3.3. Модулі ядра та оцінка обсягу коду
 
@@ -204,8 +209,10 @@ struct Options {
     bool sync_wal = false;                          // Synchronous fsync on Put
     // Розширення: block_restart_interval, verify_checksums, comparator, env,
     // create_if_missing, error_if_exists, level0_compaction_trigger,
-    // level0_stop_writes_trigger, target_file_size, cache_shard_bits.
-    // Усі числові опції перевіряє Open (InvalidArgument), модулі їх не «виправляють».
+    // level0_stop_writes_trigger, target_file_size, cache_shard_bits,
+    // max_open_files. Межі кожної числової опції записано поруч із нею в
+    // include/lsm/options.h; перевіряє їх Open (InvalidArgument), модулі нічого
+    // не «виправляють».
 };
 
 // Помилки «липкі»: після першої помилки status() не OK, Valid() == false.
@@ -233,7 +240,8 @@ public:
     // OK і *value, або NotFound (ключа немає чи його видалено).
     virtual Status Get(std::string_view key, std::string* value) = 0;
 
-    // Ключі з [start_key, end_key) (кінець не входить), знімок на момент виклику.
+    // Ключі з [start_key, end_key) (кінець не входить), стан на один момент
+    // під час виклику. end_key "" — найменший ключ, тож діапазон порожній.
     virtual std::unique_ptr<Iterator> Scan(std::string_view start_key,
                                            std::string_view end_key) = 0;
     virtual std::unique_ptr<Iterator> NewIterator() = 0;  // без меж
@@ -250,11 +258,13 @@ public:
 ### 5.2. Поведінка Iterator при паралельних або послідовних модифікаціях (Put/Delete)
 
 - **Семантика знімка (Snapshot-like View):**
-  - При виклику `db.Scan(start_key, end_key)` або `db.NewIterator()` створюється ітератор, прив'язаний до фіксованої послідовності версій на момент відкриття.
+  - При виклику `db.Scan(start_key, end_key)` або `db.NewIterator()` створюється ітератор, прив'язаний до фіксованої послідовності версій: він бачить усі записи до одного моменту між викликом і поверненням і жодного пізнішого (9.2, п. 14).
   - Якщо інші потоки (або той самий) роблять `Put`/`Delete` після створення ітератора: ітератор не гарантує відображення нових змін, зроблених після його створення, але гарантує валідність пам'яті (Memory Safety) — він не падає в UB/Segfault і повертає консистентний зріз даних.
     *(оскільки SSTable файли на диску є Immutable, а вузли у SkipList керуються через atomic-покажчики/shared_ptr або tombstone-маркери, активний ітератор захищений від руйнування внутрішнього стану).*
 - **Інвалідація під час Compaction:**
   - Файли SSTable, які читає відкритий ітератор, утримуються через `std::shared_ptr` (або механізм Reference Counting файлових дескрипторів). Навіть якщо фоновий потік компакції злив ці файли й створив нові, старі файли не видаляються фізично з диска доти, доки ітератор не буде знищено (destructor звільняє ref-count).
+- **Час життя:**
+  - Ітератор утримує все, що читає, тож працює й після `Close`, і після знищення рушія. Якщо базу відкрито знову, новий рушій може видалити таблиці, потрібні старому ітератору, і тоді той завершиться помилкою. `Env` і `Comparator` з опцій мають пережити рушій та всі його ітератори.
 
 ---
 
@@ -364,59 +374,68 @@ M0: Каркас проєкту & CI
 | Етап | Що реалізовано | Код | Стан |
 |---|---|---|---|
 | M0 | CMake/CTest, Google Test, RapidCheck, опція `LSM_SANITIZE` (ASan/UBSan/TSan), CI на GitHub Actions | `CMakeLists.txt`, `tests/CMakeLists.txt`, `.github/workflows/ci.yml` | виконано |
-| M1 | Arena, конкурентний SkipList (*p* = 1/4, MaxLevel = 16, двонаправлений ітератор), MemTable з tombstone-ами та політикою flush, WAL writer/reader | `src/util/`, `src/memtable/`, `src/wal/` | виконано |
-| M2 | Delta/Varint блоки з restart points, SSTable builder/reader, Bloom filter (Murmur3 + Kirsch-Mitzenmacher), шардований LRU block cache, flush MemTable → L0 SSTable, абстракція файлової системи `Env` (реальна ФС + in-memory) | `src/sstable/`, `src/filter/`, `src/cache/`, `src/db/builder.*`, `include/lsm/env.h`, `src/env/` | виконано |
-| M3 | MANIFEST і CURRENT (`VersionEdit`, `VersionSet`), K-way merge (`MergingIterator` на `std::priority_queue`), `CompactionIterator`, компакція L0 → L1 з розбиттям виходу за `target_file_size`; `StorageEngine` (`DBImpl`): окремий WAL на кожну MemTable, один фоновий потік для flush і компакції, відновлення, ітератор зі знімком і межами діапазону, видалення застарілих файлів, блокування каталогу | `src/db/version_*`, `src/compaction/`, `src/db/db_impl.*`, `src/db/db_iter.*`, `include/lsm/db.h` | виконано |
+| M1 | Arena, конкурентний SkipList (*p* = 1/4, MaxLevel = 16, двонаправлений ітератор), MemTable з tombstone-ами та політикою flush, WAL writer/reader | `src/util/`, `src/format/`, `src/memtable/`, `src/wal/` | виконано |
+| M2 | Delta/Varint блоки з restart points, SSTable builder/reader, Bloom filter (Murmur3 + Kirsch-Mitzenmacher), шардований LRU block cache, кеш відкритих файлів, flush MemTable → L0 SSTable, абстракція файлової системи `Env` (реальна ФС + in-memory) | `src/sstable/`, `src/filter/`, `src/cache/`, `src/db/builder.*`, `include/lsm/env.h`, `src/env/` | виконано |
+| M3 | MANIFEST і CURRENT (`VersionEdit`, `VersionSet`), K-way merge (`MergingIterator` на `std::priority_queue`), `CompactionIterator`, компакція L0 → L1 з розбиттям виходу за `target_file_size`; `StorageEngine` (`DBImpl`): окремий WAL на кожну MemTable, названий у MANIFEST, один фоновий потік для flush і компакції, відновлення з перевіркою повноти журналів, читання без м'ютекса, ітератор зі знімком і межами діапазону, видалення застарілих файлів, блокування каталогу | `src/db/`, `src/compaction/`, `src/util/lock_free_ptr.h`, `include/lsm/db.h` | виконано |
 | M4 | 5 цілей libFuzzer з оракулами статусу (`wal_reader`, `block`, `table`, `version_edit`, `recovery`), автономний драйвер мутацій для запуску тих самих цілей у ctest; підрахунок коду ядра | `fuzz/` | виконано |
-| M5 | Гейт покриття G-01 (llvm-cov) у CI; Mull: конфігурація та CI jobs, по одній на модуль (не блокують збірку, див. 9.5); бенчмарки B-01…B-03; інструменти для реального середовища: `lsm_cli` (ручна робота з базою), `lsm_crashtest` (реальне знищення процесу-письменника і перевірка відновлення), `lsm_soak` (тривале навантаження на диску з оракулом `std::map`) | `scripts/coverage.sh`, `mull.yml`, `bench/`, `tools/`, `.github/workflows/ci.yml` | виконано |
+| M5 | Гейт покриття G-01 (llvm-cov) у CI; гейт Mull G-02 у CI: по одній job на модуль, кожна падає нижче свого порога (9.5); job `valgrind` (G-03); тести з перехопленням системних викликів (`lsm_syscall_tests`); порівняння сканувань із RocksDB (D-02); бенчмарки B-01…B-03; інструменти для реального середовища: `lsm_cli` (ручна робота з базою), `lsm_crashtest` (реальне знищення процесу-письменника і перевірка відновлення), `lsm_soak` (тривале навантаження на диску з оракулом `std::map`) | `scripts/coverage.sh`, `scripts/valgrind.sh`, `mull.yml`, `bench/`, `tools/`, `.github/workflows/ci.yml` | виконано |
 
-**Обсяг коду.** Ядро (`src/` і `include/`, 63 файли): 5 796 рядків коду без порожніх рядків і рядків-коментарів (7 544 рядки усього) — гейт M4 (≥ 3 500) виконано. Для порівняння: тести — 7 873, фазинг — 552, бенчмарки — 190, інструменти — 1 077 рядків коду.
+**Обсяг коду.** Ядро (`src/` і `include/`, 70 файлів): 6 691 рядок коду без порожніх рядків і рядків-коментарів (8 847 рядків усього) — гейт M4 (≥ 3 500) виконано. Для порівняння: тести — 12 459 рядків коду, фазинг — 631, бенчмарки — 207, інструменти — 1 124.
 
 | Модуль | Рядків коду |
 |---|---|
-| `src/db/` | 1 923 |
-| `src/sstable/` | 1 040 |
-| `src/env/` | 655 |
-| `src/util/` | 529 |
-| `src/wal/` | 365 |
-| `src/memtable/` | 401 |
-| `src/compaction/` | 305 |
-| `src/cache/` | 226 |
-| `src/filter/` | 137 |
-| `include/lsm/` | 215 |
+| `src/db/` | 2 228 |
+| `src/sstable/` | 1 039 |
+| `src/env/` | 818 |
+| `src/util/` | 637 |
+| `src/memtable/` | 400 |
+| `src/cache/` | 392 |
+| `src/wal/` | 352 |
+| `src/compaction/` | 299 |
+| `src/format/` | 165 |
+| `src/filter/` | 138 |
+| `include/lsm/` | 223 |
 
-**Тести.** ctest запускає 474 тести: 450 тестів Google Test (`lsm_tests`), 17 властивостей RapidCheck (`lsm_property_tests`), 5 прогонів цілей фазингу з автономним драйвером (`fuzz_<ціль>_smoke`, від 1 500 до 20 000 мутацій кожен) і 2 короткі прогони інструментів на реальній файловій системі (`tools_crash_loop_smoke`: 8 знищень процесу; `tools_soak_smoke`: 20 000 операцій). Невдалу властивість RapidCheck можна відтворити: `RC_PARAMS="seed=<seed з виводу>" build/tests/lsm_property_tests`.
+**Тести.** на Linux ctest запускає 618 тестів: 584 тести Google Test (`lsm_tests`), 6 тестів із перехопленням системних викликів (`lsm_syscall_tests`), 20 властивостей RapidCheck (`lsm_property_tests`), 5 прогонів цілей фазингу з автономним драйвером (`fuzz_<ціль>_smoke`, від 1 500 до 20 000 мутацій кожен) і 3 прогони інструментів на реальній файловій системі (`tools_crash_loop_smoke`: 8 знищень процесу; `tools_soak_smoke`: 20 000 операцій; `tools_cli`: команди `lsm_cli`). На Windows — 602: без тестів, які потребують POSIX. З `-DLSM_WITH_ROCKSDB=ON` додаються 3 порівняння з RocksDB (D-02). Невдалу властивість RapidCheck можна відтворити: `RC_PARAMS="seed=<seed з виводу>" build/tests/lsm_property_tests`.
 
 ### 9.2. Рішення, зафіксовані під час реалізації
 
 Кожне рішення перевіряє названий тест.
 
 1. **Сумісність формату.** Формат лише в стилі LevelDB і не читається LevelDB/RocksDB: контрольна сума — CRC-32 IEEE 802.3 (не CRC-32C з маскуванням), трейлер блоку без байта стиснення, футер з версією, прапорцями та ідентифікатором компаратора. Що правильно, вирішує розділ 4, а не код: `TableTest.MagicNumberKnownAnswer`, `FooterFieldsKnownAnswer`, `FirstDataBlockKnownAnswer`, `BlockTest.LayoutKnownAnswer`, `WalTest.RecordLayoutKnownAnswer`, `FileHeaderKnownAnswer`, `VersionEditTest.KnownAnswerForCounters` — очікувані байти виписано вручну з розділів 4.1, 4.3 і 9.3.
-2. **Версії форматів.** WAL має заголовок файлу з версією, таблиця — версію у футері. Файл новішої версії дає `Status::NotSupported`, а не `Corruption`, тож відновлення відрізняє новий файл від пошкодженого (`WalTest.NewerFormatVersionIsNotSupported`, `TableTest.OtherFormatVersionIsNotSupported`, `UnknownFlagIsNotSupported`).
+2. **Версії форматів.** WAL має заголовок файлу з версією, таблиця — версію у футері. Файл іншої версії дає `Status::NotSupported`, а не `Corruption`, тож відновлення відрізняє чужий формат від пошкодження (`WalTest.OtherFormatVersionIsNotSupported`, `TableTest.OtherFormatVersionIsNotSupported`, `UnknownFlagIsNotSupported`).
 3. **Файл записує, як його створено.** Футер таблиці містить прапорець «фільтр за user key» та ідентифікатор компаратора; MANIFEST — ім'я компаратора. Відкриття іншим компаратором чи в іншому режимі фільтра дає `InvalidArgument` (`TableTest.OtherComparatorIsInvalidArgument`, `OtherFilterModeIsInvalidArgument`, `VersionSetTest.OtherComparatorIsInvalidArgument`, `EngineTest.OtherComparatorIsRejectedAtOpen`).
 4. **Номери послідовності не зберігаються у WAL.** Рушій ніколи не дописує в наявний журнал: кожна MemTable і кожен `Open` починають новий WAL-файл. Запис MANIFEST після flush одночасно фіксує нову таблицю, номер першого живого WAL (`log_number`) і `last_sequence`. Replay призначає номери від `last_sequence + 1` у порядку файлів і записів, тож вони не перетинаються з номерами в таблицях, а вже скинутий у таблицю журнал не відтворюється повторно (`EngineTest.SequenceNumbersContinueAcrossReopen`, `ReopenReplaysTheWal`, `RecoveryFlushesALargeLogIntoSeveralTables`). Останній запис отримує номер 2⁵⁶ − 1; наступний `Put` дає `InvalidArgument`, а WAL, у якому записів більше, ніж лишилося номерів, — `Corruption` під час `Open` (`SequenceNumbersEndAtTheMaximum`, `ReplayPastTheLastSequenceNumberIsCorruption`).
-5. **Відновлення після `Corruption` у WAL.** Пошкоджений запис усередині журналу (помилка CRC, невідомий тип, DELETE зі значенням, довжина понад межі) — `Open` повертає `Corruption` з іменем файлу і не змінює жодного файлу; рішення лишається за користувачем (`EngineTest.DamagedWalRecordFailsOpenAndChangesNothing`, ціль фазингу `recovery`). Запис, обрізаний кінцем файлу, і кінець журналу з самих нульових байтів (будь-якої довжини) — це обірваний запис (torn tail): попередні записи застосовано, `Open` успішний, нові записи йдуть у новий WAL. Нулі, за якими йдуть ненульові байти, — `Corruption` (`WalTest.ZeroFilledTailIsTornTail`, `ZerosFollowedByDataAreCorruption`, `EngineTest.TornWalTailIsRecoveredAndLaterWritesSurvive`).
-6. **Межі розмірів.** Ключ ≤ 64 КіБ, значення ≤ 64 МіБ − 64 КіБ; межі визначено один раз (`include/lsm/options.h`) і їх однаково перевіряють `Put`, WAL writer і reader, MemTable і TableBuilder; запис рівно на межі приймається (`WalTest.RecordAtTheLimitsIsWrittenAndRead`, `ReaderReturnsEveryRecordTheWriterAccepted`, `EngineTest.SizeLimitsAreInvalidArgumentAndNotSticky`, `ValueOfTheMaximumSizeIsAccepted`, `MemTableTest.ValueAtLimitIsAccepted`, `TableTest.EntryAtTheSizeLimitsIsAccepted`).
+5. **Відновлення після `Corruption` у WAL.** Правило: `Open` відновлює підтверджені записи до якогось моменту без пропусків; бракувати можуть лише останні, які обірвав збій. Пошкоджений запис усередині журналу (помилка CRC, невідомий тип, DELETE зі значенням, довжина понад межі) — `Open` повертає `Corruption` з іменем файлу і не змінює жодного файлу; рішення лишається за користувачем (`EngineTest.DamagedWalRecordFailsOpenAndChangesNothing`, ціль фазингу `recovery`). Обірваний запис (torn tail) приймається: це запис, обрізаний кінцем файлу, або кінець журналу з самих нульових байтів будь-якої довжини, також журнал із самих нулів (файл виріс, а блоки не записані). Він можливий лише в останньому журналі, де є записи: якщо після обірваного журналу інший журнал містить запис, це `Corruption` (`ReplayLogsTest.TornTailOfTheNewestLogIsAccepted`, `TornLogFollowedByEmptyLogsIsAccepted`, `TornLogFollowedByAWriteIsCorruption`). Нулі, за якими йдуть ненульові байти, і запис, частину якого замінено нулями, — `Corruption`: такий кінець не відрізнити від пошкодження (`WalTest.ZeroFilledTailIsTornTail`, `LogOfZerosIsTornTail`, `ZerosFollowedByDataAreCorruption`, `EngineTest.TornWalTailIsRecoveredAndLaterWritesSurvive`). Обрізання найновішого журналу ззовні не відрізнити від обірваного запису; `Close` не записує в MANIFEST його розмір.
+6. **Межі розмірів.** Ключ ≤ 64 КіБ, значення ≤ 64 МіБ − 64 КіБ; межі визначено один раз (`include/lsm/options.h`) і їх однаково перевіряють `Put`, WAL writer і reader, MemTable і TableBuilder; запис рівно на межі приймається (`WalTest.RecordAtTheLimitsIsWrittenAndRead`, `EngineTest.SizeLimitsAreInvalidArgumentAndNotSticky`, `ValueOfTheMaximumSizeIsAccepted`, `MemTableTest.ValueAtLimitIsAccepted`, `TableTest.EntryAtTheSizeLimitsIsAccepted`). Межі — константи формату, а не налаштування: у файлах їх не записано, а довжина понад межу читається як пошкодження. `Put` і `Delete` з довшим ключем дають `InvalidArgument`, а `Get` — `NotFound`: такого ключа ніхто не міг записати, тож відповідь правильна (`EngineTest.GetOfAKeyAboveTheLimitIsNotFound`). Межами `Scan` можуть бути й довші рядки (`EngineScanTest.BoundsMayBeLongerThanTheLongestKey`). Запис MANIFEST описує всі таблиці, по два ключі кожна, тому для нього межа інша — 4 ГіБ, скільки вміщує поле довжини (`ManifestSizeTest.RecordMayBeLargerThanTheLargestValue`). Зміщення всередині блоку — 32-бітні, тому `block_size` не може перевищувати 1 ГіБ.
 7. **Розмір блоку — цільовий,** не фіксований (2.1, 4.3).
 8. **Сигнатура `Get`:** `Status Get(std::string_view key, std::string* value)`, `NotFound` для відсутнього або видаленого ключа (2.1, 5).
-9. **Точкові пошуки всередині рушія** повертають `LookupResult` {`kFound`, `kDeleted`, `kNotPresent`}: «видалено — зупинись» і «немає тут — шукай далі» більше не кодуються одним `NotFound`. `Status` — лише для помилок (`MemTableTest.TombstoneAnswersDeletedNotNotPresent`, `BuilderTest.LookupInFlushedTableFindsTombstone`, `TableProperty.PP1_LookupAtEverySnapshotMatchesVersionModel`).
-10. **Кеш і запис, більший за шард.** Такий запис не кешується, наявне відображення того самого ключа видаляється, решта записів лишається; сумарне використання ніколи не перевищує ємності (`LRUCacheTest.OversizedEntryIsRejectedAndOthersStay`, `OversizedReplacementRemovesOldMapping`, `UsageNeverExceedsCapacityAfterAnyInsert`, `LRUCacheProperty.BoundedUsageAndRecentEntryPresent`). Кожна таблиця має власний вигляд кешу з приватним ідентифікатором (`TableProperty.PP2_TwoTablesOnOneCacheReturnTheirOwnData`).
+9. **Точкові пошуки всередині рушія** повертають `LookupResult` {`kFound`, `kDeleted`, `kNotPresent`}: «видалено — зупинись» і «немає тут — шукай далі» більше не кодуються одним `NotFound`. `Status` — лише для помилок (`MemTableTest.TombstoneAnswersDeletedNotNotPresent`, `BuilderTest.LookupInFlushedTableFindsTombstone`, `TableProperty.LookupAtEverySnapshotMatchesTheVersionModel`).
+10. **Кеш і запис, більший за шард.** Такий запис не кешується, наявне відображення того самого ключа видаляється, решта записів лишається; сумарне використання ніколи не перевищує ємності (`LRUCacheTest.OversizedEntryIsRejectedAndOthersStay`, `OversizedReplacementRemovesOldMapping`, `UsageNeverExceedsCapacityAfterAnyInsert`, `LRUCacheProperty.BoundedUsageAndRecentEntryPresent`). Кожна таблиця має власний вигляд кешу з приватним ідентифікатором (`TableProperty.TwoTablesOnOneCacheReturnTheirOwnData`).
 11. **WAL writer після відмови.** Відмова в неприпустимому записі (`InvalidArgument`) нічого не пише й не є липкою; помилка запису чи `fsync` — липка (`WalTest.RefusedRecordIsNotSticky`, `DiskFullErrorIsSticky`, `FailedSyncOfSyncedWriterIsSticky`).
 12. **Хто заморожує MemTable:** письменник, під м'ютексом запису (2.3).
-13. **Контракт ітератора.** Помилки липкі; `key()`/`value()` вимагають `Valid()` (`CraftedBlockTest.ErrorsAreSticky`, `TableTest.IteratorErrorIsStickyAcrossSeeks`, `MergingIteratorTest.ChildErrorStopsTheMergeAndIsSticky`).
-14. **`Scan` і знімки.** `Scan(start, end)` повертає `[start, end)`, порожній діапазон, якщо `end <= start`; `Seek` не виходить за межі. `NewIterator()` — без меж. Ітератор читає знімок на момент створення і тримає свої MemTable та таблиці через `shared_ptr`; файл таблиці, яку злила компакція, видаляється лише після того, як його відпустить останній читач (`EngineScanTest.*`).
-15. **Фонова помилка липка.** Після невдалого flush, компакції, запису у WAL чи `Sync` кожен запис повертає ту саму помилку, бо рушій не знає, що з журналу довговічне. Читання тривають, `Close` повертає помилку, а наступний `Open` відновлює все, що є у WAL (`EngineFaultTest.FailedFlushStopsWritesAndReopenRecoversThem`, `FailedSyncIsStickyAndReopenRecovers`). `Close` синхронізує WAL і повертає помилку цього `fsync`; після `Close` кожен виклик дає `InvalidArgument`, також після фонової помилки (`EngineTest.CloseReportsAFailedWalSync`, `CallsAfterCloseAreInvalidArgumentAfterAnErrorToo`).
+13. **Контракт ітератора.** Помилки липкі; `key()`/`value()` вимагають `Valid()`. Правило стосується і помилки, яка сталася один раз і зникла: ітератор лишається недійсним, тримає першу помилку й більше не читає файлів. Кожен ітератор перевіряє це в одному місці (`Kinds/IteratorErrorTest.ErrorThatOccursOnceStays` — таблиця, рівень, злиття, компакція, рушій; також `CraftedBlockTest.ErrorsAreSticky`, `TableTest.IteratorErrorIsStickyAcrossSeeks`, `MergingIteratorTest.ChildErrorStopsTheMergeAndIsSticky`).
+14. **`Scan` і знімки.** `Scan(start, end)` повертає `[start, end)`, порожній діапазон, якщо `end <= start`; `Seek` не виходить за межі. `end` = `""` — найменший ключ, тож діапазон порожній, а сканування без верхньої межі — це `NewIterator()` і `Seek` (`EngineScanTest.EmptyEndKeyGivesAnEmptyRange`). Читання (`Get`, `Scan`, `NewIterator`) бачить стан на один момент між викликом і поверненням: усі записи до цього моменту і жодного пізнішого; запис, який повернувся до початку читання, завжди серед них. Для цього читач спершу закріплює MemTable і таблиці, а вже потім бере номер послідовності: компакція лишає тільки найновішу версію ключа, тож зі зворотним порядком читач міг би знайти в таблицях лише версії, новіші за його номер, і не побачити живий ключ (`EngineConcurrencyTest.KeyThatIsNeverDeletedIsAlwaysFound`, `EngineProperty.P02_…`, `P03_…`). Ітератор тримає через `shared_ptr` усе, що читає: MemTable, таблиці, кеші й компаратор внутрішніх ключів. Тому він працює після `Close` і після знищення рушія, а файл таблиці, яку злила компакція, видаляється лише після того, як його відпустить останній читач (`EngineScanTest.IteratorKeepsCompactedTablesAlive`, `IteratorOutlivesTheEngine`, `IteratorThatOutlivesTheEngineDeletesObsoleteTables`). Час життя `Env`, компаратора користувача й повторне відкриття — розділ 5.2.
+15. **Фонова помилка липка.** Після невдалого flush, компакції, запису у WAL чи `Sync` кожен запис повертає ту саму помилку, бо рушій не знає, що з журналу довговічне. Фоновий потік після помилки не починає нової роботи, а потоки, що чекали, прокидаються з цією помилкою (`EngineFaultTest.FlushThatAlwaysFailsIsTriedOnce`, `CompactionThatAlwaysFailsIsTriedOnce`, `EngineHeldCompactionTest.WalErrorWakesTheThreadsThatWait`). Читання тривають, `Close` повертає помилку, а наступний `Open` відновлює все, що є у WAL (`EngineFaultTest.FailedFlushStopsWritesAndReopenRecoversThem`, `FailedSyncIsStickyAndReopenRecovers`). `Close` синхронізує WAL і повертає помилку цього `fsync`, перериває очікування `FlushMemTable` і `CompactAll` (`EngineHeldCompactionTest.CloseEndsTheWait…`). Після `Close` кожен виклик, також `CheckInvariants` і повторний `Close`, дає `InvalidArgument`, навіть після фонової помилки; виняток — `GetStats`, який не має статусу й повертає останній стан (`EngineTest.CloseReportsAFailedWalSync`, `CloseIsFinal`, `CallsAfterCloseAreInvalidArgumentAfterAnErrorToo`).
 16. **Пошкоджена таблиця.** `Get` і скани, яким потрібен пошкоджений блок, повертають `Corruption`; інші читання й записи тривають. Компакція, що читає пошкоджену таблицю, стає фоновою помилкою (`EngineTest.DamagedTableFailsOnlyTheReadsThatNeedIt`, `CompactionTest.InputCorruptionFailsTheCompaction`).
-17. **Контракт `Env` і модель збоїв.** Контракт записано в `include/lsm/env.h` (коди помилок для відсутніх файлів, перейменування, довговічність); обидві реалізації проходять один параметризований тест (`BothEnvs/EnvContractTest.*`, 58 випадків) і властивість `EnvProperty.MemEnvBehavesLikeTheFileSystem`. Відключення живлення моделює `PowerCutEnv`: після збою лишається вміст кожного файлу на момент його останнього `Sync` і записи каталогу на момент останнього `SyncDir`. Гарантії:
+17. **Контракт `Env` і модель збоїв.** Контракт — таблиця в `include/lsm/env.h`: що повертає кожен виклик для файлу, каталогу, нового імені, шляху без каталогу і шляху через файл. `NotFound` означає «такого імені немає», усе інше — `IOError`. Обидві реалізації проходять один параметризований тест (`BothEnvs/EnvContractTest.*`; `EveryCallOnEveryKindOfPath` перевіряє кожну клітинку таблиці) і властивість `EnvProperty.MemEnvBehavesLikeTheFileSystem`. Відключення живлення моделює `PowerCutEnv`: після збою лишається вміст кожного файлу на момент його останнього `Sync` і записи каталогу на момент останнього `SyncDir`, а від несинхронізованих даних — нічого, випадковий префікс або префікс, далі заповнений нулями. Гарантії:
     - з `sync_wal = true` кожен підтверджений запис переживає відключення живлення;
     - з `sync_wal = false` після успішного `Sync()` переживають усі попередні записи, також записи попередніх MemTable;
     - після збою процесу (ОС зберігає записане) переживає кожен підтверджений запис;
-    - нові таблиці, MANIFEST і CURRENT публікуються атомарно й довговічно: запис у `NNNNNN.tmp` → `Sync` → перевірка повторним відкриттям → `rename` → `SyncDir`.
+    - нові таблиці, MANIFEST і CURRENT публікуються атомарно й довговічно: запис у `NNNNNN.tmp` → `Sync` → перевірка повторним відкриттям → `rename` → `SyncDir`;
+    - файл, який не вдалося створити до кінця, рушій одразу видаляє (`WriteFileAtomicallyTest.*`, `WriteStringToFileTest.FailedWriteLeavesNoFile`, `VersionSetTest.ManifestThatCannotBeWrittenIsRemoved`, `EngineTest.FailedLogCreationAtOpenLeavesNoFile`, `FailedLogCreationFailsOneWriteOnly`). Лишаються тільки файли, які MANIFEST або CURRENT уже може називати: зайві з них видаляє наступний `Open`. Перед видаленням рушій закриває файл, бо Windows відкритих файлів не видаляє; `FaultInjectionEnv` вимагає цього на кожній системі.
 
-    Перевірка: `EngineCrashTest.EveryCrashPointKeepsTheAcknowledgedWrites` (відключення живлення перед кожною з 1 458 змінювальних операцій ФС навантаження з flush, компакціями, зміною WAL і MANIFEST; відновлений стан — рівно підтверджені записи, плюс щонайбільше запис, що виконувався в момент збою), `EveryCrashPointKeepsTheWritesBeforeSync`, `EngineDurabilityTest.SyncCoversWritesOfEarlierMemTables`, `BuilderTest.FlushedTableSurvivesPowerCut`, `WriteFileAtomicallyTest.*`.
-18. **Компакція.** Два рівні: L0 (результати flush, діапазони можуть перетинатися) і L1 (відсортований, без перетинів). Компакція бере всі файли L0 (коли їх ≥ `level0_compaction_trigger` або за `CompactAll`) і всі файли L1, що з ними перетинаються, залишає найновішу версію кожного ключа і видаляє tombstone-и: L1 — останній рівень, а всі старіші версії ключа є серед вхідних файлів. Flush tombstone-и зберігає. Компакція починається, щойно в L0 стає `level0_compaction_trigger` файлів; коли їх `level0_stop_writes_trigger`, запис, якому потрібна нова MemTable, чекає на компакцію (`CompactionTest.*`, `CompactionIteratorTest.*`, `EngineTest.TombstoneIsDroppedOnlyAtTheLastLevel`, `WritesWaitWhileLevel0IsFull`, `CompactionStartsWhenLevel0ReachesTheTrigger`, `WritesWaitWhileLevel0IsAtTheStopTrigger` — тут компакцію тримає хук читання `FaultInjectionEnv`, тож очікування гарантоване, а не залежить від таймінгу). Невдача будь-якого виклику ФС під час компакції не змінює ні файлів, ні списку файлів (`CompactionTest.EveryFailedCallLeavesNoOutput`, `VersionSetTest.EveryFailedCallOfLogAndApplyIsRecoverable`).
-19. **Опції** перевіряються один раз у `Open` (`InvalidArgument`); `env == nullptr` означає `Env::Default()`; модулі нічого не «виправляють» (`EngineTest.OptionsOutOfRangeAreInvalidArgument`, `BloomFilterTest.PolicyNeedsAtLeastOneBitPerKey`).
-20. **Каталог бази.** Файл `LOCK`: другий `Open` того самого каталогу дає `IOError` (`EngineTest.SecondOpenFailsWhileTheDatabaseIsLocked`). Під час `Open` видаляються залишки збою (таблиці, яких не називає MANIFEST, файли `.tmp`), а номери знайдених файлів ніколи не використовуються повторно (`LeftoversOfACrashAreRemovedAtOpen`, `VersionSetTest.RecoveryContinuesAtTheNextFileNumber`, `NumbersOfAppliedFilesAreNotReused`). Якщо `Open` не зміг оновити MANIFEST, створений ним WAL видаляється (`EngineTest.FailedManifestUpdateAtOpenRemovesTheNewWal`). Файли з чужими іменами не видаляються (`FilesOfOtherProgramsAreKept`).
+    Перевірка: `EngineCrashTest.EveryCrashPointKeepsTheAcknowledgedWrites` (відключення живлення перед кожною змінювальною операцією ФС навантаження з flush, компакціями, зміною WAL і MANIFEST, у трьох варіантах долі несинхронізованих даних; відновлений стан — рівно підтверджені записи, плюс щонайбільше запис, що виконувався в момент збою), `EveryCrashPointKeepsTheWritesBeforeSync`, `EngineDurabilityTest.SyncCoversWritesOfEarlierMemTables`, `BuilderTest.FlushedTableSurvivesPowerCut`, `WriteFileAtomicallyTest.*`.
+18. **Компакція.** Два рівні: L0 (результати flush, діапазони можуть перетинатися) і L1 (відсортований, без перетинів). Компакція бере всі файли L0 (коли їх ≥ `level0_compaction_trigger` або за `CompactAll`) і всі файли L1, що перетинаються зі спільним діапазоном **усіх** файлів L0 (`CompactionTest.PickUsesTheRangeOfEveryLevel0File`, `PickTakesExactlyTheOverlappingLevel1Files`), залишає найновішу версію кожного ключа і видаляє tombstone-и: L1 — останній рівень, а всі старіші версії ключа є серед вхідних файлів. Flush tombstone-и зберігає. Компакція починається, щойно в L0 стає `level0_compaction_trigger` файлів; коли їх `level0_stop_writes_trigger`, запис, якому потрібна нова MemTable, чекає на компакцію (`CompactionTest.*`, `CompactionIteratorTest.*`, `EngineTest.TombstoneIsDroppedOnlyAtTheLastLevel`, `WritesWaitWhileLevel0IsFull`, `CompactionStartsWhenLevel0ReachesTheTrigger`, `EngineHeldCompactionTest.WritesWaitWhileLevel0IsAtTheStopTrigger` — тут компакцію тримає хук читання `FaultInjectionEnv`, тож очікування гарантоване, а не залежить від таймінгу). Невдача будь-якого виклику ФС під час компакції не змінює ні файлів, ні списку файлів (`CompactionTest.EveryFailedCallLeavesNoOutput`, `VersionSetTest.EveryFailedCallOfLogAndApplyIsRecoverable`).
+19. **Опції** перевіряються один раз у `Open` (`InvalidArgument`); `env == nullptr` означає `Env::Default()`; модулі нічого не «виправляють». Межі кожної опції записано поруч із нею в `options.h`; `bloom_bits_per_key` — від 0 до 64. Відхиляється й поєднання, за якого жоден `Open` не міг би вдатися: `error_if_exists` без `create_if_missing` (`EngineTest.OptionsOutOfRangeAreInvalidArgument`, `EngineOptionBoundsTest.EveryOptionAtItsSmallestValue`, `EveryOptionAtItsLargestValue`, `BloomFilterTest.PolicyTakesBitsPerKeyWithinTheBounds`).
+20. **Каталог бази.** Файл `LOCK`: другий `Open` того самого каталогу дає `IOError` (`EngineTest.SecondOpenFailsWhileTheDatabaseIsLocked`). Рушієві належать лише імена, які він сам пише: номер із щонайменше шести цифр без зайвих нулів і відоме розширення (9.3). Решту файлів — `notes.txt`, а також `9.log`, `5.tmp` — він не читає, не враховує і не видаляє (`FileNameTest.RejectsForeignNames`, `EngineFilesTest.FilesOfOtherProgramsAreIgnoredAndKept`). Під час `Open` видаляються залишки збою (таблиці, яких не називає MANIFEST, і файли `NNNNNN.tmp`), а номери знайдених файлів ніколи не використовуються повторно (`EngineTest.LeftoversOfACrashAreRemovedAtOpen`, `VersionSetTest.RecoveryContinuesAtTheNextFileNumber`, `NumbersOfAppliedFilesAreNotReused`). **Каталог без `CURRENT`**, у якому є файл `.log` або `.sst` рушія, — це база, що втратила `CURRENT`: `Open` повертає `Corruption` і нічого не змінює. Сам лише MANIFEST лишається після першого `Open`, який не вдався, тож такий каталог — нова база (`EngineFilesTest.MissingCurrentIsCorruptionForEveryOpenMode`, `ManifestWithoutTablesAndLogsIsANewDatabase`). Якщо `Open` не зміг оновити MANIFEST, створені ним файли лишаються, бо зміна могла вже стати довговічною; їх прибере наступний `Open` (`EngineTest.FailedManifestUpdateAtOpenIsRepairedByTheNextOpen`).
+21. **Журнали в MANIFEST.** MANIFEST називає кожен живий WAL: номер — коли файл створено, ще до першого запису в ньому, і остаточний розмір — коли журнал закрито. Тому `Open` помічає, що журнал зник, обрізаний або підмінений, і повертає `Corruption` з його іменем (`ChooseLogsTest.MissingNamedLogIsCorruptionWithItsName`, `ReplayLogsTest.ClosedLogOfAnotherSizeIsCorruption`, `EngineFilesTest.MissingFileIsCorruption`, `SwappedFilesAreCorruption`). Журнал, якого MANIFEST не називає, створено перед самим збоєм, і він порожній; якщо в ньому є запис, то MANIFEST втратив свій кінець, і це теж `Corruption` (`ReplayLogsTest.UnnamedLogMustBeEmpty`, `EngineFilesTest.FileCutAtAnyLength` обрізає кожен файл бази на кожній довжині). MANIFEST старішої версії журналів не називає; тоді відтворюються всі журнали від `log_number` (`ChooseLogsTest.ManifestsOfOlderVersionsNameNoLogs`, `EngineTest.ManifestThatNamesNoLogsIsAccepted`).
+22. **Відкриті файли.** Одночасно відкрито не більше `max_open_files` таблиць (за замовчуванням 256) і ще щонайбільше шість службових файлів. `FileCache` закриває файл, який найдовше не читали, і відкриває його знову за потреби; межа строга: якщо читаються всі відкриті файли, наступний читач чекає. Індекс і фільтр кожної живої таблиці лишаються в пам'яті (`FileCacheTest.*`, `EngineTest.MaxOpenFilesLimitsTheOpenTables`, `EngineStdEnvTest.ManyTablesUnderALowLimitOfOpenFiles` — справжній ліміт процесу на Linux). Скільки файлів дозволяє процесу система, повідомляє `Env::MaxOpenFiles` (на Linux — м'яка межа `RLIMIT_NOFILE`), і таблиці займають щонайбільше половину: решта лишається програмі, тож і зі стандартними опціями база відкривається під низьким `ulimit -n` (`EngineTest.TablesTakeAtMostHalfOfTheFilesTheSystemAllows`, `EngineStdEnvTest.DefaultOptionsFitTheLimitOfOpenFiles`, `StdEnvTest.MaxOpenFilesIsTheLimitOfTheProcess`).
+23. **Вартість сканування.** L1 у злитті — один ітератор, який двійковим пошуком знаходить таблицю і відкриває наступну лише за потреби, а таблиці L0 поза діапазоном `Scan` пропускаються. Тож сканування одного ключа читає блоки однієї таблиці L1, скільки б їх не було (`EngineReadCostTest.*`, `LevelIteratorTest.*`).
+24. **Компаратор, для якого різні байти рівні.** Bloom filter хешує байти ключа, тож для порядку без урахування регістру він помилково відкинув би інше написання. Компаратор повідомляє через `EqualKeysHaveEqualBytes()`, чи рівні ключі завжди мають однакові байти; за замовчуванням — ні, і тоді фільтри не будуються і не використовуються: це коштує зайвого читання блоку, але не дає хибної відповіді (`EngineTest.EqualKeysWithDifferentBytesAreOneKey`, `EngineModelTest.MatchesStdMapWhenEqualKeysDifferInBytes`).
+25. **Внутрішній ключ перевіряється в кожній збірці.** Пошук, якому передали ключ користувача замість внутрішнього, — помилка в коді рушія. `InternalKeyComparator::Compare` і `ExtractUserKey` перевіряють довжину ключа також у збірці Release і зупиняють процес із повідомленням, а не повертають хибне «не знайдено» (`InternalKeyDeathTest.KeyWithoutATagStopsTheProcess`, `SearchKeyDeathTest.UserKeyAsTheTargetStopsTheProcess`). Це одне порівняння чисел на виклик. Окремий тип для внутрішніх ключів не введено: блоки, таблиці й ітератори працюють з обома видами ключів, і майже кожен інтерфейс довелося б мати двічі.
+26. **Розмір MemTable** — це байти, зайняті записами, а не виділена пам'ять: арена виділяє блоки по 4 КіБ, і порожня MemTable не має рахуватися повною, коли `write_buffer_size` менший за блок (`ArenaTest.*`, `MemTableTest.SmallestWriteBufferHoldsSeveralEntries`, `FlushIsDueExactlyAtTheWriteBufferSize`).
+27. **Що рушій не виявляє.** Якщо хтось змінить вміст таблиці й перерахує CRC, то помилку структури блоку рушій помітить, а неправильний порядок ключів або змінені біти фільтра — ні: порівнювати сусідні ключі довелося б у кожному читанні. Випадкове пошкодження знаходить CRC, а кожну таблицю, яку пише сам рушій, перед публікацією перевіряє `VerifyTableFile`: порядок ключів, їх кількість, межі й фільтр (`VerifyTableFileTest.*`).
 
 ### 9.3. Бінарні формати
 
@@ -425,9 +444,9 @@ M0: Каркас проєкту & CI
 - **Внутрішній ключ.** MemTable і SSTable зберігають `user_key | fixed64(seq << 8 | type)`, де `type` збігається з байтом типу WAL (`0x01` PUT, `0x02` DELETE). Порядок: user key за зростанням, потім sequence за спаданням — найновіша версія першою. Номери послідовності — від 1 до 2⁵⁶ − 1. Bloom filter будується за user key.
 - **Data Block.** Запис: `varint32 shared | varint32 non_shared | varint32 value_len | key_delta | value`; restart interval за замовчуванням 16 (`Options::block_restart_interval`); блок закінчується масивом `fixed32` restart-зміщень і їх кількістю. Читач перевіряє, що перше зміщення — 0, зміщення строго зростають і кожне вказує на початок запису з `shared == 0`.
 - **Index Block.** Ключ запису — найбільший ключ data-блоку; значення — `varint64 offset | varint64 size`. Restart interval індексу = 1.
-- **Bloom filter.** Бітовий масив (мінімум 64 біти) + 1 байт *k*; *k* = round(bits_per_key · ln 2), обмежено [1, 30]. Невідоме *k* трактується як «можливо присутній».
-- **MANIFEST і CURRENT.** MANIFEST має формат WAL (4.1); кожен запис — PUT з порожнім ключем, значення якого — закодований `VersionEdit`: послідовність полів «тег `varint32` + значення» (1 — ім'я компаратора, 2 — `log_number`, 3 — наступний номер файлу, 4 — `last_sequence`, 5 — видалений файл: рівень і номер, 6 — новий файл: рівень, номер, розмір, кількість записів, найменший і найбільший ключ). Невідомий тег, обрізане поле чи рівень поза [0, 2) — `Corruption`. Кожен `Open` пише новий MANIFEST зі знімком стану; `CURRENT` містить `MANIFEST-NNNNNN\n` і замінюється атомарно.
-- **Імена файлів:** `NNNNNN.log` (WAL), `NNNNNN.sst` (таблиця), `NNNNNN.tmp` (файл до публікації), `MANIFEST-NNNNNN`, `CURRENT`, `LOCK`.
+- **Bloom filter.** Бітовий масив (мінімум 64 біти) + 1 байт *k*; *k* = round(bits_per_key · ln 2), обмежено [1, 30]. Невідоме *k* трактується як «можливо присутній». Фільтр є лише тоді, коли рівні за компаратором ключі мають однакові байти (9.2, п. 24).
+- **MANIFEST і CURRENT.** MANIFEST має формат WAL (4.1) з більшою межею значення — 2³² − 1 байтів; кожен запис — PUT з порожнім ключем, значення якого — закодований `VersionEdit`: послідовність полів «тег `varint32` + значення»: 1 — ім'я компаратора, 2 — `log_number`, 3 — наступний номер файлу, 4 — `last_sequence`, 5 — видалений файл (рівень і номер), 6 — новий файл (рівень, номер, розмір, кількість записів, найменший і найбільший ключ), 7 — новий журнал (номер), 8 — закритий журнал (номер і остаточний розмір у байтах). `Corruption`: невідомий тег, обрізане поле, рівень поза [0, 2), номер файлу понад 2⁶⁰, номер послідовності понад 2⁵⁶ − 1, ключ без тегу. Поле, якого в записі немає, зберігає значення з попередніх записів; якщо жоден запис MANIFEST не містить `log_number`, наступного номера файлу або `last_sequence`, це `Corruption` (`VersionSetTest.ManifestThatLacksACounterIsCorruption`, `LaterEditWithoutCountersKeepsTheirValues`). Кожен `Open` пише новий MANIFEST зі знімком стану; `CURRENT` містить `MANIFEST-NNNNNN\n` і замінюється атомарно.
+- **Імена файлів:** `NNNNNN.log` (WAL), `NNNNNN.sst` (таблиця), `NNNNNN.tmp` (файл до публікації), `MANIFEST-NNNNNN`, `CURRENT`, `LOCK`. `NNNNNN` — номер файлу від 1, щонайменше шість цифр; нулі попереду — лише до шести цифр. Файл з іншим іменем рушієві не належить (9.2, п. 20).
 
 ### 9.4. Відповідність тестів каталогу 6.2
 
@@ -438,255 +457,195 @@ M0: Каркас проєкту & CI
 | U-03 | `LRUCacheTest.EvictsLeastRecentlyUsed`, `LookupRefreshesRecency`, `EvictionIsByCharge`, `UsageNeverExceedsCapacityAfterAnyInsert`, `LRUCacheProperty.BoundedUsageAndRecentEntryPresent` | — |
 | U-04 | `TableTest.MagicNumberKnownAnswer`, `FooterFieldsKnownAnswer`, `FirstDataBlockKnownAnswer`, `BlockTest.LayoutKnownAnswer`, `RestartEntryStoresFullKeyKnownAnswer`, `TableTest.RoundTripAcrossManyBlocks`, `TableProperty.BuildReadRoundTrip` | — |
 | U-05 | `WalTest.RecordLayoutKnownAnswer`, `ChangedByteAnywhereInMiddleRecordIsCorruption`, `DamagedLengthBeforeIntactRecordIsCorruption`, `WalFieldTest.*` (пошкоджене поле з перерахованими CRC), `Crc32Test.*` | — |
-| P-01 | `BlockProperty.P01_EncodeDecodeRoundTrip`, `P01_ArbitraryKeysRoundTrip`, `TableProperty.PP3_RestartIntervalOnRawBlocks` | — |
-| P-02 | `MemTableProperty.P02_ReadAfterDelete`; на рівні рушія — D-01 | — |
-| P-03 | `IteratorProperty.P03_StrictlyIncreasingKeys`, `EngineScanTest.*` | — |
+| P-01 | `BlockProperty.P01_EncodeDecodeRoundTrip`, `P01_ArbitraryKeysRoundTrip`, `TableProperty.RestartIntervalOnRawBlocks` | — |
+| P-02 | `EngineProperty.P02_ReadAfterDeleteWithConcurrentThreads` (весь рушій, публічний API, паралельні письменники, читачі й компакції), `EngineProperty.AnySequenceOfCallsMatchesTheModel`, `MemTableProperty.LookupReturnsTheLastOperation` | — |
+| P-03 | `EngineProperty.P03_StrictlyIncreasingKeysWithConcurrentThreads` (весь рушій, `Scan` і `NewIterator` під час записів і компакцій), `IteratorProperty.StrictlyIncreasingKeysInMemTableAndTable`, `EngineScanTest.*` | — |
 | P-04 | `EngineProperty.P04_ScanIsTheSameAfterCompaction`, `CompactionTest.MergesLevelsKeepingTheNewestValues` | — |
-| PP1–PP3 (з рев'ю) | `TableProperty.PP1_LookupAtEverySnapshotMatchesVersionModel`, `PP2_TwoTablesOnOneCacheReturnTheirOwnData`, `PP3_RestartIntervalOnRawBlocks`; генератори дають довгі записи, спільні префікси та ключі-суфікси | — |
-| D-01 | `EngineTest.D01_MatchesStdMapAfterEveryOperation`: 50 000 операцій (Put, Delete, Get, Scan), звірка з `std::map` після кожної операції, з flush, компакціями й перевідкриттями посередині; `MemTableTest.RandomOperationsMatchVersionModelAfterEveryOp`; на реальному диску й довільно довго — `tools/lsm_soak` (`tools_soak_smoke`) | — |
-| D-02 | `EngineScanTest.ScanReturnsTheHalfOpenRange`, `SeekStaysInsideTheRange` (порожній діапазон, діапазон поза ключами, спільні префікси) | оракул — модель `std::map`, не RocksDB (9.7) |
-| F-01 | цілі фазингу `block` і `table` (libFuzzer і `fuzz_*_smoke` у ctest); `TableTest.RandomDamageIsCorruptionOrExactPrefix`, `BlockTest.RandomDamageNeverCrashesAndOnlyReportsCorruption`, `CraftedBlockTest.*`, `BlockCreateTest.*`, `TableTest.*IsCorruption` | — |
-| F-02 | цілі фазингу `wal_reader` і `recovery`; `WalRandomDamageTest.*`, `WalProperty.ChangedByteGivesPrefixAndCorruption`, `CutGivesCompletePrefix` | — |
-| (MANIFEST) | ціль фазингу `version_edit`; `VersionEditTest.EveryPrefixIsCorruptionOrAShorterEdit`, `VersionSetTest.EveryChangedByteOfTheManifestIsDetected` | (поза каталогом) |
-| FI-01 | `WalTest.CutInsideLastRecordIsTornTail`, `WalProperty.CutGivesCompletePrefix`, `EngineTest.TornWalTailIsRecoveredAndLaterWritesSurvive`, `EngineCrashTest.*` (відключення живлення в кожній точці); на реальній ФС — `tools/lsm_crashtest`: процес-письменник знищується (`TerminateProcess`/`SIGKILL`) у випадковий момент, після чого перевіряються всі підтверджені записи (`tools_crash_loop_smoke`) | — |
-| FI-02 | `BuilderTest.DiskFullReportsErrorAndKeepsData`, `EveryFailedCallLeavesNoFileAndRetrySucceeds`, `EngineFaultTest.*` (збій кожного виклику ФС будь-якого типу під час роботи й під час відновлення), `CompactionTest.EveryFailedCallLeavesNoOutput` | — |
+| D-01 | `EngineModelTest.D01_MatchesStdMapAfterEveryOperation`: 50 000 операцій (Put, Delete, Get, Scan) з flush, компакціями й перевідкриттями посередині; ключі всіх форм (порожній, спільні префікси, байти `0x00` і `0xFF`, довжини 127–130 і 300), порядок ітератора звіряється як список. Той самий прогін зі зворотним порядком (`MatchesStdMapInReverseOrder`) і з порядком без урахування регістру (`MatchesStdMapWhenEqualKeysDifferInBytes`). `MemTableTest.RandomOperationsMatchVersionModelAfterEveryOp`; на реальному диску й довільно довго — `tools/lsm_soak` (`tools_soak_smoke`) | після кожної операції звіряються її ключ, один випадковий ключ і діапазон до 7 ключів; увесь стан — кожні 1 000 операцій |
+| D-02 | `RocksDbTest.D02_ScansAtTheEdges` (усі пари з 27 меж: порожній діапазон, поза ключами, спільні префікси, видалені й перезаписані ключі на межі; у MemTable, L0 і L1), `D02_SeeksStayInsideTheRange`, `D02_RandomHistory` (20 000 операцій, flush, компакції, перевідкриття, закріплені ітератори). Збирається з `-DLSM_WITH_ROCKSDB=ON`, у CI — job `linux-gcc-release`. Ті самі межі проти `std::map` — `EngineScanTest.*`, завжди | — |
+| F-01 | цілі фазингу `block` і `table` (libFuzzer і `fuzz_*_smoke` у ctest); `TableTest.RandomDamageIsCorruptionOrExactPrefix`, `BlockTest.RandomDamageNeverCrashesAndOnlyReportsCorruption`, `CraftedBlockTest.*`, `BlockCreateTest.*`, `TableTest.*IsCorruption` | неправильний порядок ключів і змінений фільтр із перерахованим CRC не виявляються (9.2, п. 27) |
+| F-02 | цілі фазингу `wal_reader` і `recovery`; їхній оракул — окремий декодер формату 4.1 (`fuzz/wal_model.h`) із власною CRC, а не читач рушія; `WalRandomDamageTest.*`, `WalProperty.ChangedByteGivesPrefixAndCorruption`, `CutGivesCompletePrefix` | — |
+| (MANIFEST) | ціль фазингу `version_edit`; `VersionEditTest.EveryPrefixIsCorruptionOrAShorterEdit`, `VersionSetTest.EveryChangedByteOfTheManifestIsDetected`, `EngineFilesTest.*` (кожен файл бази по черзі: видалено, обрізано, змінено байт, підмінено іншим) | (поза каталогом) |
+| FI-01 | `WalTest.CutInsideLastRecordIsTornTail`, `WalProperty.CutGivesCompletePrefix`, `EngineTest.TornWalTailIsRecoveredAndLaterWritesSurvive`, `EngineCrashTest.*` (відключення живлення в кожній точці); на реальній ФС — `tools/lsm_crashtest`: процес-письменник знищується (`TerminateProcess`/`SIGKILL`) у випадковий момент, після чого перевіряються всі підтверджені записи (`tools_crash_loop_smoke`); на Linux також `SyscallSweepTest.ProcessThatEndsAtAnyCallKeepsTheAcknowledgedWrites`: процес знищується перед кожним системним викликом навантаження по черзі | — |
+| FI-02 | `BuilderTest.DiskFullReportsErrorAndKeepsData`, `EveryFailedCallLeavesNoFileAndRetrySucceeds`, `EngineFaultTest.*` (збій кожного виклику ФС будь-якого типу під час роботи й під час відновлення), `CompactionTest.EveryFailedCallLeavesNoOutput`. Перехоплення системних викликів Linux на реальній ФС (`tests/syscall_test.cc`): `SyscallSweepTest.EveryFailedCallKeepsTheAcknowledgedWrites` (збій кожного виклику по черзі), `SyscallTest.EveryErrorIsReportedWithItsReason` (кожен виклик, який робить кожна операція `Env`), `ShortReadsAreContinued` | — |
 | M-01…M-04 | Mull у CI (jobs `mutation-<модуль>`), результати в 9.5, розбір мутантів, що вижили, — у 9.9 | — |
-| S-01, S-03 | увесь набір під `-DLSM_SANITIZE=address,undefined` | Valgrind не запускався (9.7) |
-| S-02 | `EngineConcurrencyTest.S02_SixteenThreadsMixed` під TSan: 16 потоків (6 письменників Put/Delete, 7 читачів Get, 2 потоки Scan, 1 потік flush і компакцій) зі стартовим бар'єром; також `SkipListTest.ConcurrentReadersWithSingleWriter`, `LRUCacheTest.ShardedCacheUnderConcurrentAccess`, `TableTest.ConcurrentReadersWithSmallCacheSeeCorrectValues` | — |
+| S-01, S-03 | увесь набір під `-DLSM_SANITIZE=address,undefined`; усі тестові програми під Valgrind (memcheck) — `scripts/valgrind.sh`, у CI — job `valgrind` | під Valgrind, який сповільнює код у 20–50 разів, властивості RapidCheck перевіряють по 10 випадків, а цілі фазингу — зерна і 200 мутацій |
+| S-02 | `EngineConcurrencyTest.S02_SixteenThreadsMixed` під TSan: 16 потоків (6 письменників Put/Delete, 7 читачів Get, 2 потоки Scan, 1 потік flush і компакцій) зі стартовим бар'єром; `NotFound` дозволено лише для ключів, які письменник справді видаляє. `KeyThatIsNeverDeletedIsAlwaysFound` (один ключ перезаписується під час компакцій; `NotFound` — помилка), `EngineTest.TwoThreadsWriteTheSameKeys`, `CloseWhileOtherThreadsUseTheEngine`; також `LockFreeSharedPtrTest.ManyReadersOneWriter`, `FileCacheTest.ConcurrentReadersStayUnderTheLimit`, `SkipListTest.ConcurrentReadersWithSingleWriter`, `LRUCacheTest.ShardedCacheUnderConcurrentAccess`, `TableTest.ConcurrentReadersWithSmallCacheSeeCorrectValues` | — |
 | B-01…B-03 | `bench/lsm_bench` (9.6) | власна програма замість Google Benchmark (9.7) |
 
 ### 9.5. Гейти якості: результати
 
 | Гейт | Вимога | Результат | Як виміряно |
 |---|---|---|---|
-| G-01 | гілки ≥ 90 %, рядки ≥ 92 % | **95.6 % гілок** (1 401 з 1 466), **95.9 % рядків** (3 997 з 4 167) ядра (`src/`) | clang 14, source-based coverage, `llvm-cov`; усі програми, які запускає ctest; `scripts/coverage.sh` (CI job `coverage` падає нижче гейта) |
-| G-02 | Mull ≥ 80 % (`sstable/`, `memtable/`, `wal/` ≥ 85 %); кожен мутант, що вижив, вбито або описано | **91.8 %** (1 213 з 1 322 мутантів); `sstable/` 93.4 %, `memtable/` 90.0 %, `wal/` 98.8 %; також `compaction/` 86.0 % (метадані документа вимагають ≥ 85 % і для нього) — **виконано**: кожен із 109 мутантів, що вижили, розібрано в 9.9; не еквівалентні з них лише 2, яких не вбити без збою пристрою | CI jobs `mutation-<модуль>` (Mull 0.34.2, clang 15, Ubuntu 22.04): мутанти лише з модуля, для кожного — юніт-тести модуля; збірку не блокують. Локально Mull не запускався; кожного мутанта, що вижив, перевірено вручну (9.9) |
-| G-03 | 0 попереджень ASan, UBSan, TSan, Valgrind | ASan+UBSan: 474 з 474; TSan: 474 з 474 | clang 14, Ubuntu 22.04 (WSL), `setarch -R`; ті самі jobs у CI. Valgrind не запускався |
-| G-04 | ≥ 1 год libFuzzer без падінь | 0 падінь і 0 порушень оракулів за 5 × 12 хв | libFuzzer (clang 14), ASan+UBSan, від корпусу зерен кожної цілі; виконань: `table` 57.7 млн, `block` 29.3 млн, `version_edit` 28.6 млн, `wal_reader` 16.7 млн, `recovery` 1.7 млн |
-| M4 | ядро ≥ 3 500 рядків | 5 796 | 9.1 |
+| G-01 | гілки ≥ 90 %, рядки ≥ 92 % | **98.0 % гілок** (1 692 з 1 726), **97.3 % рядків** (4 636 з 4 763) ядра (`src/`) | clang 14, source-based coverage, `llvm-cov`; усі програми, які запускає ctest; `scripts/coverage.sh` (CI job `coverage` падає нижче гейта) |
+| G-02 | Mull ≥ 80 % (`sstable/`, `memtable/`, `wal/` ≥ 85 %); кожен мутант, що вижив, вбито або описано | **93.3 %** (1 345 з 1 442 мутантів); `sstable/` 93.4 %, `memtable/` 91.8 %, `wal/` 98.7 %; також `compaction/` 88.2 % (метадані документа вимагають ≥ 85 % і для нього) — **виконано**: кожен із 97 мутантів, що вижили, описано в 9.9 | Mull 0.34.2, clang 15, Ubuntu 22.04, локально (WSL) з тією самою конфігурацією, що й CI jobs `mutation-<модуль>`: мутанти лише з модуля, для кожного — юніт-тести модуля; job падає нижче свого порога |
+| G-03 | 0 попереджень ASan, UBSan, TSan, Valgrind | ASan+UBSan: 618 з 618; TSan: 618 з 618; Valgrind: 0 помилок і 0 витоків у всіх тестових програмах і цілях фазингу | clang 14, Ubuntu 22.04 (WSL), `setarch -R`; Valgrind (memcheck) — `scripts/valgrind.sh` на збірці Debug GCC 11, властивості RapidCheck — по 10 випадків; ті самі перевірки — у jobs CI |
+| G-04 | ≥ 1 год libFuzzer без падінь | 0 падінь і 0 порушень оракулів за 5 × 1 год | libFuzzer (clang 14), ASan+UBSan, від корпусу зерен кожної цілі; виконань: `table` 143.3 млн, `version_edit` 129.9 млн, `block` 73.0 млн, `wal_reader` 21.0 млн, `recovery` 6.4 млн. Після цього прогону ядро змінено лише в дрібницях: межа `max_open_files`, закриття невдалого MANIFEST перед видаленням (9.8, дефект 26), дві зайві перевірки в `block.cc` і `skiplist.h` |
+| M4 | ядро ≥ 3 500 рядків | 6 691 | 9.1 |
 
 Примітка до G-01. `gcov`/`lcov` (GCC 11) на наборі тестів до розбору мутантів (9.9) показував 96.9 % рядків і лише 67.8 % гілок: GCC рахує гілки вбудованого коду стандартної бібліотеки та шляхи винятків, яких у вихідному коді немає. Гейт, як і передбачає розділ 7, рахує `llvm-cov` за гілками вихідного коду.
 
-Примітка до G-02. Mull запускає тестову програму один раз на кожного мутанта, тож кожен модуль перевіряє окремий job лише юніт-тестами цього модуля (без повільних циклів `EngineCrashTest`, `EngineFaultTest`, D-01 і `EngineStdEnvTest`); мутант, якого вбиває лише тест іншого модуля, тут лічиться як живий. Мутант із тайм-аутом лічиться вбитим, як і у звіті Mull; тайм-аут не завжди означає, що мутанта виявлено (три такі мутанти першого прогону в повторному вижили, 9.9). Тому тайм-аути останнього прогону звірено з попереднім: кожен із 36 був там тайм-аутом або вбитим, крім `db_impl.cc` 239:12, який вбиває новий тест (9.9).
+Примітка до G-02. Mull запускає тестову програму один раз на кожного мутанта, тож кожен модуль перевіряє окремий job лише юніт-тестами цього модуля (без повільних циклів `EngineCrashTest`, `EngineFaultTest`, D-01 і `EngineStdEnvTest`); мутант, якого вбиває лише тест іншого модуля, тут лічиться як живий. Мутант із тайм-аутом лічиться вбитим, як і у звіті Mull.
 
-| Модуль | Мутантів | Вбито | Вижило | Mutation score | До розбору |
-|---|---|---|---|---|---|
-| `src/db/` | 351 | 307 | 44 | 87.5 % | 79.8 % (71 вижило) |
-| `src/sstable/` | 319 | 298 | 21 | 93.4 % | 84.3 % (50) |
-| `src/util/` | 170 | 168 | 2 | 98.8 % | 89.4 % (18) |
-| `src/env/` | 139 | 121 | 18 | 87.1 % | 70.4 % (40) |
-| `src/memtable/` | 100 | 90 | 10 | 90.0 % | 84.2 % (16) |
-| `src/wal/` | 80 | 79 | 1 | 98.8 % | 96.2 % (3) |
-| `src/filter/` | 71 | 69 | 2 | 97.2 % | 94.4 % (4) |
-| `src/compaction/` | 57 | 49 | 8 | 86.0 % | 80.7 % (11) |
-| `src/cache/` | 35 | 32 | 3 | 91.4 % | 91.4 % (3) |
-| **Разом** | **1 322** | **1 213** | **109** | **91.8 %** | **83.6 %** (216 вижило з 1 320) |
+| Модуль | Мутантів | Вбито | Вижило | Mutation score |
+|---|---|---|---|---|
+| `src/db/` | 377 | 343 | 34 | 91.0 % |
+| `src/sstable/` | 316 | 295 | 21 | 93.4 % |
+| `src/util/` | 183 | 179 | 4 | 97.8 % |
+| `src/env/` | 167 | 152 | 15 | 91.0 % |
+| `src/memtable/` | 98 | 90 | 8 | 91.8 % |
+| `src/wal/` | 78 | 77 | 1 | 98.7 % |
+| `src/filter/` | 73 | 71 | 2 | 97.3 % |
+| `src/cache/` | 53 | 49 | 4 | 92.5 % |
+| `src/compaction/` | 51 | 45 | 6 | 88.2 % |
+| `src/format/` | 46 | 44 | 2 | 95.7 % |
+| **Разом** | **1 442** | **1 345** | **97** | **93.3 %** |
 
-Кількість мутантів у `db/`, `env/` і `memtable/` змінилася разом із кодом (9.8, 9.9). Інструментовано всі програми, а не лише бібліотеку: inline-функції та шаблони із заголовків ядра компілюються і в тестові програми, а лінкер лишає одну копію, тож інакше тести могли виконувати немутовану копію (так було в першому вимірюванні: `memtable/` 57.7 %, `util/` 76.5 %). Розбір кожного мутанта, що вижив, — у 9.9.
+Інструментовано всі програми, а не лише бібліотеку: inline-функції та шаблони із заголовків ядра компілюються і в тестові програми, а лінкер лишає одну копію, тож інакше тести могли виконувати немутовану копію (так було в першому вимірюванні: `memtable/` 57.7 %, `util/` 76.5 %). Розбір кожного мутанта, що вижив, — у 9.9.
 
-Рецензент запускав Mull 0.39.1 на коміті проміжного етапу (до M3): 78.8 % (286 з 363 мутантів), на всьому наборі тестів; з того часу код і тести суттєво змінилися.
+Новіша версія Mull 0.39.1 (clang 18, Ubuntu 24.04) з тими самими налаштуваннями дає 93.2 % (1 962 мутанти, вижило 134), і кожен модуль також проходить свій поріг; `compaction/` — 87.9 %. Рецензент тією самою версією на коміті `33f8965` отримав 90.2 % (1 833 мутанти), а для `compaction/` — 79.2 %.
 
 ### 9.6. Бенчмарки B-01…B-03
 
-`build/bench/lsm_bench` з параметрами за замовчуванням: 200 000 ключів по 15 байтів, значення по 100 байтів, 100 000 випадкових `Get`; опції рушія за замовчуванням (MemTable 4 МБ, блок 4 КБ, кеш 32 МБ, 10 бітів фільтра на ключ, без `fsync` на кожен запис). Збірка Release, MinGW GCC 16, Windows 11, AMD Ryzen 5 6600H, SSD; два прогони на диску дали близькі числа, у таблиці — один із них. «Холодний» кеш — щойно відкритий рушій з порожнім кешем блоків; кеш сторінок ОС не скидається.
+`build/bench/lsm_bench` з параметрами за замовчуванням: 200 000 ключів по 15 байтів, значення по 100 байтів, 100 000 випадкових `Get`; опції рушія за замовчуванням (MemTable 4 МБ, блок 4 КБ, кеш 32 МБ, 10 бітів фільтра на ключ, без `fsync` на кожен запис). Збірка Release, MinGW GCC 16, Windows 11, AMD Ryzen 5 6600H, SSD. B-01 на диску — медіана 17 прогонів; решта чисел — з одного прогону. «Холодний» кеш — щойно відкритий рушій з порожнім кешем блоків; кеш сторінок ОС не скидається.
 
 | ID | Вимірювання | На диску (NTFS) | У пам'яті (`--mem`) |
 |---|---|---|---|
-| B-01 | послідовні `Put` | **252 915 оп/с** (29.1 МБ/с) | 1 085 643 оп/с (124.8 МБ/с) |
-| B-02 | `Get`, холодний кеш: p50 / p99 / p99.9 | 1.4 / 10.8 / 39.8 мкс | 1.3 / 4.8 / 27.3 мкс |
-| B-02 | `Get`, гарячий кеш: p50 / p99 / p99.9 | 1.3 / 2.3 / 4.5 мкс | 1.3 / 2.2 / 4.6 мкс |
-| B-03 | `Get` без фонової роботи: p50 / p99 / p99.9 | 1.7 / 3.3 / 5.9 мкс | 1.8 / 3.6 / 6.8 мкс |
-| B-03 | `Get` під час компакції: p50 / p99 / p99.9 | 1.8 / 3.8 / 11.2 мкс | 2.0 / 4.0 / 7.2 мкс |
-| B-03 | тривалість компакції (L0 з 4 файлів + увесь L1) | 0.36 с | 0.11 с |
+| B-01 | послідовні `Put` | **210 055 оп/с** (24.2 МБ/с) | 916 725 оп/с (105.4 МБ/с) |
+| B-02 | `Get`, холодний кеш: p50 / p99 / p99.9 | 1.7 / 13.5 / 43.8 мкс | 1.5 / 5.9 / 40.0 мкс |
+| B-02 | `Get`, гарячий кеш: p50 / p99 / p99.9 | 1.5 / 3.1 / 6.2 мкс | 1.5 / 3.3 / 6.4 мкс |
+| B-03 | `Get` без фонової роботи: p50 / p99 / p99.9 | 2.9 / 5.2 / 9.2 мкс | 1.8 / 4.1 / 7.4 мкс |
+| B-03 | `Get` під час компакції: p50 / p99 / p99.9 | 2.6 / 5.4 / 16.7 мкс | 1.9 / 4.9 / 8.1 мкс |
+| B-03 | тривалість компакції (L0 з 4 файлів + увесь L1) | 0.40 с | 0.12 с |
 
-B-01 перевищує ціль ≥ 150 000 оп/с. У B-03 обидва вимірювання починаються з однаково прогрітого кешу; під час компакції p99 зростає приблизно на 15 %, p99.9 — приблизно вдвічі (читання конкурують із компакцією за диск і процесор і зустрічають ще не кешовані блоки нових таблиць). Бенчмарк запускається також у CI (job `linux-gcc-release`), але числа віртуальних машин GitHub між собою не порівнювані, тому регресії він не відстежує.
+Медіана B-01 перевищує ціль ≥ 150 000 оп/с. Розкид між прогонами на ноутбуці великий: від 128 294 до 221 319 оп/с, і 3 із 17 прогонів були нижче цілі. Попередня версія коду, запущена по черзі з новою, дає такий самий розкид (від 97 973 до 223 096 оп/с), тож він походить від машини, а не від змін. У B-03 обидва вимірювання починаються з однаково прогрітого кешу; під час компакції на диску p99 зростає приблизно на 4 %, p99.9 — приблизно в 1.8 раза (читання конкурують із компакцією за диск і процесор і зустрічають ще не кешовані блоки нових таблиць). Бенчмарк запускається також у CI (job `linux-gcc-release`), але числа віртуальних машин GitHub між собою не порівнювані, тому регресії він не відстежує.
 
 ### 9.7. Відхилення від плану
 
-- **D-02 без RocksDB.** RocksDB не підключено як залежність; граничні випадки сканів перевіряються проти моделі `std::map` (9.4).
 - **L8: власна програма замість Google Benchmark.** Для p50/p99 потрібні затримки окремих операцій, тому `bench/lsm_bench` міряє кожну операцію сам. B-01 пише окремими `Put`: пакетів записів (write batch) в API немає.
-- **L5: без перехоплення системних викликів Linux.** Збої моделюються на рівні `Env`: `FaultInjectionEnv` (збій N-го виклику будь-якого типу, часткові записи, повний диск) і `PowerCutEnv` (лишаються лише синхронізовані дані). Реальне аварійне завершення процесу перевіряє `tools/lsm_crashtest`; реальне відключення живлення — лише вручну, у віртуальній машині (README, «Testing in a real environment»).
-- **Valgrind (G-03) не запускався;** ті самі класи помилок покривають ASan і LeakSanitizer.
-- **Mull (G-02)** працює лише в CI на Linux, і кожен модуль перевіряють лише його юніт-тести (9.5). Мутанти, що відрізняються тільки на Windows, і два, яких не вбити без збою пристрою, описано в 9.9.
-- **Один фоновий потік** замість двох (2.3), **два рівні** (L0, L1) замість Size-Tiered/Leveled з багатьма рівнями.
+- **L5: відключення живлення змодельовано,** а не відтворено: `PowerCutEnv` втрачає несинхронізовані дані повністю, обрізає їх або лишає на їхньому місці нулі. Збої викликів перевіряються на обох рівнях, які називає план: в `Env` (`FaultInjectionEnv`) і в системних викликах Linux (`lsm_syscall_tests`). Справжнє відключення живлення — лише вручну, у віртуальній машині (README, «Testing in a real environment»).
+- **Mull (G-02):** мутантів кожного модуля перевіряють лише його юніт-тести (9.5). Мутанти, що відрізняються тільки на Windows або яких вбиває лише програма з перехопленням системних викликів, описано в 9.9.
+- **Один фоновий потік** виконує і flush, і компакцію (2.3); план передбачав два.
 
-### 9.8. Дефекти, знайдені під час M3–M5
+### 9.8. Виправлені дефекти
 
-Окрім трьох дефектів із рецензії проміжного етапу (заголовок WAL з CRC, спільні межі розмірів, ємність шардованого кешу), виправлено:
+**Під час M3–M5.** Окрім трьох дефектів із рецензії проміжного етапу (заголовок WAL з CRC, спільні межі розмірів, ємність шардованого кешу), виправлено:
 
 1. **Restart-зміщення всередині останнього запису блоку** приймалося; `Seek` через нього декодував запис із середини. Знайшла ціль фазингу `block`; тепер це `Corruption` (`CraftedBlockTest.RestartInsideTheLastEntryIsCorruptionOnScan`, `…OnSeek`).
 2. **`CompactAll` міг повернутися раніше, ніж відбулася запитана ним компакція,** бо запити ділили один прапорець; тепер кожен запит має номер (ticket).
 3. **Після невдалого оновлення `CURRENT` новий MANIFEST видалявся,** хоча `CURRENT` уже міг його називати; тепер він лишається.
 4. **Відновлення видаляло щойно записані таблиці, коли `LogAndApply` повертав помилку,** хоча зміна могла вже бути довговічною; наступний `Open` падав з «missing table file». Знайшов `EngineFaultTest.EveryFailedCallDuringRecoveryIsHarmless`.
-5. **`RenameFile` у каталог, якого немає, на Windows давав `IOError` замість `NotFound`:** libstdc++ (GCC 15) повертає кожну невдачу `rename` як `EIO`. Знайшла властивість `EnvProperty.MemEnvBehavesLikeTheFileSystem` у CI (MinGW GCC 15; з GCC 16 дефект не відтворюється). Тепер реальна ФС, як і MemEnv, перевіряє каталог цілі (`EnvContractTest.RenameIntoAMissingDirectoryIsNotFound`).
+5. **`RenameFile` у каталог, якого немає, на Windows давав `IOError` замість `NotFound`:** libstdc++ (GCC 15) повертає кожну невдачу `rename` як `EIO`. Знайшла властивість `EnvProperty.MemEnvBehavesLikeTheFileSystem` у CI (MinGW GCC 15; з GCC 16 дефект не відтворюється). Тепер реальна ФС, як і MemEnv, перевіряє каталог цілі.
 
-Під час розбору мутантів (9.9) знайдено ще три розбіжності двох реалізацій `Env`; контракт у `lsm/env.h` доповнено:
+**Під час першого розбору мутантів** — три розбіжності двох реалізацій `Env`:
 
-6. **`MemEnv::RenameFile` поверх каталогу виконувався успішно,** а реальна ФС дає помилку; тепер обидві повертають `IOError` (`EnvContractTest.RenameOntoADirectoryIsIOError`).
+6. **`MemEnv::RenameFile` поверх каталогу виконувався успішно,** а реальна ФС дає помилку; тепер обидві повертають `IOError`.
 7. **`MemEnv::CreateDir` під файлом повертав помилку, але лишав уже створені проміжні каталоги;** тепер він спершу перевіряє весь шлях і нічого не створює (`CreateDirUnderAFileFailsAndCreatesNothing`).
-8. **`SyncDir("")` на Windows давав `NotFound`,** а на POSIX синхронізував поточний каталог; тепер `""` — поточний каталог на обох (`EmptyDirectoryNameIsTheCurrentDirectory`).
+8. **`SyncDir("")` на Windows давав `NotFound`,** а на POSIX синхронізував поточний каталог; тепер `""` — поточний каталог на обох (`EnvContractTest.EmptyNameIsTheCurrentDirectory`).
+
+**За рецензією передфінальної версії:**
+
+9. **Живий ключ міг вважатися відсутнім.** Читач брав номер послідовності раніше, ніж закріплював файли. Якщо між цими кроками ключ перезаписали й пройшла компакція, у таблицях лишалися тільки версії, новіші за номер читача, і `Get` повертав `NotFound`, а `Scan` пропускав ключ. Тепер порядок зворотний (9.2, п. 14). Тест, який це знаходить: `EngineConcurrencyTest.KeyThatIsNeverDeletedIsAlwaysFound`.
+10. **Чужий файл з іменем на зразок `9.log` зупиняв `Open`,** а чужий `5.tmp` видалявся; тепер рушієві належать лише імена, які він пише (9.2, п. 20).
+11. **`bloom_bits_per_key` не мав верхньої межі,** і величезне значення завершувало процес через `std::bad_alloc` у фоновому потоці; тепер межа — 64.
+12. **Кожна таблиця тримала свій файл відкритим,** тож велика база вичерпувала ліміт процесу; тепер є `max_open_files` (9.2, п. 22). Про саму межу — ще дефект 25.
+13. **`CheckInvariants` працював після `Close`** усупереч документації (9.2, п. 15).
+14. **З компаратором, для якого різні байти рівні, `Get` після flush не знаходив ключ в іншому написанні,** бо фільтр хешує байти (9.2, п. 24).
+15. **Втрата записів, про яку `Open` мовчав:** зник або обрізаний старіший WAL, зник `CURRENT` (база відкривалася порожньою, а її таблиці видалялися). Тепер це `Corruption` (9.2, п. 5, 20, 21).
+16. **Сканування відкривало й читало кожну таблицю L1,** навіть якщо діапазон — один ключ (9.2, п. 23).
+17. **`MemEnv` і реальна ФС повертали різні коди помилок** для шляху не того виду; тепер обидві виконують таблицю контракту (9.2, п. 17).
+
+**Під час власної перевірки перед здачею:**
+
+18. **Порожня MemTable вважалася повною, якщо `write_buffer_size` ≤ 4 КіБ.** Розмір рахували за виділеною пам'яттю, а арена одразу виділяє блок 4 КіБ, тож кожен `Put` замінював MemTable, а потім чекав на компакцію. Тепер рахуються зайняті байти (9.2, п. 26).
+19. **MANIFEST, обрізаний рівно на межі запису, відкривався без помилки,** а таблиці з утрачених записів видалялися. Виявив `EngineFilesTest.FileCutAtAnyLength`; тепер про це свідчить непорожній журнал, якого MANIFEST не називає (9.2, п. 21).
+20. **Журнал із самих нульових байтів давав `Corruption`** («bad magic»), хоча такий файл лишає відключення живлення до запису перших блоків; база після збою не відкривалася. Знайшов новий режим `PowerCutEnv`; тепер це обірваний запис (`WalTest.LogOfZerosIsTornTail`).
+21. **`VerifyTableFile` не перевіряла порядку ключів,** хоча її опис це обіцяв (`VerifyTableFileTest.KeysOutOfOrderAreCorruption`).
+22. **На Windows шлях із не-ASCII символами передавався в `fopen` у кодуванні системи,** а не в UTF-8 (`EnvContractTest.NamesOutsideAsciiSurvive`); крім того, дочірні процеси успадковували відкриті файли бази (`StdEnvTest.ChildProcessesInheritNoFile`).
+23. **`put k` без значення в інтерактивному `lsm_cli` зберігав порожнє значення** і друкував `OK`; тепер друкується підказка, а порожнє значення записує `put k` з пробілом наприкінці (`tools_cli`).
+24. **Запис MANIFEST мав ту саму межу, що й значення користувача, — 64 МіБ.** Зміна, яка описує понад 511 таблиць із ключами по 64 КіБ, не записувалася: `CompactAll` повертав помилку, а база, яка назбирала стільки таблиць кількома змінами, більше не відкривалася б (`ManifestSizeTest.RecordMayBeLargerThanTheLargestValue`).
+25. **Стандартне `max_open_files` (256) не зважало на ліміт процесу.** Якщо `ulimit -n` був меншим, база з багатьма таблицями не відкривалася: «Too many open files». Це показав тест із рецензії (H7), запущений без змін. Тепер рушій питає систему про межу (9.2, п. 22).
+26. **Після невдалого запису першого MANIFEST файл лишався в каталозі на Windows:** `CreateNew` видаляв його, не закривши. Знайшло нове правило `FaultInjectionEnv` — відкритий файл не можна ні видалити, ні перейменувати (`VersionSetTest.ManifestThatCannotBeWrittenIsRemoved`).
 
 ### 9.9. Розбір мутантів, що вижили (G-02)
 
-Вихідна точка — прогін Mull до розбору (9.5): 216 мутантів, що вижили. Кожного перевірено вручну. Ту саму зміну вносили в копію коду, збирали `lsm_tests` і запускали тести модуля з тим самим фільтром, що й job у CI. Для мутантів `cxx_remove_void_call` додатково дивилися LLVM IR (`clang -O0 -emit-llvm`), щоб з'ясувати, який саме виклик стоїть на позиції зі звіту. Позиції нижче — рядок:стовпець зі звіту Mull, тобто в коді до розбору.
+Тут описано кожного мутанта, який вижив в останньому прогоні Mull 0.34.2 (9.5), — 97. Позиції — рядок:стовпець у поточному коді. Там, де висновок не видно із самого рядка, ту саму зміну внесено вручну в копію коду, і на ній запущено весь набір тестів. Прогалин у тестах серед них немає: поведінка або не змінюється, або змінюється лише на вході, недосяжному на практиці, або (два мутанти) її перевіряє окрема програма `lsm_syscall_tests`.
 
 | Висновок | Мутантів |
 |---|---|
-| вбито новим тестом | 107 |
-| артефакт Mull: вилучено деструктор тимчасового об'єкта або мутовано копію деструктора, якої програма не викликає | 40 |
-| еквівалентний | 63 |
-| відрізняється лише на Windows | 4 |
-| мутований вираз прибрано, коли код спрощено | 1 |
-| не вбивається без збою пристрою | 1 |
-| **Разом** | **216** |
+| артефакт Mull: мутант прибрав не той виклик, який видно в рядку | 44 |
+| еквівалентний: на межі обидві гілки дають те саме | 21 |
+| еквівалентний: зайве скидання | 7 |
+| змінюється лише ємність буфера, момент звільнення пам'яті або швидкість | 8 |
+| той самий код помилки, інший текст повідомлення | 7 |
+| вхід, недосяжний на практиці | 8 |
+| вбиває лише `lsm_syscall_tests` | 2 |
+| **Разом** | **97** |
 
-**Вбиті новими тестами (107).**
+**Артефакти Mull (44).** Мутатор `cxx_remove_void_call` прибирає виклик без результату, а звіт показує весь оператор. У цих рядках такий виклик — деструктор тимчасового об'єкта (`Status`, `std::string`, `unique_ptr` після `std::move`) або порожня функція `IgnoreError()`, а не те, що оператор робить. Сам виклик (`RemoveFile`, `push_back`, `AddFile`, `Insert`, `Fail` та інші) прибрано вручну на кожній позиції, і щоразу хоча б один тест падає. Позиції:
 
-| Модуль | Тест | Мутанти |
-|---|---|---|
-| util | `ArenaTest.AllocationsFillTheCurrentBlock` | `arena.cc` 15:13, 26:47, 30:14, 43:13 |
-| util | `CodingTest.EncodeFixed64WritesEightBytes` | `coding.h` 22:21 |
-| util | `ComparatorTest.ComparesOnlyTheBytesOfTheViews` | `comparator.cc` 13:39, 13:49, 18:31 |
-| util | `RandomTest.KnownAnswers`, `UniformAndOneInHaveTheirRates` | `random.h` 11:21, 14:22, 15:22, 16:22, 17:19, 21:41, 24:35, 24:46 |
-| env | `EnvContractTest.OutputsAreReplacedNotAppended` | `env.cc` 37:9; `env_std.cc` 248:13; `mem_env.cc` 155:13 |
-| env | `EnvContractTest.FailedOpenOrLockLeavesNoObject` | `env_std.cc` 212:15, 224:15, 338:11, 382:15; `mem_env.cc` 119:15, 131:15, 236:11, 264:13 |
-| env | `EnvContractTest.DirectoryIsNotReadableAsAFile` | `env_std.cc` 70:11, 105:11 (`<` → `>=`) |
-| env | `EnvContractTest.CreateDirUnderAFileFailsAndCreatesNothing` | `env_std.cc` 278:9 |
-| env | `EnvContractTest.RenameOntoADirectoryIsIOError` | `env_std.cc` 307:9 |
-| env | `EnvContractTest.EmptyDirectoryNameIsTheCurrentDirectory` | `env_std.cc` 323:35 |
-| env | `EnvContractTest.FailedLockCanBeRetried` | `env_std.cc` 359:7 |
-| env | `EnvContractTest.LockKeepsTheFileContents` | `mem_env.cc` 245:10 |
-| env | `EnvContractTest.GetChildrenListsNamesInADirectoryWithALongPath` | `mem_env.cc` 162:16 |
-| env | `StdEnvTest.RelativeNamesAreInTheWorkingDirectory` | `env_std.cc` 303:17 |
-| env | `StdEnvTest.LockHeldElsewhereFailsUntilReleased` | `env_std.cc` 363:7, 364:7 |
-| env | `StdEnvTest.RefusedRemoveIsIOError` | `env_std.cc` 270:14 |
-| memtable | `MemTableIteratorTest.EachSeekUsesOnlyItsOwnTarget` | `memtable.cc` 23:8 |
-| memtable | `MemTableTest.ValueAtLimitIsAccepted` | `memtable.cc` 54:48 |
-| memtable | новий `assert` у `MemTable::Add`: запис заповнює рівно виділений буфер | `memtable.cc` 65:46 |
-| memtable | `MemTableTest.FlushIsDueExactlyAtTheWriteBufferSize` | `memtable.h` 60:37 |
-| memtable | `SkipListTest.HeightIsCappedAtTheMaximum` | `skiplist.h` 29:17 |
-| memtable | `SkipListTest.NodesHoldOnlyTheirOwnLinks` | `skiplist.h` 156:78 |
-| wal | `WalTest.ZerosLongerThanAReadChunkFollowedByDataAreCorruption` | `log_reader.cc` 82:15, 82:22 |
-| filter | `BloomFilterTest.SmallestBitArrayAndLargestProbeCountAreUsed` | `bloom_filter.cc` 63:11, 69:19 |
-| sstable | `BlockCreateTest.FailureLeavesNoBlock` | `block.cc` 11:10 |
-| sstable | `CraftedBlockTest.CutEntryHeaderIsCorruption` | `block.cc` 49:13 |
-| sstable | `CraftedBlockTest.MalformedRestartKeyIsCorruptionOnSeek` | `block.cc` 131:9 |
-| sstable | `BlockBuilderTest.SizeEstimateIsTheFinishedSize` | `block_builder.cc` 26:25, 26:37, 26:44, 26:63 |
-| sstable | `BlockBuilderTest.LongCommonPrefixIsSharedInFull` | `block_builder.cc` 38:47, 38:59 |
-| sstable | `BlockReadTest.ContentsAreEmptyAfterEveryError` | `format.cc` 83:13, 94:15, 98:15, 110:17 |
-| sstable | `BlockReadTest.ViewOfTheFilesMemoryIsCopied` | `format.cc` 101:21, 104:44 |
-| sstable | `TableTest.FailedOpenLeavesNoTable` | `table.cc` 21:10 |
-| sstable | `TableTest.IndexBlockRunningIntoTheFooterIsOutOfRange` | `table.cc` 52:41 |
-| sstable | `TableTest.DamagedDataBlockIsCorruptionOnSeek` | `table.cc` 229:5 |
-| sstable | `TableTest.ScanYieldsEveryEntryOnceInOrder` | `table.cc` 256:18 |
-| sstable | `TableTest.SeeksWithinTheCurrentBlockReadItOnce` | `table.cc` 260:9, 260:30, 264:53 |
-| sstable | `TableTest.DamagedIndexEntryIsCorruptionOnScan` | `table.cc` 274:13 |
-| sstable | `TableBlockCacheTest.BlocksAreChargedTheirSize` | `table_block_cache.h` 41:34 |
-| sstable | `TableTest.EntryAtTheSizeLimitsIsAccepted`, `OversizedValueIsRejected` | `table_builder.cc` 33:18, 33:52, 33:59 |
-| sstable | `TableTest.PointLookupsOfLongKeysFindEveryKey` | `table_builder.cc` 50:36 |
-| sstable | `TableTest.BlockIsCutWhenItReachesBlockSize` | `table_builder.cc` 53:41 |
-| compaction | `CompactionIteratorTest.SeekSkipsDroppedEntries` | `compaction.cc` 59:18, 64:5 |
-| compaction | `CompactionTest.ZeroTargetSizeGivesOneEntryPerOutput` | `compaction.cc` 159:32 |
-| db | `FileNameTest.LargestNumberIsParsed` | `filename.cc` 31:11 |
-| db | `VersionEditTest.NewFileKeysOfTheTagSizeAreAccepted` | `version_edit.cc` 123:53, 123:60 |
-| db | `VersionTest.FailedOpenLeavesNoTableFile` | `version_set.cc` 20:8 |
-| db | `VersionTest.CheckInvariantsFindsAnInvertedKeyRange` | `version_set.cc` 115:29 |
-| db | `VersionTest.Level1FilesSharingAUserKeyOverlap` | `version_set.cc` 129:57 |
-| db | `VersionSetTest.RecoveryContinuesAtTheNextFileNumber` | `version_set.cc` 292:50 |
-| db | `VersionSetTest.NumbersOfAppliedFilesAreNotReused` | `version_set.cc` 389:5 |
-| db | `VersionSetTest.EditsOfOneSessionShareAManifest` | `version_set.cc` 396:8 |
-| db | `EngineTest.OptionsOutOfRangeAreInvalidArgument` (межа `cache_shard_bits = 0`) | `db_impl.cc` 62:26 |
-| db | `EngineTest.FailedOpenLeavesNoEngine` | `db_impl.cc` 70:7 |
-| db | `EngineTest.BlockCacheServesRepeatedReads` | `db_impl.cc` 89:50 (`>` → `<=`) |
-| db | `EngineTest.FailedManifestUpdateAtOpenRemovesTheNewWal` | `db_impl.cc` 197:10 |
-| db | `EngineTest.ReplayPastTheLastSequenceNumberIsCorruption` | `db_impl.cc` 223:14 |
-| db | `EngineTest.ValueOfTheMaximumSizeIsAccepted` | `db_impl.cc` 323:20 |
-| db | `EngineTest.CallsAfterCloseAreInvalidArgumentAfterAnErrorToo` | `db_impl.cc` 327:15, 669:15 |
-| db | `EngineTest.SequenceNumbersEndAtTheMaximum` | `db_impl.cc` 335:11 |
-| db | `EngineTest.FlushWithNothingToFlushDoesNothing` | `db_impl.cc` 367:24 |
-| db | `EngineTest.WritesWaitWhileLevel0IsAtTheStopTrigger` | `db_impl.cc` 374:61, 376:14 (тайм-аут) |
-| db | `EngineTest.ReadsSeeEveryEarlierWrite` | `db_impl.cc` 477:25, 520:25 |
-| db | `EngineTest.CompactionStartsWhenLevel0ReachesTheTrigger` | `db_impl.cc` 550:62 |
-| db | `EngineTest.CheckInvariantsFindsATableOfTheWrongSize` | `db_impl.cc` 719:29 |
-| db | `EngineTest.CloseReportsAFailedWalSync` | `db_impl.cc` 751:7 |
-
-Два тести з таблиці (`RandomTest.*` і `StdEnvTest.*`) раніше не входили до наборів своїх модулів у Mull; тепер входять (`.github/workflows/ci.yml`).
-
-**Артефакти Mull (40).** Mull показує текст усього оператора, але в IR на 38 із цих позицій єдиний виклик без результату — деструктор тимчасового об'єкта: `Status`, `std::string`, `std::filesystem::path`, `LookupKey`, `FileMetaData` або `unique_ptr`/`shared_ptr` після `std::move`. Без такого деструктора програма робить те саме; щонайбільше витікає пам'ять, а її бачить лише LeakSanitizer, з яким Mull тести не запускає. Самі виклики цих операторів (`RemoveFile`, `push_back`, `Insert`) або повертають значення, тож цей мутатор їх не чіпає, або вбиті. Позиції:
-
-- `arena.cc` 58:3;
-- `env.cc` 31:5; `env_std.cc` 255:7, 306:5;
+- `compaction.cc` 135:5, 137:3, 190:7;
 - `lru_cache.cc` 150:5, 166:3;
-- `block.cc` 38:3; `table.cc` 74:3, 141:3, 270:9, 275:11; `table_block_cache.h` 42:5;
-- `compaction.cc` 135:5, 138:5, 191:7;
+- `arena.cc` 58:3;
+- `env.cc` 43:5; `env_std.cc` 371:7; `mem_env.cc` 186:9;
+- `block.cc` 40:3; `table.cc` 77:3, 144:3, 275:9, 280:11; `table_block_cache.h` 42:5;
 - `builder.cc` 38:5, 47:5, 48:5;
-- `db_impl.cc` 97:21, 160:7, 198:5, 200:5, 256:5, 301:7, 393:7, 395:7, 502:3, 504:5, 508:7, 588:7, 642:7;
-- `db_iter.cc` 51:5;
-- `version_set.cc` 43:3, 50:5, 162:5, 191:5, 358:7, 367:5.
+- `db_impl.cc` 99:21, 226:7, 236:5, 245:3, 291:7, 391:5, 433:3, 469:3, 518:3, 520:5, 527:7, 531:3, 607:7, 661:7;
+- `db_iter.cc` 46:5; `recovery.cc` 184:7;
+- `version_set.cc` 62:3, 69:5, 206:5, 236:5, 434:7, 449:5.
 
-Ще два мутанти вилучають єдиний виклик у тілі деструктора: `mem_env.cc` 296:37 (`Unlock` у деструкторі `MemFileLock`) і `lru_cache.cc` 34:14 (`Clear()` у деструкторі шарду кешу). Таку саму зміну, внесену вручну, вбивають відповідно наявний `EnvContractTest.ReleasedLockCanBeTakenAgain` і новий `LRUCacheTest.DestroyedCacheReleasesItsValues`, а в Mull обидва мутанти виживають; імовірно, Mull мутував іншу з копій деструктора, які генерує компілятор. Так само вручну вбито `fs::rename` на позиції `env_std.cc` 306:5.
+Ще три мутанти прибирають єдиний виклик у тілі деструктора: `file_cache.cc` 12:36, `lru_cache.cc` 34:14, `mem_env.cc` 342:37. Компілятор створює кілька копій деструктора, і Mull змінює не ту, яку викликає програма; ту саму зміну, внесену вручну, вбивають `FileCacheTest.DestroyedFileIsClosedAndFreesItsPlace`, `LRUCacheTest.DestroyedCacheReleasesItsValues` і `EnvContractTest.ReleasedLockCanBeTakenAgain`. Останній — `dbformat.cc` 51:3, де прибрано `std::abort()`: після цього виконання провалюється в наступну функцію в пам'яті, а нею виявився сусідній мутант, який сам викликає `abort` (видно в дизасемблері). Заміну `abort` на `exit` вбиває `InternalKeyDeathTest.KeyWithoutATagStopsTheProcess`.
 
-**Еквівалентні (63).**
+**Межа, на якій обидві гілки дають те саме (21).**
 
-- *Межа, на якій обидві гілки дають те саме (21).*
-  - `crc32.cc` 37:12: останні 4 байти обробляє побайтовий цикл, CRC той самий.
-  - `log_reader.cc` 31:22: зайве читання нульової довжини одразу завершує цикл.
-  - `mem_env.cc` 24:14, 29:11: копіюється 0 байтів.
-  - `mem_env.cc` 162:23: різниця лише для імені, що закінчується на `/`, а таких імен немає.
-  - `env_std.cc` 70:11, 105:11 (`<` → `<=`): після повного читання помилки не буває.
-  - `memtable.cc` 68:12, 75:14: `memcpy` нуля байтів.
-  - `skiplist.h` 251:14: висота дорівнює поточній, цикл порожній.
-  - `block.cc` 134:49: ключі унікальні, знаходиться той самий запис.
-  - `block.cc` 215:26: рівність обробляється раніше.
-  - `compaction.cc` 24:57, 27:55: при рівних ключах присвоюється те саме.
-  - `merging_iterator.cc` 56:36: дочірній ітератор ніколи не порівнюється сам із собою.
-  - `db_iter.cc` 48:51: `target == lower`, присвоюється те саме значення.
-  - `version_set.cc` 281:77, 330:77: сортуються файли L1, а їхні найменші ключі різні.
-  - `db_impl.cc` 609:46: `force` важить, лише коли в L0 менше `level0_compaction_trigger` файлів, а без ручного запиту компакція тоді не запускається.
-  - `builder.cc` 87:13: перевіряються лише таблиці, у яких щонайменше один запис.
-  - `db_impl.cc` 89:50 (`>` → `>=`): кеш ємністю 0 нічого не зберігає, як і відсутній кеш.
-- *Зайве скидання або присвоєння (17).*
-  - `block.cc` 159:10, 172:10, 194:7: повторне скидання стану ітератора.
-  - `table.cc` 251:16, 277:20: скидання `data_iter_` ззовні не видно.
-  - `table.cc` 274:36: `Fail(OK)` нічого не робить.
-  - `skiplist.h` 175:21 (два мутанти): ланки голови вже обнулив `NewNode`.
-  - `compaction.cc` 105:27: OK присвоюється замість OK.
-  - `compaction.cc` 164:14: помилку однаково перехоплює перевірка після циклу.
-  - `bloom_filter.cc` 107:9: `keys_` не очищено, але зсуви ключів лишаються правильними.
-  - `db_iter.cc` 90:30: статусу, що вже OK, присвоюється OK.
-  - `db_impl.cc` 570:10: зайвий `notify_all`, бо `Close` будить усіх після `shutting_down_`.
-  - `env_std.cc` 109:5: наступне читання починається з `fseek`, який однаково скидає EOF.
-  - `env_std.cc` 133:14: запис 0 байтів.
-  - `env_std.cc` 194:5: `close` однаково знімає `flock`.
-  - `env_std.cc` 263:9: `exists(st)` покриває помилку `status`.
-- *Змінюється лише ємність буфера або момент звільнення (11).*
-  - `dbformat.cc` 15:27, `bloom_filter.cc` 100:24: `reserve`.
-  - `db_impl.cc` 177:7: MemTable звільняється кількома рядками пізніше.
-  - `db_impl.cc` 199:15, 394:12, 758:15: об'єкт уже закритого файлу звільняється пізніше.
-  - `db_impl.cc` 404:10, 753:10, `version_set.cc` 365:12: `wal::Writer` звільняється пізніше; його деструктор нічого не робить із файлом.
-  - `version_set.cc` 411:20: старий MANIFEST закриває наступний `StartNewManifest`.
-  - `db_impl.cc` 160:61: `IgnoreError()` — порожня функція.
-- *Той самий код статусу, інший текст повідомлення (5).*
-  - `block.cc` 13:23, `table.cc` 22:17.
-  - `table.cc` 110:42: дані за межею перехоплює CRC блоку.
-  - `format.cc` 72:23, 76:24: помилку перехоплює перевірка трейлера.
-- *Вхід, недосяжний на практиці (9).*
-  - `block.cc` 14:16, 14:23: блок ≥ 4 ГіБ.
-  - `skiplist.h` 185:34, 206:34, 225:34: висота ≥ 15, тобто порядку 4¹⁴ записів.
-  - `skiplist.h` 252:40: лише висота 16.
-  - `skiplist.h` 160:21: `nullptr` пишеться за останню ланку вузла, у ще не видану частину арени, яку потім перезаписують. ASan побачив би це лише для вузла в самому кінці блоку арени.
-  - `env_std.cc` 324:12, 357:12: дескриптор 0 зайнятий stdin, тож `open` його не повертає.
+- `compaction.cc` 25:57, 28:55: при рівних ключах присвоюється те саме.
+- `merging_iterator.cc` 56:36: дочірній ітератор ніколи не порівнюється сам із собою.
+- `memtable.cc` 68:12, 75:14: `memcpy` нуля байтів.
+- `skiplist.h` 250:14: висота дорівнює поточній, цикл порожній.
+- `log_reader.cc` 31:22, `env_std.cc` 210:17: зайве читання нульової довжини одразу завершує цикл.
+- `env_std.cc` 146:11: після повного читання прапорця помилки немає.
+- `env_std.cc` 365:53: після помилки ітератор каталогу дорівнює кінцевому, тож цикл однаково завершується.
+- `crc32.cc` 37:12: останні 4 байти обробляє побайтовий цикл, CRC той самий.
+- `mem_env.cc` 24:14, 29:11: копіюється 0 байтів; 118:16: остання частина шляху порожня і пропускається.
+- `block.cc` 135:49: ключі блоку різні, тож знаходиться той самий запис; 216:26: рівність обробляє попередня умова.
+- `builder.cc` 89:13: перевіряються лише таблиці, у яких є хоча б один запис.
+- `db_impl.cc` 628:46: `force` важить, лише коли в L0 менше `level0_compaction_trigger` файлів, а без ручного запиту компакція тоді не запускається.
+- `db_iter.cc` 43:51: `target` дорівнює нижній межі, присвоюється те саме значення.
+- `version_set.cc` 23:48: кеш ємністю 0 нічого не зберігає, як і відсутній кеш.
+- `version_set.cc` 382:76: найменші ключі файлів L1 різні.
 
-**Лише на Windows (4).** Ці мутанти прибирають закриття файлу перед `RemoveFile`: `env.cc` 29:8, `builder.cc` 33:8, `version_set.cc` 49:12, 366:10. Відкритий файл не можна видалити лише на Windows. На Linux, де працює Mull, і в MemEnv поведінка та сама.
+**Зайве скидання (7).** `block.cc` 160:10, 173:10, 195:7: ключ і стан ітератора скидає також наступний крок. `table.cc` 256:16, 282:20: недійсний ітератор блоку назовні не видно; 279:36: `Fail(OK)` лишає той самий стан. `bloom_filter.cc` 108:9: зсуви ключів рахуються від поточного кінця буфера, тож лишаються правильними.
 
-**Прибрано спрощенням (1).** `version_set.cc` 207:15. Умову `current.empty() || current.back() != '\n'` замінено на `!current.ends_with('\n')`. Мутант, що вимикав перевірку на порожній рядок, «виживав» лише тому, що `back()` порожнього рядка (невизначена поведінка) повертав нульовий байт. Мутанти нового виразу вбивають тести `VersionSetTest` (перевірено вручну).
+**Ємність, момент звільнення, швидкість (8).** `dbformat.cc` 19:27, `bloom_filter.cc` 101:24: `reserve`. `db_impl.cc` 782:10, 787:15, `version_set.cc` 447:12, 502:20: `wal::Writer` або вже закритий файл звільняється пізніше. `lock_free_ptr.h` 108:17, 109:19: потоки починають пошук вільного слота з іншого списку; від цього залежить лише те, як часто вони зустрічаються.
 
-**Не вбивається без збою пристрою (1).** `env_std.cc` 106:7: вилучено `clearerr` після помилки читання у `StdRandomAccessFile`. Тоді прапорець помилки лишається, і наступне коротке читання з того самого файлу (кінець файлу) хибно дає `IOError`. Мутант не еквівалентний, але для перевірки потрібна тимчасова помилка читання, після якої той самий файл знову читається. Реальна ФС такої помилки на вимогу не дає: каталог, відкритий як файл, не читається жодного разу. Такий самий мутант у `StdSequentialFile` (`env_std.cc` 71:7) з'явився в повторному прогоні (нижче).
+**Той самий код помилки, інший текст (7).** `block.cc` 14:23, `table.cc` 22:17: ту саму довжину відхиляє наступна перевірка. `table.cc` 113:42, `format.cc` 72:23, 76:24: дані за межею відхиляє перевірка CRC блоку. `env_std.cc` 95:9, 105:9: замість власного повідомлення про каталог повертається помилка системи.
 
-**Повторний прогін.** Mull на коді з новими тестами лишив 111 мутантів, що вижили: 108 — ті, що лишилися з розібраних вище (40 артефактів, 63 еквівалентні, 4 лише для Windows, 1 без збою пристрою; у кількох файлах рядки зсунулися на 1–4), і ще 3, які в першому прогоні завершилися тайм-аутом і тому лічилися вбитими:
+**Недосяжне на практиці (8).** `block.cc` 15:16, 15:23: блок від 4 ГіБ. `skiplist.h` 184:34, 205:34, 224:34: висота списку від 15, тобто порядку 4¹⁴ записів; 251:40: лише висота 16. `skiplist.h` 164:21: `nullptr` пишеться за останню ланку вузла — у частину арени, яку ще не видано і яку наступний запис перезапише; вийти за межі блоку арени може лише вузол у самому його кінці. `env_std.cc` 418:9: інший процес мав би видалити файл бази між двома сусідніми викликами.
 
-- `mem_env.cc` 24:27: `offset >= 42` замість `offset >= file.data.size()`. Жоден тест не читав файл MemEnv далі 42-го байта. Вбиває новий `EnvContractTest.LongFileReadsBackFromEveryOffset`: файл на 1 000 байтів читається послідовно шматками і з довільних зміщень.
-- `db_impl.cc` 239:12: вилучено `mem->reset()` після flush під час відновлення. Тоді та сама MemTable отримує наступні записи, і кожен наступний запис знову скидає її всю, тож ті самі записи потрапляють у тисячі таблиць. Вміст бази лишався правильним, а тест перевіряв лише його. Тепер `EngineTest.RecoveryFlushesALargeLogIntoSeveralTables` вимагає, щоб компакція всіх таблиць після відновлення не відкинула жодного запису, тобто щоб кожен запис потрапив рівно в одну таблицю.
-- `env_std.cc` 71:7: вилучено `clearerr` після помилки читання у `StdSequentialFile`; не вбивається з тієї самої причини, що й 106:7.
+**Вбиває лише `lsm_syscall_tests` (2).** Mull запускає одну програму, `lsm_tests`, а перехоплення системних викликів живе в окремій. `env_std.cc` 211:56: після короткого читання `pread` просить забагато (`SyscallTest.ShortReadsAreContinued`). `env_std.cc` 260:11: `fsync` не викликається (`SyscallTest.EveryErrorIsReportedWithItsReason`). Обидві зміни перевірено вручну.
 
-Обидва нові тести вбивають свої мутанти в копії коду. В останньому прогоні Mull (9.5) `mem_env.cc` 24:27 вбито, а `db_impl.cc` 239:12 завершився тайм-аутом: з цим мутантом відновлення в тесті стає квадратичним за кількістю записів, і інструментована збірка не вкладається у 120 с (у копії коду тест падає на новій перевірці через 75 с). Лишається 109 мутантів, що вижили, і кожен описано в цьому розділі. Не еквівалентні з них лише два мутанти `clearerr` (`env_std.cc` 71:7 і 106:7) — це єдиний виняток у вимозі G-02.
+**Що знайшов цей розбір.** Мутанти, які змінювали поведінку, отримали тести:
+
+| Прогалина | Тест |
+|---|---|
+| новий `Seek` після пошкодженого ключа або запису блоку знову показував дані | `IteratorMalformedKeyTest.ScanStopsForGood`, `CraftedBlockTest.ErrorsAreSticky` |
+| файл, який не вдалося створити, міг лишитися в каталозі | `WriteStringToFileTest.FailedWriteLeavesNoFile`, `VersionSetTest.ManifestThatCannotBeWrittenIsRemoved`, `EngineTest.FailedLogCreationAtOpenLeavesNoFile`, `FailedLogCreationFailsOneWriteOnly` |
+| файл видаляють, не закривши: на Windows він лишається | правило Windows у `FaultInjectionEnv`: відкритий файл не видаляється і не перейменовується (дефект 26) |
+| два читачі на одному слоті `LockFreeSharedPtr` | `LockFreeSharedPtrTest.ReadersWithTheSameListOfSlots` |
+| `Seek` назад із кінця таблиці в той самий блок | `TableTest.SeekBackFromTheEnd` |
+| запис у таблицю після помилки | `TableTest.NothingIsAddedAfterAnError`, `EveryFailedWriteIsReported` |
+| запис MANIFEST з непорожнім ключем | `VersionSetTest.ManifestRecordThatIsNotAnEditIsCorruption` |
+| `Get` читає таблиці, які не можуть мати ключа | `VersionTest.GetReadsOnlyTablesThatCanHoldTheKey` |
+| друга фонова помилка замінює першу | `EngineHeldCompactionTest.LaterErrorsDoNotReplaceTheFirst` |
+| файл отримав дескриптор 0, бо стандартний ввід закрито | `StdEnvTest.DescriptorZeroIsLikeAnyOther` |
+
+**Mull 0.39.1.** Рецензент міряв цією версією, тож її запущено теж (clang 18, Ubuntu 24.04): 1 962 мутантів, вижило 134, **93.2 %**, кожен модуль вище свого порога. Вона додатково замінює виклики на ненульове значення і прибирає виклики методів. Мутанти, яких немає в списках вище:
+
+- *подвійна перевірка — той самий статус перевіряється ще раз далі:* `compaction.cc` 153:14, 163:11; `builder.cc` 118:12; `table_builder.cc` 92:7; `recovery.cc` 125:9; `log_reader.cc` 90:12;
+- *умова завжди істинна:* `recovery.cc` 125:19, `db_impl.cc` 606:9 — порожню MemTable рушій не скидає; `block.cc` 191:11;
+- *вбиває тест, якого немає в наборі модуля:* `db_impl.cc` 578:33, 713:39 (`EngineFaultTest`); `env_std.cc` 133:10, 255:12, 447:9 (`lsm_syscall_tests`);
+- *вбиває тест, який пропускається, коли його запускає root, як у цьому прогоні:* `env_std.cc` 374:9, 387:11, 438:12 (`StdEnvTest.RefusedRemoveAndRenameAreIOErrors`, `UnsearchableDirectoryIsIOErrorNotNotFound`);
+- *мутант читає значення, якого немає (невизначена поведінка), і воно випадково дає правильну гілку:* `env_std.cc` 92:7, 95:7, 105:7, 108:7, 352:12, 396:9, 399:9; `dbformat.cc` 26:8; `version_set.cc` 171:9, 176:7;
+- *швидкість:* `lock_free_ptr.h` 113:25 — усі потоки в одному списку; `block.cc` 163:39 — пошук починається з початку блоку;
+- *змінено копію шаблону, якої програма не викликає:* `lru_cache.h` 54:5;
+- *видалення відсутнього імені нічого не робить:* `mem_env.cc` 202:9.

@@ -141,24 +141,26 @@ struct SkipList<Key, Comparator>::Node {
     assert(n >= 0);
     next_[n].store(x, std::memory_order_release);
   }
-  Node* NoBarrierNext(int n) { return next_[n].load(std::memory_order_relaxed); }
+  Node* NoBarrierNext(int n) {
+    return next_[n].load(std::memory_order_relaxed);
+  }
   void NoBarrierSetNext(int n, Node* x) {
     next_[n].store(x, std::memory_order_relaxed);
   }
 
   // Variable length: the node is over-allocated so that next_ has `height`
-  // slots. next_[0] is the lowest level.
-  std::atomic<Node*> next_[1];
+  // slots, all nullptr at first. next_[0] is the lowest level.
+  std::atomic<Node*> next_[1] = {nullptr};
 };
 
 template <typename Key, class Comparator>
 typename SkipList<Key, Comparator>::Node* SkipList<Key, Comparator>::NewNode(
     const Key& key, int height) {
   char* const mem = arena_->AllocateAligned(
-      sizeof(Node) + sizeof(std::atomic<Node*>) * static_cast<size_t>(height - 1));
+      sizeof(Node) +
+      sizeof(std::atomic<Node*>) * static_cast<size_t>(height - 1));
   Node* node = new (mem) Node(key);
   // next_[0] is constructed by Node's constructor; construct the others.
-  // Insert() sets every link before the node is published.
   for (int i = 1; i < height; ++i) {
     new (&node->next_[i]) std::atomic<Node*>(nullptr);
   }
@@ -166,18 +168,13 @@ typename SkipList<Key, Comparator>::Node* SkipList<Key, Comparator>::NewNode(
 }
 
 template <typename Key, class Comparator>
-SkipList<Key, Comparator>::SkipList(Comparator cmp, Arena* arena,
-                                    uint64_t seed)
+SkipList<Key, Comparator>::SkipList(Comparator cmp, Arena* arena, uint64_t seed)
     : compare_(cmp),
       arena_(arena),
       head_(NewNode(Key(), kSkipListMaxHeight)),
       max_height_(1),
       size_(0),
-      rnd_(seed) {
-  for (int i = 0; i < kSkipListMaxHeight; ++i) {
-    head_->SetNext(i, nullptr);
-  }
-}
+      rnd_(seed) {}
 
 template <typename Key, class Comparator>
 typename SkipList<Key, Comparator>::Node*

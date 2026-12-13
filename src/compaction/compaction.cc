@@ -4,6 +4,7 @@
 
 #include "compaction/merging_iterator.h"
 #include "db/filename.h"
+#include "db/level_iterator.h"
 #include "sstable/table_builder.h"
 
 namespace lsm {
@@ -46,19 +47,13 @@ class CompactionIterator final : public Iterator {
                      CompactionStats* stats)
       : input_(std::move(input)), ucmp_(ucmp), stats_(stats) {}
 
-  bool Valid() const override { return status_.ok() && input_->Valid(); }
+  bool Valid() const override { return valid_; }
   void SeekToFirst() override {
-    if (!status_.ok()) {
-      return;
-    }
     has_prev_ = false;
     input_->SeekToFirst();
     FindNextKept();
   }
   void Seek(std::string_view target) override {
-    if (!status_.ok()) {
-      return;
-    }
     has_prev_ = false;
     input_->Seek(target);
     FindNextKept();
@@ -79,8 +74,13 @@ class CompactionIterator final : public Iterator {
   Status status() const override { return status_; }
 
  private:
-  // Advances input_ to the next entry to keep.
+  // Advances input_ to the next entry to keep. After an error there is none,
+  // wherever input_ stands (sticky errors, lsm/iterator.h).
   void FindNextKept() {
+    valid_ = false;
+    if (!status_.ok()) {
+      return;
+    }
     while (input_->Valid()) {
       ParsedInternalKey parsed;
       if (!ParseInternalKey(input_->key(), &parsed)) {
@@ -94,7 +94,8 @@ class CompactionIterator final : public Iterator {
         prev_user_key_.assign(parsed.user_key.data(), parsed.user_key.size());
         has_prev_ = true;
         if (parsed.type == kTypeValue) {
-          return;  // the newest version, and it is a value: keep it
+          valid_ = true;  // the newest version, and it is a value: keep it
+          return;
         }
         // The newest version is a tombstone: nothing older survives below
         // the last level, so the tombstone itself goes too.
@@ -102,14 +103,13 @@ class CompactionIterator final : public Iterator {
       ++stats_->entries_dropped;
       input_->Next();
     }
-    if (!input_->status().ok()) {
-      status_ = input_->status();
-    }
+    status_ = input_->status();
   }
 
   std::unique_ptr<Iterator> input_;
   const Comparator* const ucmp_;
   CompactionStats* const stats_;
+  bool valid_ = false;
   bool has_prev_ = false;
   std::string prev_user_key_;
   Status status_;
@@ -134,9 +134,8 @@ Status RunCompaction(Env& env, const std::string& dbname,
   for (const auto& f : inputs.level0) {
     children.push_back(f->table().NewIterator());
   }
-  for (const auto& f : inputs.level1) {
-    children.push_back(f->table().NewIterator());
-  }
+  children.push_back(
+      NewLevelIterator(&inputs.level1, table_options.comparator));
   auto iter = NewCompactionIterator(
       NewMergingIterator(table_options.comparator, std::move(children)), ucmp,
       &result->stats);

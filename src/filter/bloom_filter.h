@@ -29,8 +29,8 @@ class BloomFilterPolicy {
   static constexpr size_t kMinBits = 64;
   static constexpr uint32_t kBloomSeed = 0xbc9f1d34;
 
-  // A policy for bits_per_key >= 1; nullopt otherwise ("no filter" is a
-  // state of its own, not a policy with zero bits).
+  // A policy for 1 <= bits_per_key <= kMaxBloomBitsPerKey; nullopt otherwise
+  // ("no filter" is a state of its own, not a policy with zero bits).
   static std::optional<BloomFilterPolicy> Create(int bits_per_key);
 
   int bits_per_key() const { return bits_per_key_; }

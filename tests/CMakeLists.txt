@@ -16,6 +16,7 @@ include(GoogleTest)
 
 set(LSM_UNIT_TESTS
   util_test.cc
+  lock_free_ptr_test.cc
   env_test.cc
   arena_skiplist_test.cc
   memtable_test.cc
@@ -27,7 +28,13 @@ set(LSM_UNIT_TESTS
   builder_test.cc
   version_test.cc
   compaction_test.cc
+  iterator_test.cc
+  recovery_test.cc
+  file_cache_test.cc
   engine_test.cc
+  engine_files_test.cc
+  engine_fault_test.cc
+  engine_concurrency_test.cc
 )
 
 add_executable(lsm_tests ${LSM_UNIT_TESTS})
@@ -35,6 +42,16 @@ target_link_libraries(lsm_tests PRIVATE lsm_internal lsm_compile_options GTest::
 # PRE_TEST: list the tests when ctest runs, not as a post-build step, so the
 # build never executes (possibly sanitizer-instrumented) test binaries.
 gtest_discover_tests(lsm_tests DISCOVERY_TIMEOUT 60 DISCOVERY_MODE PRE_TEST)
+
+# The real file system while system calls fail. Its own program: it defines the
+# functions of the C library that wrap them.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(lsm_syscall_tests syscall_test.cc)
+  target_link_libraries(lsm_syscall_tests PRIVATE
+    lsm_internal lsm_compile_options GTest::gtest_main ${CMAKE_DL_LIBS})
+  gtest_discover_tests(lsm_syscall_tests DISCOVERY_TIMEOUT 60
+                       DISCOVERY_MODE PRE_TEST)
+endif()
 
 if(LSM_WITH_RAPIDCHECK)
   FetchContent_Declare(rapidcheck
@@ -45,9 +62,20 @@ if(LSM_WITH_RAPIDCHECK)
   set(RC_ENABLE_EXAMPLES OFF CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(rapidcheck)
 
-  add_executable(lsm_property_tests property_test.cc)
+  add_executable(lsm_property_tests property_test.cc engine_property_test.cc)
   target_link_libraries(lsm_property_tests PRIVATE
     lsm_internal lsm_compile_options rapidcheck rapidcheck_gtest GTest::gtest_main)
   gtest_discover_tests(lsm_property_tests DISCOVERY_TIMEOUT 60
+                       DISCOVERY_MODE PRE_TEST)
+endif()
+
+if(LSM_WITH_ROCKSDB)
+  find_path(ROCKSDB_INCLUDE_DIR rocksdb/db.h REQUIRED)
+  find_library(ROCKSDB_LIBRARY rocksdb REQUIRED)
+  add_executable(lsm_rocksdb_tests rocksdb_test.cc)
+  target_include_directories(lsm_rocksdb_tests SYSTEM PRIVATE ${ROCKSDB_INCLUDE_DIR})
+  target_link_libraries(lsm_rocksdb_tests PRIVATE
+    lsm_internal lsm_compile_options ${ROCKSDB_LIBRARY} GTest::gtest_main)
+  gtest_discover_tests(lsm_rocksdb_tests DISCOVERY_TIMEOUT 60
                        DISCOVERY_MODE PRE_TEST)
 endif()

@@ -2,21 +2,27 @@
 // implementations: the real file system and the in-memory one; then what
 // only the real file system shows.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
 #include <gtest/gtest.h>
 
+#include "fault_env.h"
 #include "lsm/env.h"
 #include "test_util.h"
 
@@ -54,6 +60,213 @@ class EnvContractTest : public ::testing::TestWithParam<bool> {
   Env* env_ = nullptr;
   std::string dir_;
 };
+
+// ------------------------------------------------- the table of lsm/env.h
+
+constexpr StatusCode kOk = StatusCode::kOk;
+constexpr StatusCode kIOError = StatusCode::kIOError;
+constexpr StatusCode kNotFound = StatusCode::kNotFound;
+
+struct PathOfAKind {
+  const char* kind;
+  const char* path;
+};
+// Relative to a directory that holds the file "f" and the directory "d".
+constexpr PathOfAKind kPathKinds[] = {{"file", "f"},
+                                      {"directory", "d"},
+                                      {"new name", "new"},
+                                      {"missing parent", "no/x"},
+                                      {"file as parent", "f/x"}};
+
+struct ContractRow {
+  const char* call;
+  std::function<Status(Env*, const std::string& path)> run;
+  StatusCode expected[std::size(kPathKinds)];
+};
+
+const std::vector<ContractRow>& ContractTable() {
+  static const std::vector<ContractRow> rows = {
+      {"NewSequentialFile",
+       [](Env* env, const std::string& path) {
+         std::unique_ptr<SequentialFile> file;
+         Status s = env->NewSequentialFile(path, &file);
+         EXPECT_EQ(file != nullptr, s.ok());
+         return s;
+       },
+       {kOk, kIOError, kNotFound, kNotFound, kNotFound}},
+      {"NewRandomAccessFile",
+       [](Env* env, const std::string& path) {
+         std::unique_ptr<RandomAccessFile> file;
+         Status s = env->NewRandomAccessFile(path, &file);
+         EXPECT_EQ(file != nullptr, s.ok());
+         return s;
+       },
+       {kOk, kIOError, kNotFound, kNotFound, kNotFound}},
+      {"NewWritableFile",
+       [](Env* env, const std::string& path) {
+         std::unique_ptr<WritableFile> file;
+         Status s = env->NewWritableFile(path, &file);
+         EXPECT_EQ(file != nullptr, s.ok());
+         return s;
+       },
+       {kOk, kIOError, kOk, kNotFound, kNotFound}},
+      {"NewAppendableFile",
+       [](Env* env, const std::string& path) {
+         std::unique_ptr<WritableFile> file;
+         Status s = env->NewAppendableFile(path, &file);
+         EXPECT_EQ(file != nullptr, s.ok());
+         return s;
+       },
+       {kOk, kIOError, kOk, kNotFound, kNotFound}},
+      {"FileExists",
+       [](Env* env, const std::string& path) {
+         return env->FileExists(path) ? Status::OK() : Status::NotFound();
+       },
+       {kOk, kOk, kNotFound, kNotFound, kNotFound}},
+      {"GetFileSize",
+       [](Env* env, const std::string& path) {
+         uint64_t size = 99;
+         Status s = env->GetFileSize(path, &size);
+         EXPECT_EQ(size, s.ok() ? 4u : 0u);
+         return s;
+       },
+       {kOk, kIOError, kNotFound, kNotFound, kNotFound}},
+      {"GetChildren",
+       [](Env* env, const std::string& path) {
+         std::vector<std::string> names = {"stale"};
+         Status s = env->GetChildren(path, &names);
+         EXPECT_TRUE(names.empty());
+         return s;
+       },
+       {kIOError, kOk, kNotFound, kNotFound, kNotFound}},
+      {"RemoveFile",
+       [](Env* env, const std::string& path) { return env->RemoveFile(path); },
+       {kOk, kIOError, kNotFound, kNotFound, kNotFound}},
+      {"RenameFile, source",
+       [](Env* env, const std::string& path) {
+         return env->RenameFile(path, DirName(path) + "/target");
+       },
+       {kOk, kIOError, kNotFound, kNotFound, kNotFound}},
+      {"RenameFile, target",
+       [](Env* env, const std::string& path) {
+         const std::string source = path.substr(0, path.rfind("/w/") + 3) + "g";
+         return env->RenameFile(source, path);
+       },
+       {kOk, kIOError, kOk, kNotFound, kNotFound}},
+      {"CreateDir",
+       [](Env* env, const std::string& path) { return env->CreateDir(path); },
+       {kIOError, kOk, kOk, kOk, kIOError}},
+      {"SyncDir",
+       [](Env* env, const std::string& path) { return env->SyncDir(path); },
+       {kIOError, kOk, kNotFound, kNotFound, kNotFound}},
+      {"LockFile",
+       [](Env* env, const std::string& path) {
+         std::unique_ptr<FileLock> lock;
+         Status s = env->LockFile(path, &lock);
+         EXPECT_EQ(lock != nullptr, s.ok());
+         return s;
+       },
+       {kOk, kIOError, kOk, kNotFound, kNotFound}},
+  };
+  return rows;
+}
+
+// Each cell runs in a directory of its own: w/ with the files f and g and the
+// directory d. A call that fails must also leave the directory as it was.
+TEST_P(EnvContractTest, EveryCallOnEveryKindOfPath) {
+  int cell = 0;
+  for (const ContractRow& row : ContractTable()) {
+    for (size_t k = 0; k < std::size(kPathKinds); ++k) {
+      SCOPED_TRACE(std::string(row.call) + ", " + kPathKinds[k].kind);
+      const std::string dir = Path(std::to_string(cell++)) + "/w";
+      ASSERT_OK(env_->CreateDir(dir + "/d"));
+      ASSERT_OK(WriteStringToFile(env_, "file", dir + "/f"));
+      ASSERT_OK(WriteStringToFile(env_, "other", dir + "/g"));
+      const Status s = row.run(env_, dir + "/" + kPathKinds[k].path);
+      EXPECT_EQ(s.code(), row.expected[k]) << s;
+      if (!s.ok()) {
+        EXPECT_EQ(test::ListDir(env_, dir),
+                  (std::vector<std::string>{"d", "f", "g"}));
+        std::string contents;
+        EXPECT_OK(ReadFileToString(env_, dir + "/f", &contents));
+        EXPECT_EQ(contents, "file");
+      }
+    }
+  }
+}
+
+// One entry has many spellings of its path.
+TEST_P(EnvContractTest, ExtraSlashesAndDotsNameTheSameEntry) {
+  ASSERT_OK(env_->CreateDir(dir_ + "//x/./y/"));
+  EXPECT_EQ(test::ListDir(env_, Path("x")), std::vector<std::string>{"y"});
+  ASSERT_OK(WriteStringToFile(env_, "v", Path("x/y/f")));
+  std::string contents;
+  ASSERT_OK(ReadFileToString(env_, Path("x//y/./f"), &contents));
+  EXPECT_EQ(contents, "v");
+  EXPECT_EQ(test::ListDir(env_, Path("x/y/")), std::vector<std::string>{"f"});
+  EXPECT_OK(env_->SyncDir(Path("x/y/")));
+  std::unique_ptr<FileLock> lock;
+  std::unique_ptr<FileLock> second;
+  ASSERT_OK(env_->LockFile(Path("x/y/LOCK"), &lock));
+  EXPECT_IO_ERROR(env_->LockFile(Path("x//y/LOCK"), &second));
+}
+
+// Names are UTF-8 on every system, also where the native encoding is another.
+TEST_P(EnvContractTest, NamesOutsideAsciiSurvive) {
+  const std::string dir = "\xd0\xb1\xd0\xb0\xd0\xb7\xd0\xb0";  // Cyrillic
+  const std::string file = "\xe2\x82\xac.log";                 // the euro sign
+  ASSERT_OK(env_->CreateDir(Path(dir)));
+  ASSERT_OK(WriteStringToFile(env_, "v", Path(dir) + "/" + file));
+  EXPECT_EQ(test::ListDir(env_, dir_), std::vector<std::string>{dir});
+  EXPECT_EQ(test::ListDir(env_, Path(dir)), std::vector<std::string>{file});
+  ASSERT_OK(env_->RenameFile(Path(dir) + "/" + file, Path(file)));
+  std::string contents;
+  ASSERT_OK(ReadFileToString(env_, Path(file), &contents));
+  EXPECT_EQ(contents, "v");
+  std::unique_ptr<FileLock> lock;
+  EXPECT_OK(env_->LockFile(Path(dir) + "/" + dir, &lock));
+}
+
+TEST_P(EnvContractTest, RenameOntoItselfKeepsTheFile) {
+  ASSERT_OK(WriteStringToFile(env_, "v", Path("f")));
+  ASSERT_OK(env_->RenameFile(Path("f"), Path("f")));
+  std::string contents;
+  ASSERT_OK(ReadFileToString(env_, Path("f"), &contents));
+  EXPECT_EQ(contents, "v");
+}
+
+// Readers of one RandomAccessFile do not disturb each other.
+TEST_P(EnvContractTest, ConcurrentReadsOfOneFileSeeTheirOwnOffsets) {
+  std::string data;
+  for (uint32_t i = 0; i < 20000; ++i) {
+    data.append(reinterpret_cast<const char*>(&i), sizeof(i));
+  }
+  ASSERT_OK(WriteStringToFile(env_, data, Path("f")));
+  std::unique_ptr<RandomAccessFile> file;
+  ASSERT_OK(env_->NewRandomAccessFile(Path("f"), &file));
+  std::atomic<int> wrong{0};
+  std::vector<std::thread> threads;
+  for (uint32_t t = 0; t < 4; ++t) {
+    threads.emplace_back([&, t] {
+      Random rnd(t + 1);
+      char scratch[256];
+      for (int i = 0; i < 2000; ++i) {
+        const size_t offset = rnd.Uniform(static_cast<uint32_t>(data.size()));
+        std::string_view result;
+        const Status s = file->Read(offset, sizeof(scratch), &result, scratch);
+        if (!s.ok() || result != data.substr(offset, sizeof(scratch))) {
+          ++wrong;
+        }
+      }
+    });
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+  EXPECT_EQ(wrong, 0);
+}
+
+// ------------------------------------------------------ files and contents
 
 TEST_P(EnvContractTest, WrittenBytesReadBackSequentially) {
   const std::string fname = Path("data.bin");
@@ -174,69 +387,22 @@ TEST_P(EnvContractTest, FailedOpenOrLockLeavesNoObject) {
   ASSERT_OK(WriteStringToFile(env_, "x", Path("f")));
   std::unique_ptr<SequentialFile> seq;
   ASSERT_OK(env_->NewSequentialFile(Path("f"), &seq));
-  EXPECT_TRUE(env_->NewSequentialFile(Path("missing"), &seq).is_not_found());
+  EXPECT_NOT_FOUND(env_->NewSequentialFile(Path("missing"), &seq));
   EXPECT_EQ(seq, nullptr);
   std::unique_ptr<RandomAccessFile> r;
   ASSERT_OK(env_->NewRandomAccessFile(Path("f"), &r));
-  EXPECT_TRUE(env_->NewRandomAccessFile(Path("missing"), &r).is_not_found());
+  EXPECT_NOT_FOUND(env_->NewRandomAccessFile(Path("missing"), &r));
   EXPECT_EQ(r, nullptr);
   std::unique_ptr<WritableFile> w;
   ASSERT_OK(env_->NewWritableFile(Path("g"), &w));
-  EXPECT_TRUE(env_->NewWritableFile(Path("nodir/g"), &w).is_not_found());
+  EXPECT_NOT_FOUND(env_->NewWritableFile(Path("nodir/g"), &w));
   EXPECT_EQ(w, nullptr);
   std::unique_ptr<FileLock> held;
   std::unique_ptr<FileLock> lock;
   ASSERT_OK(env_->LockFile(Path("LOCK"), &held));
   ASSERT_OK(env_->LockFile(Path("LOCK2"), &lock));
-  EXPECT_TRUE(env_->LockFile(Path("LOCK"), &lock).is_io_error());
+  EXPECT_IO_ERROR(env_->LockFile(Path("LOCK"), &lock));
   EXPECT_EQ(lock, nullptr);
-}
-
-// Reading a directory as a file fails, at the open or at the first read.
-TEST_P(EnvContractTest, DirectoryIsNotReadableAsAFile) {
-  char scratch[16];
-  std::string_view result;
-  std::unique_ptr<SequentialFile> seq;
-  Status s = env_->NewSequentialFile(dir_, &seq);
-  if (s.ok()) {
-    s = seq->Read(sizeof(scratch), &result, scratch);
-  }
-  EXPECT_FALSE(s.ok());
-  std::unique_ptr<RandomAccessFile> r;
-  s = env_->NewRandomAccessFile(dir_, &r);
-  if (s.ok()) {
-    s = r->Read(0, sizeof(scratch), &result, scratch);
-  }
-  EXPECT_FALSE(s.ok());
-}
-
-TEST_P(EnvContractTest, MissingFileIsNotFoundForEveryOperation) {
-  const std::string missing = Path("missing");
-  std::unique_ptr<SequentialFile> seq;
-  EXPECT_TRUE(env_->NewSequentialFile(missing, &seq).is_not_found());
-  std::unique_ptr<RandomAccessFile> r;
-  EXPECT_TRUE(env_->NewRandomAccessFile(missing, &r).is_not_found());
-  uint64_t size = 0;
-  EXPECT_TRUE(env_->GetFileSize(missing, &size).is_not_found());
-  EXPECT_TRUE(env_->RemoveFile(missing).is_not_found());
-  EXPECT_TRUE(env_->RenameFile(missing, Path("x")).is_not_found());
-  EXPECT_FALSE(env_->FileExists(missing));
-}
-
-TEST_P(EnvContractTest, MissingDirectoryIsNotFound) {
-  const std::string missing_dir = Path("no/such/dir");
-  std::vector<std::string> children;
-  EXPECT_TRUE(env_->GetChildren(missing_dir, &children).is_not_found());
-  EXPECT_TRUE(env_->SyncDir(missing_dir).is_not_found());
-  std::unique_ptr<FileLock> lock;
-  EXPECT_TRUE(env_->LockFile(missing_dir + "/LOCK", &lock).is_not_found());
-}
-
-TEST_P(EnvContractTest, FilesAreCreatedOnlyInExistingDirectories) {
-  std::unique_ptr<WritableFile> w;
-  EXPECT_TRUE(env_->NewWritableFile(Path("nodir/f"), &w).is_not_found());
-  EXPECT_TRUE(env_->NewAppendableFile(Path("nodir/f"), &w).is_not_found());
-  EXPECT_FALSE(env_->FileExists(Path("nodir")));
 }
 
 TEST_P(EnvContractTest, CreateDirMakesParentsAndAcceptsExisting) {
@@ -247,22 +413,18 @@ TEST_P(EnvContractTest, CreateDirMakesParentsAndAcceptsExisting) {
   EXPECT_TRUE(env_->FileExists(nested + "/f"));
 }
 
+// Also when the file is not the direct parent.
 TEST_P(EnvContractTest, CreateDirUnderAFileFailsAndCreatesNothing) {
   ASSERT_OK(WriteStringToFile(env_, "x", Path("f")));
-  EXPECT_FALSE(env_->CreateDir(Path("f/sub")).ok());
+  EXPECT_IO_ERROR(env_->CreateDir(Path("f/sub/deeper")));
   EXPECT_FALSE(env_->FileExists(Path("f/sub")));
-}
-
-TEST_P(EnvContractTest, RemoveFileOnDirectoryIsIOError) {
-  ASSERT_OK(env_->CreateDir(Path("sub")));
-  EXPECT_TRUE(env_->RemoveFile(Path("sub")).is_io_error());
 }
 
 TEST_P(EnvContractTest, RemoveFileDeletesTheName) {
   ASSERT_OK(WriteStringToFile(env_, "1", Path("gone")));
   ASSERT_OK(env_->RemoveFile(Path("gone")));
   EXPECT_FALSE(env_->FileExists(Path("gone")));
-  EXPECT_TRUE(env_->RemoveFile(Path("gone")).is_not_found());
+  EXPECT_NOT_FOUND(env_->RemoveFile(Path("gone")));
 }
 
 TEST_P(EnvContractTest, RenameMovesTheFile) {
@@ -284,27 +446,14 @@ TEST_P(EnvContractTest, RenameReplacesAnExistingTarget) {
   EXPECT_EQ(test::ListDir(env_, dir_), std::vector<std::string>{"dst"});
 }
 
-TEST_P(EnvContractTest, RenameIntoAMissingDirectoryIsNotFound) {
-  ASSERT_OK(WriteStringToFile(env_, "payload", Path("a")));
-  EXPECT_TRUE(env_->RenameFile(Path("a"), Path("nodir/a")).is_not_found());
-  EXPECT_TRUE(env_->FileExists(Path("a")));
-}
-
-TEST_P(EnvContractTest, RenameOntoADirectoryIsIOError) {
-  ASSERT_OK(WriteStringToFile(env_, "payload", Path("a")));
-  ASSERT_OK(env_->CreateDir(Path("sub")));
-  EXPECT_TRUE(env_->RenameFile(Path("a"), Path("sub")).is_io_error());
-  EXPECT_TRUE(env_->FileExists(Path("a")));
-}
-
 TEST_P(EnvContractTest, WritesAfterCloseAreIOErrors) {
   std::unique_ptr<WritableFile> w;
   ASSERT_OK(env_->NewWritableFile(Path("closed"), &w));
   ASSERT_OK(w->Append("x"));
   ASSERT_OK(w->Close());
-  EXPECT_TRUE(w->Append("y").is_io_error());
-  EXPECT_TRUE(w->Flush().is_io_error());
-  EXPECT_TRUE(w->Sync().is_io_error());
+  EXPECT_IO_ERROR(w->Append("y"));
+  EXPECT_IO_ERROR(w->Flush());
+  EXPECT_IO_ERROR(w->Sync());
   EXPECT_OK(w->Close());  // idempotent
   std::string contents;
   ASSERT_OK(ReadFileToString(env_, Path("closed"), &contents));
@@ -320,7 +469,7 @@ TEST_P(EnvContractTest, SecondLockOnSameFileFails) {
   std::unique_ptr<FileLock> first;
   ASSERT_OK(env_->LockFile(Path("LOCK"), &first));
   std::unique_ptr<FileLock> second;
-  EXPECT_TRUE(env_->LockFile(Path("LOCK"), &second).is_io_error());
+  EXPECT_IO_ERROR(env_->LockFile(Path("LOCK"), &second));
   EXPECT_EQ(second, nullptr);
 }
 
@@ -334,9 +483,18 @@ TEST_P(EnvContractTest, ReleasedLockCanBeTakenAgain) {
 // A lock that could not be taken is not held either.
 TEST_P(EnvContractTest, FailedLockCanBeRetried) {
   std::unique_ptr<FileLock> lock;
-  EXPECT_TRUE(env_->LockFile(Path("sub/LOCK"), &lock).is_not_found());
+  EXPECT_NOT_FOUND(env_->LockFile(Path("sub/LOCK"), &lock));
   ASSERT_OK(env_->CreateDir(Path("sub")));
   EXPECT_OK(env_->LockFile(Path("sub/LOCK"), &lock));
+}
+
+TEST_P(EnvContractTest, LockCreatesAnEmptyFile) {
+  std::unique_ptr<FileLock> lock;
+  ASSERT_OK(env_->LockFile(Path("LOCK"), &lock));
+  lock.reset();
+  uint64_t size = 1;
+  EXPECT_OK(env_->GetFileSize(Path("LOCK"), &size));
+  EXPECT_EQ(size, 0u);
 }
 
 TEST_P(EnvContractTest, LockKeepsTheFileContents) {
@@ -349,8 +507,15 @@ TEST_P(EnvContractTest, LockKeepsTheFileContents) {
   EXPECT_EQ(data, "contents");
 }
 
-TEST_P(EnvContractTest, EmptyDirectoryNameIsTheCurrentDirectory) {
+TEST_P(EnvContractTest, EmptyNameIsTheCurrentDirectory) {
+  std::vector<std::string> names;
+  EXPECT_OK(env_->GetChildren("", &names));
   EXPECT_OK(env_->SyncDir(""));
+  EXPECT_OK(env_->CreateDir(""));
+  EXPECT_TRUE(env_->FileExists(""));
+  EXPECT_IO_ERROR(env_->RemoveFile(""));
+  std::unique_ptr<WritableFile> w;
+  EXPECT_IO_ERROR(env_->NewWritableFile("", &w));
 }
 
 INSTANTIATE_TEST_SUITE_P(BothEnvs, EnvContractTest,
@@ -363,7 +528,8 @@ INSTANTIATE_TEST_SUITE_P(BothEnvs, EnvContractTest,
 class StdEnvTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto stamp =
+        std::chrono::steady_clock::now().time_since_epoch().count();
     dir_ = std::filesystem::temp_directory_path() /
            ("lsm_stdenv_test_" + std::to_string(stamp));
     std::filesystem::create_directories(dir_);
@@ -389,7 +555,123 @@ TEST_F(StdEnvTest, RelativeNamesAreInTheWorkingDirectory) {
   EXPECT_TRUE(moved);
 }
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+TEST_F(StdEnvTest, NameThatIsNotUtf8IsIOError) {
+  const std::string bad = dir_.string() + "/\xff\xfe";
+  EXPECT_IO_ERROR(WriteStringToFile(env_, "x", bad));
+  EXPECT_IO_ERROR(env_->CreateDir(bad));
+  EXPECT_FALSE(env_->FileExists(bad));
+}
+#else
+TEST_F(StdEnvTest, MaxOpenFilesIsTheLimitOfTheProcess) {
+  rlimit saved{};
+  ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &saved), 0);
+  const rlimit low{100, saved.rlim_max};
+  ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &low), 0);
+  const size_t limit = env_->MaxOpenFiles();
+  ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &saved), 0);
+  EXPECT_EQ(limit, 100u);
+}
+
+#if defined(__linux__)
+// Descriptors that a program started with exec would inherit.
+size_t InheritedDescriptors() {
+  size_t n = 0;
+  for (const auto& entry :
+       std::filesystem::directory_iterator("/proc/self/fd")) {
+    const int flags =
+        ::fcntl(std::stoi(entry.path().filename().string()), F_GETFD);
+    n += flags >= 0 && (flags & FD_CLOEXEC) == 0 ? 1 : 0;
+  }
+  return n;
+}
+
+// The memory of a process is a file whose first page cannot be read.
+TEST_F(StdEnvTest, FailedReadIsNotTheEndOfTheFile) {
+  char scratch[16];
+  std::string_view result;
+  std::unique_ptr<SequentialFile> sequential;
+  ASSERT_OK(env_->NewSequentialFile("/proc/self/mem", &sequential));
+  EXPECT_IO_ERROR(sequential->Read(sizeof(scratch), &result, scratch));
+  std::unique_ptr<RandomAccessFile> random;
+  ASSERT_OK(env_->NewRandomAccessFile("/proc/self/mem", &random));
+  EXPECT_IO_ERROR(random->Read(0, sizeof(scratch), &result, scratch));
+  EXPECT_EQ(result, "");
+}
+
+// Makes the reads of a pipe that this process has open under this name fail
+// while the pipe is empty.
+void MakeReadsFailWhenEmpty(const std::string& pipe) {
+  for (const auto& entry :
+       std::filesystem::directory_iterator("/proc/self/fd")) {
+    std::error_code ec;
+    if (std::filesystem::read_symlink(entry.path(), ec) == pipe) {
+      const int fd = std::stoi(entry.path().filename().string());
+      ASSERT_EQ(::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK), 0);
+    }
+  }
+}
+
+// An error is reported once: the read after it is judged by what it returns.
+TEST_F(StdEnvTest, ReadAfterAFailedReadIsNotAnError) {
+  const std::string pipe = (std::filesystem::canonical(dir_) / "pipe").string();
+  ASSERT_EQ(::mkfifo(pipe.c_str(), 0600), 0);
+  const int writer = ::open(pipe.c_str(), O_RDWR | O_CLOEXEC);
+  ASSERT_GE(writer, 0);
+  std::unique_ptr<SequentialFile> file;
+  ASSERT_OK(env_->NewSequentialFile(pipe, &file));
+  MakeReadsFailWhenEmpty(pipe);
+  char scratch[16];
+  std::string_view result;
+  EXPECT_IO_ERROR(file->Read(sizeof(scratch), &result, scratch));
+  ASSERT_EQ(::write(writer, "abc", 3), 3);
+  ::close(writer);
+  EXPECT_OK(file->Read(sizeof(scratch), &result, scratch));
+  EXPECT_EQ(result, "abc");
+}
+
+// A child process that outlives the engine must not keep its LOCK file locked,
+// nor its other files open.
+TEST_F(StdEnvTest, ChildProcessesInheritNoFile) {
+  const size_t before = InheritedDescriptors();
+  const std::string fname = (dir_ / "f").string();
+  std::unique_ptr<WritableFile> w;
+  ASSERT_OK(env_->NewWritableFile(fname, &w));
+  std::unique_ptr<WritableFile> a;
+  ASSERT_OK(env_->NewAppendableFile(fname, &a));
+  std::unique_ptr<SequentialFile> seq;
+  ASSERT_OK(env_->NewSequentialFile(fname, &seq));
+  std::unique_ptr<RandomAccessFile> r;
+  ASSERT_OK(env_->NewRandomAccessFile(fname, &r));
+  std::unique_ptr<FileLock> lock;
+  ASSERT_OK(env_->LockFile((dir_ / "LOCK").string(), &lock));
+  EXPECT_EQ(InheritedDescriptors(), before);
+}
+#endif
+
+// Where a directory cannot be searched, nobody knows what a path in it names:
+// that is an IOError, and not "nothing has this name".
+TEST_F(StdEnvTest, UnsearchableDirectoryIsIOErrorNotNotFound) {
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "root ignores directory permissions";
+  }
+  const std::string fname = (dir_ / "f").string();
+  ASSERT_OK(WriteStringToFile(env_, "x", fname));
+  namespace fs = std::filesystem;
+  fs::permissions(dir_, fs::perms::none);
+  std::unique_ptr<SequentialFile> seq;
+  const Status open = env_->NewSequentialFile(fname, &seq);
+  const Status remove = env_->RemoveFile(fname);
+  const Status sync = env_->SyncDir(dir_.string());
+  std::vector<std::string> names;
+  const Status list = env_->GetChildren(dir_.string(), &names);
+  fs::permissions(dir_, fs::perms::owner_all);
+  EXPECT_IO_ERROR(open);
+  EXPECT_IO_ERROR(remove);
+  EXPECT_IO_ERROR(sync);
+  EXPECT_IO_ERROR(list);
+}
+
 size_t OpenDescriptors() {
 #if defined(__linux__)
   return static_cast<size_t>(
@@ -410,16 +692,68 @@ TEST_F(StdEnvTest, LockHeldElsewhereFailsUntilReleased) {
   ASSERT_EQ(::flock(fd, LOCK_EX | LOCK_NB), 0);
   std::unique_ptr<FileLock> lock;
   const size_t fds = OpenDescriptors();
-  EXPECT_TRUE(env_->LockFile(fname, &lock).is_io_error());
+  EXPECT_IO_ERROR(env_->LockFile(fname, &lock));
   EXPECT_EQ(OpenDescriptors(), fds);
   ::flock(fd, LOCK_UN);
   ::close(fd);
   EXPECT_OK(env_->LockFile(fname, &lock));
 }
 
-// A remove the file system refuses (here: in a read-only directory) is an
+// Each SyncDir opens the directory: an engine calls it for every new file.
+TEST_F(StdEnvTest, SyncDirLeavesNoDescriptorOpen) {
+  const size_t before = OpenDescriptors();
+  EXPECT_OK(env_->SyncDir(dir_.string()));
+  EXPECT_EQ(OpenDescriptors(), before);
+}
+
+// Closes the standard input, as a service may do, until the end of the scope.
+class NoStandardInput {
+ public:
+  NoStandardInput() : saved_(::fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3)) {
+    ::close(STDIN_FILENO);
+  }
+  ~NoStandardInput() {
+    ::dup2(saved_, STDIN_FILENO);
+    ::close(saved_);
+  }
+  NoStandardInput(const NoStandardInput&) = delete;
+  NoStandardInput& operator=(const NoStandardInput&) = delete;
+
+ private:
+  const int saved_;
+};
+
+// Then the next file that the process opens has the descriptor 0.
+TEST_F(StdEnvTest, DescriptorZeroIsLikeAnyOther) {
+  const std::string fname = (dir_ / "f").string();
+  ASSERT_OK(WriteStringToFile(env_, "contents", fname));
+  auto zero_is_open = [] { return ::fcntl(STDIN_FILENO, F_GETFD) != -1; };
+  const NoStandardInput closed;
+  ASSERT_FALSE(zero_is_open());
+
+  std::unique_ptr<RandomAccessFile> file;
+  ASSERT_OK(env_->NewRandomAccessFile(fname, &file));
+  EXPECT_TRUE(zero_is_open());
+  char scratch[8];
+  std::string_view result;
+  EXPECT_OK(file->Read(0, 8, &result, scratch));
+  EXPECT_EQ(result, "contents");
+  file.reset();
+  EXPECT_FALSE(zero_is_open());
+
+  EXPECT_OK(env_->SyncDir(dir_.string()));
+  EXPECT_FALSE(zero_is_open());
+
+  std::unique_ptr<FileLock> lock;
+  EXPECT_OK(env_->LockFile((dir_ / "LOCK").string(), &lock));
+  EXPECT_TRUE(zero_is_open());
+  lock.reset();
+  EXPECT_FALSE(zero_is_open());
+}
+
+// A change that the file system refuses (here: in a read-only directory) is an
 // IOError, not NotFound.
-TEST_F(StdEnvTest, RefusedRemoveIsIOError) {
+TEST_F(StdEnvTest, RefusedRemoveAndRenameAreIOErrors) {
   if (::geteuid() == 0) {
     GTEST_SKIP() << "root ignores directory permissions";
   }
@@ -427,12 +761,18 @@ TEST_F(StdEnvTest, RefusedRemoveIsIOError) {
   ASSERT_OK(WriteStringToFile(env_, "x", fname));
   namespace fs = std::filesystem;
   fs::permissions(dir_, fs::perms::owner_read | fs::perms::owner_exec);
-  const Status s = env_->RemoveFile(fname);
+  const Status remove = env_->RemoveFile(fname);
+  const Status rename = env_->RenameFile(fname, fname + "2");
   fs::permissions(dir_, fs::perms::owner_all);
-  EXPECT_TRUE(s.is_io_error()) << s.to_string();
+  EXPECT_IO_ERROR(remove);
+  EXPECT_IO_ERROR(rename);
   EXPECT_TRUE(env_->FileExists(fname));
 }
 #endif
+
+TEST(MemEnvTest, OpenFilesHaveNoLimit) {
+  EXPECT_EQ(NewMemEnv()->MaxOpenFiles(), SIZE_MAX);
+}
 
 TEST(MemEnvTest, RemovedFileStaysReadableThroughOpenHandle) {
   auto env = NewMemEnv();
@@ -446,10 +786,43 @@ TEST(MemEnvTest, RemovedFileStaysReadableThroughOpenHandle) {
   EXPECT_EQ(result, "payload");
 }
 
-TEST(DirNameTest, ReturnsTheDirectoryPart) {
+TEST(WriteStringToFileTest, FailedWriteLeavesNoFile) {
+  auto base = NewMemEnv();
+  test::FaultInjectionEnv env(base.get());
+  uint64_t k = 1;
+  for (;; ++k) {
+    ASSERT_LT(k, 20u);
+    env.FailNthCall(k);
+    const Status s = WriteStringToFile(&env, "contents", "/f", /*sync=*/true);
+    if (!env.fault_injected()) {
+      ASSERT_OK(s);
+      break;
+    }
+    EXPECT_IO_ERROR(s);
+    EXPECT_FALSE(base->FileExists("/f")) << "call " << k;
+  }
+  EXPECT_GE(k, 5u);  // open, append, sync, close
+  std::string contents;
+  ASSERT_OK(ReadFileToString(base.get(), "/f", &contents));
+  EXPECT_EQ(contents, "contents");
+}
+
+TEST(DirNameTest, ReturnsTheDirectoryThatHoldsTheEntry) {
   EXPECT_EQ(DirName("db/000001.log"), "db");
   EXPECT_EQ(DirName("/a/b/c"), "/a/b");
+  EXPECT_EQ(DirName("a/b/"), "a");
+  EXPECT_EQ(DirName("a//b//"), "a");
   EXPECT_EQ(DirName("plain"), "");
+  EXPECT_EQ(DirName("plain/"), "");
+  EXPECT_EQ(DirName("/plain"), "/");
+  EXPECT_EQ(DirName("//plain"), "/");
+  EXPECT_EQ(DirName("/"), "/");
+  EXPECT_EQ(DirName(""), "");
+#if defined(_WIN32)
+  EXPECT_EQ(DirName("a\\b\\c"), "a\\b");
+#else
+  EXPECT_EQ(DirName("dir/a\\b"), "dir");  // a backslash is part of the name
+#endif
 }
 
 }  // namespace

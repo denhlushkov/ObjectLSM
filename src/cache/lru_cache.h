@@ -21,6 +21,8 @@
 #include <typeinfo>
 #include <vector>
 
+#include "lsm/options.h"
+
 namespace lsm {
 
 struct CacheStats {
@@ -34,7 +36,7 @@ struct CacheStats {
 
 class LRUCache {
  public:
-  static constexpr int kMaxShardBits = 8;
+  static constexpr int kMaxShardBits = kMaxCacheShardBits;
 
   // REQUIRES: 0 <= num_shard_bits <= kMaxShardBits.
   explicit LRUCache(size_t capacity, int num_shard_bits = 4);

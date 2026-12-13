@@ -1,0 +1,6 @@
+BasedOnStyle: Google
+Standard: c++20
+# A * or & always stands next to the type.
+DerivePointerAlignment: false
+# Comments hold tables and lists that a reflow would break.
+ReflowComments: false

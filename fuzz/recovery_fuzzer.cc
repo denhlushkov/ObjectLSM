@@ -1,9 +1,9 @@
 // F-02 end to end: StorageEngine::Open replaying an arbitrary WAL file.
 //
-// Oracle, with the WAL reader as the reference: if the reader finds damage
-// (Corruption) or another format version (NotSupported), Open fails with
-// that code; otherwise Open succeeds, the engine holds exactly the records
-// the reader returned (applied in order), and it still holds them after
+// Oracle, with the decoder of wal_model.h as the reference: if the log is
+// damaged, Open fails with Corruption, and with NotSupported if it has
+// another format version; otherwise Open succeeds, the engine holds exactly
+// the records of the log (applied in order), and it still holds them after
 // another Close and Open (they are in tables then).
 #include <map>
 #include <memory>
@@ -14,7 +14,7 @@
 #include "lsm/db.h"
 #include "lsm/env.h"
 #include "wal/log_format.h"
-#include "wal/log_reader.h"
+#include "wal_model.h"
 
 namespace {
 
@@ -42,7 +42,8 @@ const BaseDatabase& Base() {
     for (const auto& name : names) {
       std::string contents;
       FUZZ_CHECK(lsm::ReadFileToString(env.get(), std::string(kDb) + "/" + name,
-                                       &contents).ok());
+                                       &contents)
+                     .ok());
       if (name.size() > 4 && name.substr(name.size() - 4) == ".log") {
         b.wal_name = name;
       } else {
@@ -89,36 +90,33 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   FUZZ_CHECK(env->CreateDir(kDb).ok());
   for (const auto& [name, contents] : base.files) {
     FUZZ_CHECK(WriteStringToFile(env.get(), contents,
-                                 std::string(kDb) + "/" + name, false).ok());
+                                 std::string(kDb) + "/" + name, false)
+                   .ok());
   }
   const std::string wal_path = std::string(kDb) + "/" + base.wal_name;
   FUZZ_CHECK(WriteStringToFile(env.get(), wal, wal_path, false).ok());
 
-  // The reference: what the WAL reader makes of the same bytes.
+  const fuzz::WalModel model = fuzz::DecodeWal(wal);
   std::map<std::string, std::string> expected;
-  Status reference;
-  {
-    std::unique_ptr<SequentialFile> file;
-    FUZZ_CHECK(env->NewSequentialFile(wal_path, &file).ok());
-    wal::Reader reader(file.get());
-    wal::Record record;
-    while (reader.ReadRecord(&record)) {
-      if (record.type == wal::RecordType::kPut) {
-        expected[record.key] = record.value;
-      } else {
-        expected.erase(record.key);
-      }
+  for (const auto& record : model.records) {
+    if (record.is_delete) {
+      expected.erase(record.key);
+    } else {
+      expected[record.key] = record.value;
     }
-    reference = reader.status();
   }
 
   Options options;
   options.env = env.get();
-  options.write_buffer_size = 4096;  // large logs flush during recovery
+  options.write_buffer_size = kMinWriteBufferSize;  // flushes during recovery
   std::unique_ptr<StorageEngine> db;
   const Status opened = StorageEngine::Open(kDb, options, &db);
-  if (!reference.ok()) {
-    FUZZ_CHECK(opened.code() == reference.code());
+  if (model.end == fuzz::WalModel::End::kDamaged) {
+    FUZZ_CHECK(opened.is_corruption());
+    return 0;
+  }
+  if (model.end == fuzz::WalModel::End::kOtherVersion) {
+    FUZZ_CHECK(opened.is_not_supported());
     return 0;
   }
   FUZZ_CHECK(opened.ok());

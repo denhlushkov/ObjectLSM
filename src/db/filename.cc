@@ -1,7 +1,6 @@
 #include "db/filename.h"
 
 #include <cstdio>
-#include <limits>
 
 namespace lsm {
 
@@ -17,9 +16,11 @@ std::string MakeFileName(const std::string& dbname, FileNumber number,
   return dbname + buf;
 }
 
-// Parses a non-empty decimal number; false on overflow or other text.
+// Parses a file number as MakeFileName prints it ("%06llu").
+constexpr size_t kMinDigits = 6;
 bool ParseNumber(std::string_view digits, uint64_t* value) {
-  if (digits.empty()) {
+  if (digits.size() < kMinDigits ||
+      (digits.size() > kMinDigits && digits.front() == '0')) {
     return false;
   }
   uint64_t v = 0;
@@ -27,14 +28,13 @@ bool ParseNumber(std::string_view digits, uint64_t* value) {
     if (c < '0' || c > '9') {
       return false;
     }
-    const auto d = static_cast<uint64_t>(c - '0');
-    if (v > (std::numeric_limits<uint64_t>::max() - d) / 10) {
-      return false;
+    v = v * 10 + static_cast<uint64_t>(c - '0');
+    if (v > kMaxFileNumber) {
+      return false;  // before the next digit could overflow
     }
-    v = v * 10 + d;
   }
   *value = v;
-  return true;
+  return v != 0;
 }
 
 }  // namespace

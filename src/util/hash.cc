@@ -55,6 +55,8 @@ Hash128 MurmurHash3_x64_128(const void* key, size_t len, uint32_t seed) {
   const uint8_t* tail = data + nblocks * 16;
   uint64_t k1 = 0;
   uint64_t k2 = 0;
+  // One line for each byte of the tail.
+  // clang-format off
   switch (len & 15) {
     case 15: k2 ^= static_cast<uint64_t>(tail[14]) << 48; [[fallthrough]];
     case 14: k2 ^= static_cast<uint64_t>(tail[13]) << 40; [[fallthrough]];
@@ -86,6 +88,7 @@ Hash128 MurmurHash3_x64_128(const void* key, size_t len, uint32_t seed) {
     default:
       break;
   }
+  // clang-format on
 
   h1 ^= static_cast<uint64_t>(len);
   h2 ^= static_cast<uint64_t>(len);

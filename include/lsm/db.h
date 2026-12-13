@@ -1,13 +1,26 @@
 // StorageEngine: the public engine API (design doc, sections 2.1.5 and 5).
 //
 // Thread safety (design doc 2.3): every method may be called from any
-// number of threads. Put and Delete are serialized by an internal mutex
-// (one linear order of writes in the WAL); Get and iterators only take a
-// short lock to pin the current MemTables and Version, and never wait for
-// writers or background work. One background thread flushes immutable
-// MemTables and runs compactions.
+// number of threads at the same time, also while another one calls Close.
+// Only the destruction of the engine must come after every call returned.
+//  * Put and Delete are serialized by an internal mutex: the writes have one
+//    order, the one of the WAL. They wait while the previous MemTable is
+//    being flushed or Level 0 is full.
+//  * Get, Scan and NewIterator pin the MemTables and the set of tables
+//    without a lock, and never wait for a writer, a flush or a compaction to
+//    finish. Reads of table files share the block cache and the cache of open
+//    files: they take short locks there, under which no file is read or
+//    written, and wait for another read if max_open_files reads run at once.
+//  * One background thread flushes MemTables and runs compactions.
 //
-// Lifetime: iterators must be destroyed before the engine.
+// A read sees the state of one moment between its call and its return: the
+// writes up to that moment, all of them and no other.
+//
+// Lifetime: an iterator may outlive Close and the engine; it keeps what it
+// reads. Once the database is opened again, the new engine may delete tables
+// that an old iterator still needs, and the iterator can then end with an
+// error. The Env and the Comparator of the options must outlive the engine
+// and its iterators.
 #pragma once
 
 #include <cstdint>
@@ -34,10 +47,20 @@ class StorageEngine {
  public:
   // Opens (and with options.create_if_missing creates) the database in
   // directory db_path, replaying the WAL files of the last session. On
-  // success *db holds the engine. Fails with InvalidArgument for options out
-  // of range or a database created with another comparator, IOError if the
-  // database is locked by another engine, Corruption if a WAL or the
-  // manifest is damaged (the files are left untouched).
+  // success *db holds the engine; otherwise it is null, and the status is
+  //  * InvalidArgument: an empty path, options out of range, a database
+  //    created with another comparator, or one that exists or does not exist
+  //    against create_if_missing and error_if_exists;
+  //  * IOError: the database is open already, or a call of the file system
+  //    failed;
+  //  * Corruption: a file of the database is missing (CURRENT, the manifest,
+  //    a table or a WAL), or damaged. No file is changed then. Blocks of the
+  //    tables are checked when they are read, so damage there is reported by
+  //    the read. The end of the newest WAL may be cut off: that is what a
+  //    crash during a write leaves, and only that write is lost;
+  //  * NotSupported: a file was written by a newer version.
+  // Files that the engine did not write are ignored and kept, whatever their
+  // names.
   static Status Open(const std::string& db_path, const Options& options,
                      std::unique_ptr<StorageEngine>* db);
 
@@ -55,22 +78,29 @@ class StorageEngine {
   virtual Status Delete(std::string_view key) = 0;
 
   // OK and *value, or NotFound if the key has no value (never written, or
-  // deleted). Any other status is an error.
+  // deleted; a key above kMaxKeySize was never written). Any other status is
+  // an error. Unless the status is OK, *value is unspecified.
   virtual Status Get(std::string_view key, std::string* value) = 0;
 
   // Iterator over the user keys in [start_key, end_key) (end exclusive; an
   // empty range if end_key <= start_key), positioned at its first entry.
-  // The iterator reads a snapshot: writes made after it was created are not
-  // visible. Seek/SeekToFirst stay inside the range.
+  // end_key "" is the smallest key, so the range is empty then: for a scan
+  // without an end use NewIterator and Seek. The iterator reads a snapshot:
+  // writes made after it was created are not visible. Seek and SeekToFirst
+  // stay inside the range. After Close: an iterator with InvalidArgument.
   virtual std::unique_ptr<Iterator> Scan(std::string_view start_key,
                                          std::string_view end_key) = 0;
   // Iterator over all keys (unbounded), not yet positioned.
   virtual std::unique_ptr<Iterator> NewIterator() = 0;
 
-  // fsync the current WAL file.
+  // Makes every write that has returned durable (fsync of the WAL; older WAL
+  // files were synced when they were closed).
   virtual Status Sync() = 0;
-  // Stops background work and closes the WAL. Further calls return
-  // InvalidArgument. Returns the first background error, if any.
+  // Waits for a flush or a compaction that is running, syncs and closes the
+  // WAL, and lets go of the directory. What is not flushed stays in the WAL
+  // for the next Open. Returns the first background error, if any. Calls
+  // after Close, a second Close among them, return InvalidArgument; only
+  // GetStats goes on to work.
   virtual Status Close() = 0;
 
   // --- Maintenance and test hooks (extensions over the design doc) --------
@@ -78,9 +108,11 @@ class StorageEngine {
   virtual Status FlushMemTable() = 0;
   // Flushes, then compacts all of Level 0 into Level 1 and waits for it.
   virtual Status CompactAll() = 0;
+  // Never fails; after Close it returns the last state.
   virtual EngineStats GetStats() = 0;
-  // Checks the invariants of the live file set (Level 1 sorted and
-  // disjoint, key ranges ordered); Corruption otherwise.
+  // Checks the invariants of the live file set (Level 1 sorted and disjoint,
+  // key ranges ordered, every live table and WAL on the disk); Corruption
+  // otherwise.
   virtual Status CheckInvariants() = 0;
 };
 

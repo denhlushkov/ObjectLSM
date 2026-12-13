@@ -1,10 +1,12 @@
 // Tests for the Bloom filter (design doc: 4.2.1, U-02).
-#include <string>
-#include <vector>
+#include "filter/bloom_filter.h"
 
 #include <gtest/gtest.h>
 
-#include "filter/bloom_filter.h"
+#include <string>
+#include <vector>
+
+#include "lsm/options.h"
 #include "test_util.h"
 #include "util/coding.h"
 #include "util/hash.h"
@@ -58,20 +60,23 @@ TEST(BloomFilterTest, ParametersFollowTheFormulas) {
   EXPECT_EQ(BloomFilterPolicy::OptimalNumProbes(10), 7);
   EXPECT_EQ(Policy(10).num_probes(), 7);
   EXPECT_EQ(BloomFilterPolicy::OptimalNumProbes(1), 1);
-  EXPECT_EQ(BloomFilterPolicy::OptimalNumProbes(1000), BloomFilterPolicy::kMaxProbes);
+  EXPECT_EQ(BloomFilterPolicy::OptimalNumProbes(1000),
+            BloomFilterPolicy::kMaxProbes);
   EXPECT_LT(BloomFilterPolicy::ExpectedFalsePositiveRate(10, 7), 0.01);
 }
 
-TEST(BloomFilterTest, PolicyNeedsAtLeastOneBitPerKey) {
+TEST(BloomFilterTest, PolicyTakesBitsPerKeyWithinTheBounds) {
   EXPECT_FALSE(BloomFilterPolicy::Create(0).has_value());
   EXPECT_FALSE(BloomFilterPolicy::Create(-4).has_value());
   EXPECT_TRUE(BloomFilterPolicy::Create(1).has_value());
+  EXPECT_TRUE(BloomFilterPolicy::Create(kMaxBloomBitsPerKey).has_value());
+  EXPECT_FALSE(BloomFilterPolicy::Create(kMaxBloomBitsPerKey + 1).has_value());
 }
 
-// M-02 / R27: the bit pattern is part of the file format.
+// The bit pattern is part of the file format.
 TEST(BloomFilterTest, FilterBitsKnownAnswer) {
-  const std::vector<std::string> keys = {"alpha", "beta", "gamma", "delta",
-                                         "epsilon", "", "zeta-long-key-123"};
+  const std::vector<std::string> keys = {
+      "alpha", "beta", "gamma", "delta", "epsilon", "", "zeta-long-key-123"};
   for (int bits_per_key : {4, 10, 13}) {
     const BloomFilterPolicy policy = Policy(bits_per_key);
     EXPECT_EQ(BuildFilter(policy, keys),
@@ -150,7 +155,8 @@ TEST(BloomFilterTest, FewerBitsPerKeyMeansMoreFalsePositives) {
     const std::string filter = BuildFilter(Policy(bits), keys);
     int fp = 0;
     for (uint32_t i = 0; i < 20000; ++i) {
-      fp += BloomFilterPolicy::KeyMayMatch("absent" + std::to_string(i), filter);
+      fp +=
+          BloomFilterPolicy::KeyMayMatch("absent" + std::to_string(i), filter);
     }
     return fp / 20000.0;
   };
@@ -172,7 +178,8 @@ TEST(BloomFilterTest, UnknownProbeCountIsTreatedAsMatch) {
 
 // The limits of the encoding: one byte of bits, and kMaxProbes probes.
 TEST(BloomFilterTest, SmallestBitArrayAndLargestProbeCountAreUsed) {
-  EXPECT_TRUE(BloomFilterPolicy::KeyMayMatch("key", std::string("\xff\x01", 2)));
+  EXPECT_TRUE(
+      BloomFilterPolicy::KeyMayMatch("key", std::string("\xff\x01", 2)));
   std::string no_bits(8, '\0');
   no_bits.push_back(static_cast<char>(BloomFilterPolicy::kMaxProbes));
   EXPECT_FALSE(BloomFilterPolicy::KeyMayMatch("key", no_bits));
@@ -188,7 +195,7 @@ TEST(FilterBlockBuilderTest, ConsecutiveDuplicatesAreAddedOnce) {
   EXPECT_EQ(builder.num_keys(), 3u);
 }
 
-// Sabotage 06: "b" is a suffix of the previous key "ab", not a duplicate.
+// "b" is a suffix of the previous key "ab", not a duplicate.
 TEST(FilterBlockBuilderTest, KeyThatIsSuffixOfPreviousKeyIsAdded) {
   FilterBlockBuilder builder(Policy(10));
   builder.AddKey("ab");

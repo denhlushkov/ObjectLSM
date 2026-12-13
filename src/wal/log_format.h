@@ -30,7 +30,7 @@
 #include <string>
 #include <string_view>
 
-#include "db/dbformat.h"
+#include "format/dbformat.h"
 
 namespace lsm::wal {
 

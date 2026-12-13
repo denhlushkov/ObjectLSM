@@ -6,23 +6,26 @@
 //    is dropped (design doc, section 5.2).
 //  * A Version is an immutable snapshot of the live files: Level 0 newest
 //    first (files may overlap), Level 1 sorted by key (no overlaps).
-//  * VersionSet owns the current Version, the counters that must survive a
-//    restart (next file number, last sequence, log number) and the
-//    manifest. Every change goes through LogAndApply, which appends a
-//    VersionEdit to the manifest, syncs it and only then installs the new
-//    Version. Not thread-safe: the engine calls it under its mutex.
+//  * VersionSet owns the current Version, the list of live logs, the counters
+//    that must survive a restart (next file number, last sequence, log
+//    number) and the manifest. Every change goes through LogAndApply, which
+//    appends a VersionEdit to the manifest, syncs it and only then installs
+//    the new Version. Not thread-safe: the engine calls it under its mutex.
 #pragma once
 
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "cache/file_cache.h"
 #include "cache/lru_cache.h"
 #include "db/builder.h"
-#include "db/dbformat.h"
 #include "db/version_edit.h"
+#include "format/dbformat.h"
 #include "lsm/env.h"
 #include "lsm/options.h"
 #include "lsm/status.h"
@@ -31,12 +34,26 @@
 
 namespace lsm {
 
+// What all tables of one database are read with. Shared: the engine owns it
+// together with every iterator that reads those tables, so an iterator keeps
+// working after the engine is gone.
+struct ReadResources {
+  // env is the resolved environment of the options.
+  ReadResources(const Options& options, Env* env);
+
+  const InternalKeyComparator icmp;
+  const std::unique_ptr<LRUCache> block_cache;  // null: blocks are not cached
+  const std::shared_ptr<FileCache> file_cache;
+};
+
 class TableFile {
  public:
-  // Opens table `meta.number` of dbname.
+  // Opens table `meta.number` of dbname. Corruption if the file is missing,
+  // has another size than meta says, or is not a table.
   static Status Open(Env* env, const std::string& dbname,
-                     const TableOptions& options, LRUCache* cache,
-                     const FileMetaData& meta, std::shared_ptr<TableFile>* out);
+                     const TableOptions& options,
+                     const ReadResources& resources, const FileMetaData& meta,
+                     std::shared_ptr<TableFile>* out);
 
   TableFile(const TableFile&) = delete;
   TableFile& operator=(const TableFile&) = delete;
@@ -91,10 +108,14 @@ Status TableGet(const Table& table, const LookupKey& key,
                 const Comparator* user_comparator, std::string* value,
                 LookupResult* result);
 
+// The WAL files that the manifest names and that are not obsolete, with the
+// final size of each closed one. Every log but the newest is closed.
+using LiveLogs = std::map<FileNumber, std::optional<uint64_t>>;
+
 class VersionSet {
  public:
   VersionSet(std::string dbname, Env* env, const Options& options,
-             const InternalKeyComparator* icmp, LRUCache* cache);
+             std::shared_ptr<const ReadResources> resources);
   VersionSet(const VersionSet&) = delete;
   VersionSet& operator=(const VersionSet&) = delete;
 
@@ -102,13 +123,15 @@ class VersionSet {
   Status CreateNew();
   // Reads CURRENT and the manifest it names, and opens every live table.
   // Corruption for a damaged manifest or a missing table; InvalidArgument if
-  // the database was created with another comparator.
+  // the database was created with another comparator. The caller checks the
+  // logs against live_logs().
   Status Recover();
 
   // Sets the counters in *edit, applies it to the current Version, writes
   // it to the manifest (starting a new manifest with a full snapshot first,
-  // if none is open yet) and installs the result. On failure nothing
-  // changes.
+  // if none is open yet) and installs the result. On failure nothing changes
+  // in memory, but the edit may have reached the disk. InvalidArgument for an
+  // edit that does not fit the current state.
   Status LogAndApply(VersionEdit* edit);
 
   std::shared_ptr<const Version> current() const { return current_; }
@@ -124,25 +147,42 @@ class VersionSet {
   SequenceNumber last_sequence() const { return last_sequence_; }
   void SetLastSequence(SequenceNumber s) { last_sequence_ = s; }
   FileNumber log_number() const { return log_number_; }
+  const LiveLogs& live_logs() const { return live_logs_; }
   FileNumber manifest_number() const { return manifest_number_; }
 
  private:
+  // What the records of a manifest add up to.
+  struct ManifestState {
+    std::optional<FileNumber> log_number;
+    std::optional<FileNumber> next_file_number;
+    std::optional<SequenceNumber> last_sequence;
+    std::map<FileNumber, FileMetaData> files[kNumLevels];
+    LiveLogs logs;
+  };
+  Status ReadCurrentFile(FileNumber* manifest_number) const;
+  // Messages of Corruption do not name the file; the caller does.
+  Status ReadManifest(const std::string& fname, ManifestState* state) const;
+  // Opens a table and adds it to a level of *v (unsorted).
+  Status AddTable(const FileMetaData& meta, int level, Version* v) const;
+  // Sorts the levels of a Version that AddTable filled and checks it.
+  Status FinishVersion(Version* v) const;
   // Builds the Version that results from applying edit to base.
   Status Apply(const Version& base, const VersionEdit& edit,
-               std::shared_ptr<Version>* result);
+               std::shared_ptr<Version>* result) const;
   Status StartNewManifest();
   Status WriteCurrentFile(FileNumber manifest_number);
 
   const std::string dbname_;
   Env* const env_;
-  const InternalKeyComparator* const icmp_;
-  LRUCache* const cache_;
+  const std::shared_ptr<const ReadResources> resources_;
+  const InternalKeyComparator& icmp_;  // of resources_
   const TableOptions table_options_;
 
   std::shared_ptr<const Version> current_;
   uint64_t next_file_number_ = 2;
   SequenceNumber last_sequence_ = 0;
   FileNumber log_number_;
+  LiveLogs live_logs_;
   FileNumber manifest_number_;
   std::unique_ptr<WritableFile> manifest_file_;
   std::unique_ptr<wal::Writer> manifest_log_;
