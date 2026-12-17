@@ -18,6 +18,7 @@ set(LSM_UNIT_TESTS
   util_test.cc
   lock_free_ptr_test.cc
   env_test.cc
+  object_store_test.cc
   arena_skiplist_test.cc
   memtable_test.cc
   wal_test.cc
