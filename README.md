@@ -8,6 +8,10 @@ Section 9 of it records what is implemented, the decisions and format
 details fixed during implementation, the mapping of tests to the
 verification catalogue, and the results of the quality gates.
 
+The engine is moving its storage to object stores such as Amazon S3: see
+[docs/OBJECT_STORE.md](docs/OBJECT_STORE.md) for the design and the roadmap.
+Its first phase, the object store interface, is implemented.
+
 ## Status
 
 All milestones **M0–M5** of the design are implemented:
@@ -16,6 +20,7 @@ All milestones **M0–M5** of the design are implemented:
 |---|---|
 | `src/util/` | Status, varint/fixed coding, CRC32 (IEEE 802.3), MurmurHash3, arena, a `shared_ptr` with lock-free loads (hazard pointers) |
 | `src/env/` | File system abstraction with a documented contract: real files (`Env::Default()`) and in-memory (`NewMemEnv()`) |
+| `src/objstore/` | Object store abstraction ([include/lsm/object_store.h](include/lsm/object_store.h)) with atomic and conditional writes: in memory (`NewMemObjectStore()`) and in a local directory (`NewLocalObjectStore()`) |
 | `src/format/` | Internal keys (user key, sequence number, type) and their order |
 | `src/memtable/` | Concurrent SkipList (p = 1/4, max height 16, bidirectional iterators); MemTable with tombstones and a flush threshold |
 | `src/wal/` | Write-ahead log writer and reader: versioned file header, header and record CRCs, torn-tail detection |
