@@ -99,10 +99,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   const fuzz::WalModel model = fuzz::DecodeWal(wal);
   std::map<std::string, std::string> expected;
   for (const auto& record : model.records) {
-    if (record.is_delete) {
-      expected.erase(record.key);
-    } else {
-      expected[record.key] = record.value;
+    for (const auto& write : record.writes) {
+      if (write.is_delete) {
+        expected.erase(write.key);
+      } else {
+        expected[write.key] = write.value;
+      }
     }
   }
 

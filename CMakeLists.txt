@@ -104,6 +104,7 @@ add_library(lsm STATIC
   src/compaction/merging_iterator.cc
   src/compaction/compaction.cc
   src/memtable/memtable.cc
+  src/wal/log_format.cc
   src/wal/log_writer.cc
   src/wal/log_reader.cc
   src/filter/bloom_filter.cc

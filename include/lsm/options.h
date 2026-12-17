@@ -21,6 +21,9 @@ class Env;
 // key + value (design doc 4.1).
 inline constexpr size_t kMaxKeySize = size_t{64} << 10;  // 64 KiB
 inline constexpr size_t kMaxValueSize = (size_t{64} << 20) - kMaxKeySize;
+// Size limit of an encoded WriteBatch (WriteBatch::ByteSize()). A batch is
+// one WAL record, which recovery reads into memory whole.
+inline constexpr size_t kMaxBatchSize = size_t{256} << 20;  // 256 MiB
 
 // Bounds of the options below.
 inline constexpr size_t kMinWriteBufferSize = 1024;

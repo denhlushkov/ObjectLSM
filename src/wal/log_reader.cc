@@ -96,11 +96,12 @@ bool Reader::ReadFileHeader() {
     return StopTornIfZeroElseCorrupt("not a WAL file (bad magic)");
   }
   const uint32_t version = DecodeFixed32(header_.data() + sizeof(kFileMagic));
-  if (version != kFormatVersion) {
+  if (version < kOldestFormatVersion || version > kFormatVersion) {
     return StopError(
         Status::NotSupported("WAL format version " + std::to_string(version)),
         LogEnd::kNotSupported);
   }
+  batches_allowed_ = version >= kFirstVersionWithBatches;
   valid_bytes_ = kFileHeaderSize;
   return true;
 }
@@ -136,14 +137,21 @@ bool Reader::ReadRecord(Record* record) {
   const auto type = static_cast<uint8_t>(h[kTypeOffset]);
   const uint32_t key_len = DecodeFixed32(h + kKeyLengthOffset);
   const uint32_t value_len = DecodeFixed32(h + kValueLengthOffset);
+  const bool batch =
+      batches_allowed_ && type == static_cast<uint8_t>(RecordType::kBatch);
   if (type != static_cast<uint8_t>(RecordType::kPut) &&
-      type != static_cast<uint8_t>(RecordType::kDelete)) {
+      type != static_cast<uint8_t>(RecordType::kDelete) && !batch) {
     return StopCorrupt("unknown record type");
   }
   if (type == static_cast<uint8_t>(RecordType::kDelete) && value_len != 0) {
     return StopCorrupt("DELETE record with a value");
   }
-  if (key_len > limits_.max_key_size || value_len > limits_.max_value_size) {
+  if (batch && key_len != 0) {
+    return StopCorrupt("BATCH record with a key");
+  }
+  const size_t max_value_size =
+      batch ? limits_.max_batch_size : limits_.max_value_size;
+  if (key_len > limits_.max_key_size || value_len > max_value_size) {
     return StopCorrupt("record length exceeds limit");
   }
 
@@ -164,6 +172,13 @@ bool Reader::ReadRecord(Record* record) {
   actual = crc32::Extend(actual, payload_.data(), payload_.size());
   if (actual != DecodeFixed32(h + kRecordCrcOffset)) {
     return StopCorrupt("record checksum mismatch");
+  }
+  // 6. The entries of a batch: a whole record whose writes do not decode
+  //    was written so, or damaged before its checksum was computed.
+  if (batch) {
+    if (const char* reason = ParseBatch(payload_, limits_, &batch_entries_)) {
+      return StopCorrupt(reason);
+    }
   }
 
   record->type = static_cast<RecordType>(type);

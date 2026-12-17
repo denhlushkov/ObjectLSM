@@ -34,8 +34,9 @@ inline constexpr int kNumLevels = 2;  // Level 0 (flushes) and Level 1
 
 // The manifest is a log whose values are edits. One edit may describe all
 // tables, each with two keys, so it may be larger than a value of the user: as
-// large as the length field of the format allows.
-inline constexpr EntryLimits kManifestLimits{kMaxKeySize, UINT32_MAX};
+// large as the length field of the format allows. It holds no batch records.
+inline constexpr EntryLimits kManifestLimits{kMaxKeySize, UINT32_MAX,
+                                             /*max_batch_size=*/0};
 
 class VersionEdit {
  public:
