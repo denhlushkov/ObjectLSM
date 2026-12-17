@@ -6,18 +6,19 @@
 //   lsm_crashtest write --dir=PATH --start=N [--sync]
 //   lsm_crashtest check --dir=PATH [--acked=N]
 //
-// write: runs a deterministic workload from operation N on (puts and
-//   deletes over 2,000 keys, values that name their operation) with small
-//   MemTables, so flushes and compactions run all the time. It writes
-//   "start N" to PATH/acks.txt and, after each operation returns OK, the
-//   operation's number, handed to the OS (and with --sync, synced to disk);
-//   the database is PATH/db.
+// write: runs a deterministic workload from operation N on (puts, deletes
+//   and batches of them over 2,000 keys, values that name their operation)
+//   with small MemTables, so flushes and compactions run all the time. It
+//   writes "start N" to PATH/acks.txt and, after each operation returns OK,
+//   the operation's number, handed to the OS (and with --sync, synced to
+//   disk); the database is PATH/db.
 // loop: starts this program as a "write" child, kills it hard after a random
 //   delay (TerminateProcess on Windows, SIGKILL elsewhere), reopens the
 //   database and checks it, then starts the next round from the recovered
 //   state. A round passes when
 //     * the recovered keys and values equal the model after the acknowledged
-//       operations, or after one more (the operation that was in flight);
+//       operations, or after one more (the operation that was in flight; a
+//       batch recovered in part matches neither);
 //     * Get agrees with that model for every key, and CheckInvariants passes.
 //   Kills land anywhere: in Open and recovery, in a write, a flush, a
 //   compaction, a manifest update. The directory is removed after a
@@ -123,33 +124,58 @@ std::string KeyName(uint64_t k) {
   return buf;
 }
 
-struct Op {
+struct Write {
   bool del = false;
   std::string key;
   std::string value;
 };
 
-// Operation i of the workload: one delete in eight, otherwise a put whose
-// value names the operation, so an older version is never mistaken for it.
-Op OpAt(uint64_t i) {
+// Operation i of the workload: one in eight is a batch of 2 to 9 writes, the
+// others are one write. One write in eight is a delete, the others put a
+// value that names the operation and the place in it, so an older version is
+// never mistaken for it.
+std::vector<Write> OpAt(uint64_t i) {
   const uint64_t h = Mix(i);
-  Op op;
-  op.key = KeyName(h % kKeys);
-  op.del = (h >> 32) % 8 == 0;
-  if (!op.del) {
-    op.value = "v" + std::to_string(i) + ":";
-    op.value.append(20 + (h >> 40) % 300, static_cast<char>('a' + i % 26));
+  const uint64_t n = (h >> 56) % 8 == 0 ? 2 + (h >> 59) % 8 : 1;
+  std::vector<Write> op;
+  for (uint64_t j = 0; j < n; ++j) {
+    const uint64_t hj = Mix(h + j);
+    Write w;
+    w.key = KeyName(hj % kKeys);
+    w.del = (hj >> 32) % 8 == 0;
+    if (!w.del) {
+      w.value = "v" + std::to_string(i) + "." + std::to_string(j) + ":";
+      w.value.append(20 + (hj >> 40) % 300, static_cast<char>('a' + i % 26));
+    }
+    op.push_back(std::move(w));
   }
   return op;
 }
 
 void Apply(Model* model, uint64_t i) {
-  Op op = OpAt(i);
-  if (op.del) {
-    model->erase(op.key);
-  } else {
-    (*model)[op.key] = std::move(op.value);
+  for (Write& w : OpAt(i)) {
+    if (w.del) {
+      model->erase(w.key);
+    } else {
+      (*model)[w.key] = std::move(w.value);
+    }
   }
+}
+
+// Runs operation i: one write, or a batch.
+lsm::Status Execute(lsm::StorageEngine* db, uint64_t i) {
+  const std::vector<Write> op = OpAt(i);
+  if (op.size() == 1) {
+    return op[0].del ? db->Delete(op[0].key) : db->Put(op[0].key, op[0].value);
+  }
+  lsm::WriteBatch batch;
+  for (const Write& w : op) {
+    lsm::Status s = w.del ? batch.Delete(w.key) : batch.Put(w.key, w.value);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  return db->Write(batch);
 }
 
 // --------------------------------------------------------------- writer
@@ -189,8 +215,7 @@ int RunWriter(const Config& cfg) {
   }
   WriteAck(acks, "start " + std::to_string(cfg.start) + "\n", cfg.sync);
   for (uint64_t i = cfg.start; i < cfg.start + kWriterLimit; ++i) {
-    const Op op = OpAt(i);
-    s = op.del ? db->Delete(op.key) : db->Put(op.key, op.value);
+    s = Execute(db.get(), i);
     if (!s.ok()) {
       std::fprintf(stderr, "writer: operation %llu: %s\n", static_cast<ull>(i),
                    s.to_string().c_str());

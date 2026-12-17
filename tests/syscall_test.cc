@@ -465,8 +465,7 @@ TEST_P(SyscallSweepTest, EveryFailedCallKeepsTheAcknowledgedWrites) {
           continue;
         }
         EXPECT_IO_ERROR(s);
-        if (!in_flight &&
-            (op.kind == WorkOp::kPut || op.kind == WorkOp::kDelete)) {
+        if (!in_flight && test::IsWrite(op)) {
           in_flight = op;
         }
       }
