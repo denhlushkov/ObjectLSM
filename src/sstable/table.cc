@@ -5,6 +5,7 @@
 #include "filter/bloom_filter.h"
 #include "format/dbformat.h"
 #include "sstable/block.h"
+#include "sstable/buffered_file.h"
 #include "sstable/format.h"
 #include "util/coding.h"
 
@@ -50,8 +51,29 @@ Status Table::Open(const TableOptions& options,
 
   // Meta blocks are always verified: they are read once per table.
   const uint64_t data_limit = file_size - Footer::kEncodedLength;
+  // A filter hashes the bytes of a key, so it says nothing about a key that
+  // the comparator calls equal and that is spelled differently.
+  const BlockHandle& filter_handle = footer.filter_handle();
+  const BlockHandle& index_handle = footer.index_handle();
+  const bool read_filter =
+      filter_handle.size() > 0 && options.comparator->EqualKeysHaveEqualBytes();
+  // TableBuilder writes the filter block right before the index block: one
+  // read gets both.
+  BufferedFile meta(file.get(), /*max_readahead=*/0);
+  if (read_filter && BlockInRange(filter_handle, data_limit) &&
+      BlockInRange(index_handle, data_limit) &&
+      filter_handle.offset() + filter_handle.size() + kBlockTrailerSize ==
+          index_handle.offset()) {
+    s = meta.Prefetch(
+        filter_handle.offset(),
+        static_cast<size_t>(index_handle.offset() + index_handle.size() +
+                            kBlockTrailerSize - filter_handle.offset()));
+    if (!s.ok()) {
+      return s;
+    }
+  }
   std::string index_contents;
-  s = ReadBlock(file.get(), data_limit, footer.index_handle(),
+  s = ReadBlock(&meta, data_limit, index_handle,
                 /*verify_checksum=*/true, &index_contents);
   if (!s.ok()) {
     return s;
@@ -62,12 +84,9 @@ Status Table::Open(const TableOptions& options,
     return Status::Corruption("malformed index block: " + s.message());
   }
 
-  // A filter hashes the bytes of a key, so it says nothing about a key that
-  // the comparator calls equal and that is spelled differently.
   std::string filter;
-  if (footer.filter_handle().size() > 0 &&
-      options.comparator->EqualKeysHaveEqualBytes()) {
-    s = ReadBlock(file.get(), data_limit, footer.filter_handle(),
+  if (read_filter) {
+    s = ReadBlock(&meta, data_limit, filter_handle,
                   /*verify_checksum=*/true, &filter);
     if (!s.ok()) {
       return s;
@@ -103,7 +122,8 @@ bool Table::KeyMayMatch(std::string_view key) const {
   return BloomFilterPolicy::KeyMayMatch(FilterKey(key), filter_);
 }
 
-Status Table::ReadDataBlock(std::string_view encoded_handle,
+Status Table::ReadDataBlock(const RandomAccessFile* file,
+                            std::string_view encoded_handle,
                             std::shared_ptr<const Block>* block) const {
   BlockHandle handle;
   Status s = handle.DecodeFrom(&encoded_handle);
@@ -115,8 +135,7 @@ Status Table::ReadDataBlock(std::string_view encoded_handle,
   if (auto cached = cache_.Lookup(handle.offset())) {
     if (options_.paranoid_cache_checks) {
       std::string fresh;
-      s = ReadBlock(file_.get(), data_limit, handle, /*verify_checksum=*/true,
-                    &fresh);
+      s = ReadBlock(file, data_limit, handle, /*verify_checksum=*/true, &fresh);
       if (!s.ok()) {
         return s;
       }
@@ -130,8 +149,7 @@ Status Table::ReadDataBlock(std::string_view encoded_handle,
   }
 
   std::string contents;
-  s = ReadBlock(file_.get(), data_limit, handle, options_.verify_checksums,
-                &contents);
+  s = ReadBlock(file, data_limit, handle, options_.verify_checksums, &contents);
   if (!s.ok()) {
     return s;
   }
@@ -147,9 +165,9 @@ Status Table::ReadDataBlock(std::string_view encoded_handle,
 }
 
 std::unique_ptr<Iterator> Table::NewDataBlockIterator(
-    std::string_view encoded_handle) const {
+    const RandomAccessFile* file, std::string_view encoded_handle) const {
   std::shared_ptr<const Block> block;
-  Status s = ReadDataBlock(encoded_handle, &block);
+  Status s = ReadDataBlock(file, encoded_handle, &block);
   if (!s.ok()) {
     return NewErrorIterator(s);
   }
@@ -169,7 +187,7 @@ Status Table::InternalGet(
   if (!index_iter->Valid()) {
     return index_iter->status();  // key is past the last block
   }
-  auto block_iter = NewDataBlockIterator(index_iter->value());
+  auto block_iter = NewDataBlockIterator(file_.get(), index_iter->value());
   block_iter->Seek(key);
   if (block_iter->Valid()) {
     handler(block_iter->key(), block_iter->value());
@@ -203,6 +221,7 @@ class TableIterator final : public Iterator {
  public:
   explicit TableIterator(std::shared_ptr<const Table> table)
       : table_(std::move(table)),
+        file_(table_->file_.get(), table_->options_.readahead_size),
         index_iter_(NewBlockIterator(table_->index_block_,
                                      table_->options_.comparator)) {}
 
@@ -265,7 +284,7 @@ class TableIterator final : public Iterator {
     if (data_iter_ && handle == data_block_handle_) {
       return;  // already positioned in this block
     }
-    data_iter_ = table_->NewDataBlockIterator(handle);
+    data_iter_ = table_->NewDataBlockIterator(&file_, handle);
     data_block_handle_.assign(handle.data(), handle.size());
   }
 
@@ -291,6 +310,7 @@ class TableIterator final : public Iterator {
   }
 
   std::shared_ptr<const Table> table_;
+  BufferedFile file_;  // reads the data blocks, with readahead
   std::unique_ptr<Iterator> index_iter_;
   std::unique_ptr<Iterator> data_iter_;
   std::string data_block_handle_;

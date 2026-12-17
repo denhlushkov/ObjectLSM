@@ -77,11 +77,13 @@ class Table : public std::enable_shared_from_this<Table> {
 
   friend class TableIterator;
 
-  // Reads (through the cache) the data block whose encoded handle is given.
-  Status ReadDataBlock(std::string_view encoded_handle,
+  // Reads (through the cache) the data block whose encoded handle is given,
+  // from file: file_, or an iterator's BufferedFile over it.
+  Status ReadDataBlock(const RandomAccessFile* file,
+                       std::string_view encoded_handle,
                        std::shared_ptr<const Block>* block) const;
   std::unique_ptr<Iterator> NewDataBlockIterator(
-      std::string_view encoded_handle) const;
+      const RandomAccessFile* file, std::string_view encoded_handle) const;
   std::string_view FilterKey(std::string_view key) const;
 
   const TableOptions options_;

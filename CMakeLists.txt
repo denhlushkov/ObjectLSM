@@ -116,6 +116,7 @@ add_library(lsm STATIC
   src/sstable/block.cc
   src/sstable/table_builder.cc
   src/sstable/table.cc
+  src/sstable/buffered_file.cc
 )
 target_include_directories(lsm
   PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
