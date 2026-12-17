@@ -7,12 +7,14 @@
 #pragma once
 
 #include <cstddef>
+#include <string>
 
 #include "lsm/comparator.h"
 
 namespace lsm {
 
 class Env;
+class ObjectStore;
 
 // Size limits of a key and of a value: constants of the file formats, not
 // settings (design doc 9.2). The WAL writer and reader, the MemTable, the
@@ -92,6 +94,24 @@ struct Options {
   // half of that limit open, also when this option allows more.
   // [1, INT_MAX]
   int max_open_files = 256;
+
+  // --- Object storage (docs/OBJECT_STORE.md) ----------------------------
+  // Where the tables live. nullptr: as files in the database directory.
+  // Otherwise every table is an object of this store, under object_prefix:
+  // written whole once it is finished and checked, and read by ranges through
+  // the block cache. The WAL, the MANIFEST, CURRENT and LOCK stay in the
+  // directory, as does each table while it is written. A database keeps its
+  // tables where it was created: Open fails with InvalidArgument if this
+  // option does not match the database. The same lifetime rule as for the
+  // comparator.
+  ObjectStore* object_store = nullptr;
+  // The beginning of the keys of the database's objects: empty, or ending in
+  // "/", e.g. "databases/orders/". Table 123 is the object
+  // <object_prefix>sst/000123.sst, and <object_prefix>IDENTITY names the
+  // database that owns the prefix, so two databases never share one: Open
+  // fails with InvalidArgument if the prefix belongs to another database.
+  // Must be empty without object_store.
+  std::string object_prefix;
 };
 
 }  // namespace lsm

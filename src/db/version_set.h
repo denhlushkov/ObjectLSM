@@ -38,10 +38,18 @@ namespace lsm {
 // together with every iterator that reads those tables, so an iterator keeps
 // working after the engine is gone.
 struct ReadResources {
-  // env is the resolved environment of the options.
-  ReadResources(const Options& options, Env* env);
+  // env is the resolved environment of the options. dbname, the directory of
+  // the database, is needed with an object store only.
+  ReadResources(const Options& options, Env* env,
+                const std::string& dbname = {});
 
   const InternalKeyComparator icmp;
+  // With an object store, the Env that keeps the tables in it
+  // (db/table_store.h); null otherwise. Owned here because the tables, and
+  // the iterators reading them, use it as long as they live.
+  const std::unique_ptr<Env> table_store_env;
+  // The Env of every file of the database: table_store_env, or the env given.
+  Env* const env;
   const std::unique_ptr<LRUCache> block_cache;  // null: blocks are not cached
   const std::shared_ptr<FileCache> file_cache;
 };
@@ -119,12 +127,17 @@ class VersionSet {
   VersionSet(const VersionSet&) = delete;
   VersionSet& operator=(const VersionSet&) = delete;
 
-  // Initializes an empty database: writes MANIFEST-000001 and CURRENT.
+  // Initializes an empty database: writes MANIFEST-000001 and CURRENT. With
+  // an object store the manifest records a new id for it; Recover then
+  // claims the prefix (db/table_store.h).
   Status CreateNew();
   // Reads CURRENT and the manifest it names, and opens every live table.
   // Corruption for a damaged manifest or a missing table; InvalidArgument if
-  // the database was created with another comparator. The caller checks the
-  // logs against live_logs().
+  // the database was created with another comparator, keeps its tables
+  // elsewhere than the options say (on the disk or in an object store), or
+  // if the prefix belongs to another database. The prefix is checked, and
+  // claimed by a new database, before any table is opened. The caller checks
+  // the logs against live_logs().
   Status Recover();
 
   // Sets the counters in *edit, applies it to the current Version, writes
@@ -158,10 +171,14 @@ class VersionSet {
     std::optional<SequenceNumber> last_sequence;
     std::map<FileNumber, FileMetaData> files[kNumLevels];
     LiveLogs logs;
+    std::optional<std::string> table_store_id;
   };
   Status ReadCurrentFile(FileNumber* manifest_number) const;
   // Messages of Corruption do not name the file; the caller does.
   Status ReadManifest(const std::string& fname, ManifestState* state) const;
+  // Checks that the tables are where the options look for them, and claims
+  // the prefix of the object store for the database.
+  Status CheckTableStore(const ManifestState& state);
   // Opens a table and adds it to a level of *v (unsorted).
   Status AddTable(const FileMetaData& meta, int level, Version* v) const;
   // Sorts the levels of a Version that AddTable filled and checks it.
@@ -177,6 +194,9 @@ class VersionSet {
   const std::shared_ptr<const ReadResources> resources_;
   const InternalKeyComparator& icmp_;  // of resources_
   const TableOptions table_options_;
+  ObjectStore* const object_store_;  // of the options
+  const std::string object_prefix_;
+  std::optional<std::string> table_store_id_;  // once recovered
 
   std::shared_ptr<const Version> current_;
   uint64_t next_file_number_ = 2;

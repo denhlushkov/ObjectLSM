@@ -13,6 +13,9 @@
 
 namespace lsm {
 
+// Readahead of the engine's tables in an object store.
+inline constexpr size_t kObjectReadahead = size_t{1} << 20;  // 1 MiB
+
 struct TableOptions {
   TableOptions(const Comparator* key_comparator, bool filter_over_user_keys)
       : comparator(key_comparator), filter_on_user_key(filter_over_user_keys) {}
@@ -47,6 +50,9 @@ struct TableOptions {
     t.block_restart_interval = options.block_restart_interval;
     t.bloom_bits_per_key = options.bloom_bits_per_key;
     t.verify_checksums = options.verify_checksums;
+    // The OS reads ahead in local files; in an object store a read is a
+    // request, which costs about as much for 1 MiB as for 4 KiB.
+    t.readahead_size = options.object_store != nullptr ? kObjectReadahead : 0;
     return t;
   }
 };

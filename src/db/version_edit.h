@@ -11,6 +11,9 @@
 //                        varint64 entries | lp smallest | lp largest
 //   7 new log            varint64 number
 //   8 closed log         varint64 number | varint64 size in bytes
+//   9 table store id     length-prefixed string, not empty: the tables are
+//                        objects of an object store, whose IDENTITY holds
+//                        this id (db/table_store.h)
 // Corruption: an unknown tag, a truncated field, a level outside
 // [0, kNumLevels), a file number above kMaxFileNumber, or a smallest or
 // largest key that is not an internal key.
@@ -41,6 +44,9 @@ inline constexpr EntryLimits kManifestLimits{kMaxKeySize, UINT32_MAX,
 class VersionEdit {
  public:
   std::optional<std::string> comparator_name;
+  // Present in every snapshot of a database whose tables are in an object
+  // store (db/table_store.h).
+  std::optional<std::string> table_store_id;
   std::optional<FileNumber> log_number;
   std::optional<FileNumber> next_file_number;
   std::optional<SequenceNumber> last_sequence;

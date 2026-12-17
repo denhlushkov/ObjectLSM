@@ -11,6 +11,7 @@
 #include "db/filename.h"
 #include "db/level_iterator.h"
 #include "db/recovery.h"
+#include "db/table_store.h"
 #include "db/write_batch_internal.h"
 #include "filter/bloom_filter.h"
 
@@ -67,6 +68,15 @@ Status ValidateOptions(const Options& o) {
     return Status::InvalidArgument(
         "error_if_exists needs create_if_missing: no Open could succeed");
   }
+  if (o.object_store == nullptr && !o.object_prefix.empty()) {
+    return Status::InvalidArgument("object_prefix needs object_store");
+  }
+  if (o.object_store != nullptr) {
+    Status s = CheckObjectPrefix(o.object_prefix);
+    if (!s.ok()) {
+      return s;
+    }
+  }
   return Status::OK();
 }
 
@@ -92,8 +102,9 @@ Status StorageEngine::Open(const std::string& db_path, const Options& options,
 DBImpl::DBImpl(const Options& options, std::string dbname)
     : dbname_(std::move(dbname)),
       options_(ResolveEnv(options)),
-      env_(options_.env),
-      resources_(std::make_shared<const ReadResources>(options_, env_)),
+      resources_(std::make_shared<const ReadResources>(options_, options_.env,
+                                                       dbname_)),
+      env_(resources_->env),
       versions_(
           std::make_unique<VersionSet>(dbname_, env_, options_, resources_)) {}
 
@@ -105,12 +116,13 @@ DBImpl::~DBImpl() { Close().IgnoreError(); }
 
 Status DBImpl::FindDatabase(bool* exists) const {
   const std::string current = CurrentFileName(dbname_);
-  *exists = env_->FileExists(current);
+  Env* const disk = options_.env;
+  *exists = disk->FileExists(current);
   if (*exists) {
     return Status::OK();
   }
   std::vector<std::string> names;
-  Status s = env_->GetChildren(dbname_, &names);
+  Status s = disk->GetChildren(dbname_, &names);
   if (s.is_not_found()) {
     return Status::OK();  // not even a directory
   }
@@ -124,7 +136,7 @@ Status DBImpl::FindDatabase(bool* exists) const {
         (type == FileType::kWalFile || type == FileType::kTableFile)) {
       // The engine writes CURRENT before the first log, so this is a database
       // that lost it. Another process may have created it just now, though.
-      *exists = env_->FileExists(current);
+      *exists = disk->FileExists(current);
       return *exists ? Status::OK()
                      : Status::Corruption(dbname_ +
                                           ": CURRENT is missing, but "

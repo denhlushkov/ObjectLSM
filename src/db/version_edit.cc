@@ -15,6 +15,7 @@ enum Tag : uint32_t {
   kNewFile = 6,
   kNewLog = 7,
   kClosedLog = 8,
+  kTableStoreId = 9,
 };
 
 bool GetLevel(std::string_view* input, int* level) {
@@ -41,6 +42,10 @@ void VersionEdit::EncodeTo(std::string* dst) const {
   if (comparator_name) {
     PutVarint32(dst, kComparator);
     PutLengthPrefixedSlice(dst, *comparator_name);
+  }
+  if (table_store_id) {
+    PutVarint32(dst, kTableStoreId);
+    PutLengthPrefixedSlice(dst, *table_store_id);
   }
   if (log_number) {
     PutVarint32(dst, kLogNumber);
@@ -93,6 +98,14 @@ Status VersionEdit::DecodeFrom(std::string_view input) {
         ok = GetLengthPrefixedSlice(&input, &name);
         if (ok) {
           comparator_name = std::string(name);
+        }
+        break;
+      }
+      case kTableStoreId: {
+        std::string_view id;
+        ok = GetLengthPrefixedSlice(&input, &id) && !id.empty();
+        if (ok) {
+          table_store_id = std::string(id);
         }
         break;
       }

@@ -84,7 +84,9 @@ class DBImpl final : public StorageEngine {
 
   // --- Open ---------------------------------------------------------------
   // Whether the directory holds a database, i.e. a CURRENT file. Corruption
-  // if CURRENT is missing although there are logs or tables.
+  // if CURRENT is missing although there are logs or tables in the
+  // directory. Only the directory counts: tables in an object store under
+  // the prefix of another database make Recover fail, with a clearer error.
   Status FindDatabase(bool* exists) const;
   // Creates the directory if needed, locks it, and creates an empty database
   // if there is none, as the options allow.
@@ -139,8 +141,10 @@ class DBImpl final : public StorageEngine {
 
   const std::string dbname_;
   const Options options_;  // env resolved
-  Env* const env_;
   const std::shared_ptr<const ReadResources> resources_;
+  // Of every file: options_.env, or the Env that keeps the tables in the
+  // object store (resources_->env).
+  Env* const env_;
   std::unique_ptr<FileLock> db_lock_;
 
   std::mutex mutex_;

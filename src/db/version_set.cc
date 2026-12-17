@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "db/filename.h"
+#include "db/table_store.h"
 #include "wal/log_reader.h"
 
 namespace lsm {
@@ -18,8 +19,15 @@ size_t MaxOpenTables(const Options& options, const Env& env) {
 
 }  // namespace
 
-ReadResources::ReadResources(const Options& options, Env* env)
+ReadResources::ReadResources(const Options& options, Env* base_env,
+                             const std::string& dbname)
     : icmp(options.comparator),
+      table_store_env(options.object_store != nullptr
+                          ? NewTableStoreEnv(base_env, dbname,
+                                             options.object_store,
+                                             options.object_prefix)
+                          : nullptr),
+      env(table_store_env ? table_store_env.get() : base_env),
       block_cache(options.block_cache_capacity > 0
                       ? std::make_unique<LRUCache>(options.block_cache_capacity,
                                                    options.cache_shard_bits)
@@ -188,6 +196,8 @@ VersionSet::VersionSet(std::string dbname, Env* env, const Options& options,
       resources_(std::move(resources)),
       icmp_(resources_->icmp),
       table_options_(TableOptions::ForEngine(options, &icmp_)),
+      object_store_(options.object_store),
+      object_prefix_(options.object_prefix),
       current_(std::make_shared<Version>()) {}
 
 Status VersionSet::WriteCurrentFile(FileNumber manifest_number) {
@@ -211,6 +221,9 @@ Status VersionSet::WriteCurrentFile(FileNumber manifest_number) {
 Status VersionSet::CreateNew() {
   VersionEdit edit;
   edit.comparator_name = icmp_.user_comparator()->Name();
+  if (object_store_ != nullptr) {
+    edit.table_store_id = NewDatabaseId();
+  }
   edit.log_number = FileNumber(0);
   edit.next_file_number = FileNumber(2);
   edit.last_sequence = 0;
@@ -283,6 +296,13 @@ Status VersionSet::ReadManifest(const std::string& fname,
       return Status::InvalidArgument("database was created with comparator " +
                                      *edit.comparator_name);
     }
+    if (edit.table_store_id) {
+      if (state->table_store_id &&
+          *state->table_store_id != *edit.table_store_id) {
+        return Status::Corruption("names two ids of the table store");
+      }
+      state->table_store_id = edit.table_store_id;
+    }
     // A field that an edit lacks keeps the value of the earlier edits.
     if (edit.log_number) state->log_number = edit.log_number;
     if (edit.next_file_number) state->next_file_number = edit.next_file_number;
@@ -327,6 +347,9 @@ Status VersionSet::Recover() {
   if (s.is_corruption()) {
     return Status::Corruption(fname + ": " + s.message());
   }
+  if (s.ok()) {
+    s = CheckTableStore(state);
+  }
   if (!s.ok()) {
     return s;
   }
@@ -359,6 +382,29 @@ Status VersionSet::Recover() {
     MarkFileNumberUsed(number);
   }
   return Status::OK();
+}
+
+Status VersionSet::CheckTableStore(const ManifestState& state) {
+  if (state.table_store_id.has_value() != (object_store_ != nullptr)) {
+    return Status::InvalidArgument(
+        dbname_ + (object_store_ != nullptr
+                       ? ": its tables are on the disk, not in an object store"
+                       : ": its tables are in an object store, which the "
+                         "options do not name"));
+  }
+  if (object_store_ == nullptr) {
+    return Status::OK();
+  }
+  bool has_tables = false;
+  for (const auto& files : state.files) {
+    has_tables = has_tables || !files.empty();
+  }
+  Status s = ClaimObjectPrefix(*object_store_, object_prefix_,
+                               *state.table_store_id, has_tables);
+  if (s.ok()) {
+    table_store_id_ = state.table_store_id;
+  }
+  return s;
 }
 
 Status VersionSet::AddTable(const FileMetaData& meta, int level,
@@ -426,6 +472,7 @@ Status VersionSet::StartNewManifest() {
   // The first record is a snapshot of the whole state.
   VersionEdit snapshot;
   snapshot.comparator_name = icmp_.user_comparator()->Name();
+  snapshot.table_store_id = table_store_id_;
   snapshot.log_number = log_number_;
   snapshot.next_file_number = FileNumber(next_file_number_);
   snapshot.last_sequence = last_sequence_;

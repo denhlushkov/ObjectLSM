@@ -19,6 +19,7 @@ set(LSM_UNIT_TESTS
   lock_free_ptr_test.cc
   env_test.cc
   object_store_test.cc
+  table_store_test.cc
   arena_skiplist_test.cc
   memtable_test.cc
   wal_test.cc
@@ -38,6 +39,7 @@ set(LSM_UNIT_TESTS
   engine_files_test.cc
   engine_fault_test.cc
   engine_concurrency_test.cc
+  engine_object_test.cc
 )
 
 add_executable(lsm_tests ${LSM_UNIT_TESTS})
