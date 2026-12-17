@@ -101,6 +101,7 @@ add_library(lsm STATIC
   src/db/recovery.cc
   src/db/db_iter.cc
   src/db/db_impl.cc
+  src/db/write_batch.cc
   src/compaction/merging_iterator.cc
   src/compaction/compaction.cc
   src/memtable/memtable.cc

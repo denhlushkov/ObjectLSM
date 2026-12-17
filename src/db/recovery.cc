@@ -4,6 +4,7 @@
 #include <memory>
 
 #include "db/filename.h"
+#include "db/write_batch_internal.h"
 #include "memtable/memtable.h"
 #include "wal/log_format.h"
 #include "wal/log_reader.h"
@@ -130,20 +131,26 @@ class LogReplay {
   }
 
  private:
+  // A record holds one write, or a batch of them (the reader checked that its
+  // value decodes). A batch goes into one MemTable: the record is applied
+  // whole, and a table is cut only between records.
   Status AddRecord(const wal::Record& record) {
-    if (result_.last_sequence >= kMaxSequenceNumber) {
+    const bool batch = record.type == wal::RecordType::kBatch;
+    const uint64_t count = batch ? wal::BatchCount(record.value) : 1;
+    if (count > kMaxSequenceNumber - result_.last_sequence) {
       return Status::Corruption("sequence numbers exhausted during replay");
     }
     if (!mem_) {
       mem_ = MemTable::Create(icmp_);
     }
-    Status s =
-        mem_->Add(result_.last_sequence + 1, wal::ToValueType(record.type),
-                  record.key, record.value);
+    const SequenceNumber first = result_.last_sequence + 1;
+    Status s = batch ? InsertBatch(record.value, first, *mem_)
+                     : mem_->Add(first, wal::ToValueType(record.type),
+                                 record.key, record.value);
     if (!s.ok()) {
       return s;
     }
-    ++result_.last_sequence;
+    result_.last_sequence += count;
     return mem_->ShouldFlush(options_.write_buffer_size) ? Flush()
                                                          : Status::OK();
   }

@@ -77,6 +77,11 @@ std::vector<std::string> SeedInputs() {
   wal::EncodeRecord(wal::RecordType::kPut, "b", std::string(150, 'x'), &log);
   wal::EncodeRecord(wal::RecordType::kDelete, "a", "", &log);
   wal::EncodeRecord(wal::RecordType::kPut, "", "empty key", &log);
+  std::string batch = wal::EmptyBatch();
+  wal::AppendBatchEntry(wal::RecordType::kPut, "c", "3", &batch);
+  wal::AppendBatchEntry(wal::RecordType::kDelete, "b", "", &batch);
+  wal::AppendBatchEntry(wal::RecordType::kPut, "c", "4", &batch);
+  wal::EncodeRecord(wal::RecordType::kBatch, "", batch, &log);
   return {"", log, log.substr(0, log.size() - 3)};
 }
 

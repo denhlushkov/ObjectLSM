@@ -20,6 +20,7 @@
 
 #include "generators.h"
 #include "lsm/db.h"
+#include "lsm/write_batch.h"
 #include "test_util.h"
 
 namespace lsm {
@@ -154,11 +155,13 @@ struct Step {
     kFlush,
     kCompact,
     kReopen,
-    kPinIterator
+    kPinIterator,
+    kBatch
   };
   Kind kind;
   std::string key;
-  std::string other;  // end of a scan, or value
+  std::string other;       // end of a scan, or value
+  std::vector<Op> writes;  // of a batch
 };
 
 rc::Gen<Step> AnyStep() {
@@ -173,6 +176,9 @@ rc::Gen<Step> AnyStep() {
                                 rc::gen::set(&Step::other, std::move(other)));
   };
   const auto none = rc::gen::just(std::string());
+  const auto batch = rc::gen::build<Step>(
+      rc::gen::set(&Step::kind, rc::gen::just(Step::kBatch)),
+      rc::gen::set(&Step::writes, rc::gen::arbitrary<std::vector<Op>>()));
   return rc::gen::weightedOneOf<Step>({{12, step(Step::kPut, test::Value())},
                                        {4, step(Step::kDelete, none)},
                                        {3, step(Step::kGet, none)},
@@ -181,7 +187,8 @@ rc::Gen<Step> AnyStep() {
                                        {3, step(Step::kFlush, none)},
                                        {1, step(Step::kCompact, none)},
                                        {1, step(Step::kReopen, none)},
-                                       {1, step(Step::kPinIterator, none)}});
+                                       {1, step(Step::kPinIterator, none)},
+                                       {3, batch}});
 }
 
 RC_GTEST_PROP(EngineProperty, AnySequenceOfCallsMatchesTheModel, ()) {
@@ -205,6 +212,7 @@ RC_GTEST_PROP(EngineProperty, AnySequenceOfCallsMatchesTheModel, ()) {
     }
   };
   int reopens = 0;
+  int batches = 0;
   for (const Step& step : steps) {
     switch (step.kind) {
       case Step::kPut:
@@ -249,6 +257,23 @@ RC_GTEST_PROP(EngineProperty, AnySequenceOfCallsMatchesTheModel, ()) {
         pinned = db->NewIterator();
         at_pin = ToEntries(model);
         break;
+      case Step::kBatch: {
+        WriteBatch batch;
+        for (const Op& op : step.writes) {
+          RC_ASSERT((op.is_delete ? batch.Delete(op.key)
+                                  : batch.Put(op.key, op.value))
+                        .ok());
+        }
+        RC_ASSERT(db->Write(batch).ok());
+        for (const Op& op : step.writes) {
+          model.erase(op.key);
+          if (!op.is_delete) {
+            model.emplace(op.key, op.value);
+          }
+        }
+        ++batches;
+        break;
+      }
     }
   }
   check_pinned();
@@ -259,6 +284,7 @@ RC_GTEST_PROP(EngineProperty, AnySequenceOfCallsMatchesTheModel, ()) {
   RC_ASSERT(db->CheckInvariants().ok());
   const EngineStats stats = db->GetStats();
   RC_CLASSIFY(reopens > 0, "reopened");
+  RC_CLASSIFY(batches > 0, "wrote a batch");
   RC_CLASSIFY(stats.compactions > 0, "compacted since the last open");
   RC_CLASSIFY(stats.level1_files > 1, "several Level-1 tables");
   RC_CLASSIFY(std::any_of(model.begin(), model.end(),

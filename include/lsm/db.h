@@ -3,9 +3,9 @@
 // Thread safety (design doc 2.3): every method may be called from any
 // number of threads at the same time, also while another one calls Close.
 // Only the destruction of the engine must come after every call returned.
-//  * Put and Delete are serialized by an internal mutex: the writes have one
-//    order, the one of the WAL. They wait while the previous MemTable is
-//    being flushed or Level 0 is full.
+//  * Put, Delete and Write are serialized by an internal mutex: the writes
+//    have one order, the one of the WAL. They wait while the previous
+//    MemTable is being flushed or Level 0 is full.
 //  * Get, Scan and NewIterator pin the MemTables and the set of tables
 //    without a lock, and never wait for a writer, a flush or a compaction to
 //    finish. Reads of table files share the block cache and the cache of open
@@ -31,6 +31,7 @@
 #include "lsm/iterator.h"
 #include "lsm/options.h"
 #include "lsm/status.h"
+#include "lsm/write_batch.h"
 
 namespace lsm {
 
@@ -76,6 +77,13 @@ class StorageEngine {
   // in the WAL and is recovered by the next Open.
   virtual Status Put(std::string_view key, std::string_view value) = 0;
   virtual Status Delete(std::string_view key) = 0;
+
+  // Applies the writes of batch atomically (lsm/write_batch.h): a read sees
+  // all of them or none, and Open after a crash recovers all of them or none.
+  // The batch is one WAL record, synced once with sync_wal. An empty batch
+  // writes nothing. Errors as for Put. A batch whose write failed with an I/O
+  // error may still be recovered by the next Open, but all of it or none.
+  virtual Status Write(const WriteBatch& batch) = 0;
 
   // OK and *value, or NotFound if the key has no value (never written, or
   // deleted; a key above kMaxKeySize was never written). Any other status is

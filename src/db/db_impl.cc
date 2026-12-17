@@ -11,6 +11,7 @@
 #include "db/filename.h"
 #include "db/level_iterator.h"
 #include "db/recovery.h"
+#include "db/write_batch_internal.h"
 #include "filter/bloom_filter.h"
 
 namespace lsm {
@@ -298,21 +299,48 @@ void DBImpl::RemoveObsoleteFiles(bool at_open) {
 // ---------------------------------------------------------------------------
 
 Status DBImpl::Put(std::string_view key, std::string_view value) {
-  return Write(kTypeValue, key, value);
+  return WriteOne(kTypeValue, key, value);
 }
 
 Status DBImpl::Delete(std::string_view key) {
-  return Write(kTypeDeletion, key, {});
+  return WriteOne(kTypeDeletion, key, {});
 }
 
-Status DBImpl::Write(ValueType type, std::string_view key,
-                     std::string_view value) {
+Status DBImpl::WriteOne(ValueType type, std::string_view key,
+                        std::string_view value) {
   if (key.size() > kMaxKeySize) {
     return Status::InvalidArgument("key is larger than kMaxKeySize");
   }
   if (value.size() > kMaxValueSize) {
     return Status::InvalidArgument("value is larger than kMaxValueSize");
   }
+  return WriteRecord(
+      1,
+      [&] {
+        return type == kTypeValue ? log_->AddPut(key, value)
+                                  : log_->AddDelete(key);
+      },
+      [&](SequenceNumber seq) { return mem_->Add(seq, type, key, value); });
+}
+
+Status DBImpl::Write(const WriteBatch& batch) {
+  if (batch.Empty()) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (closed_.load(std::memory_order_relaxed)) {
+      return ClosedError();
+    }
+    return bg_error_;  // nothing to write, but writes fail after an error
+  }
+  // Its writes are within the limits: WriteBatch checked each of them.
+  const std::string_view record = WriteBatchInternal::Contents(batch);
+  return WriteRecord(
+      batch.Count(), [&] { return log_->AddBatch(record); },
+      [&](SequenceNumber first) { return InsertBatch(record, first, *mem_); });
+}
+
+template <typename LogRecord, typename Insert>
+Status DBImpl::WriteRecord(uint64_t count, const LogRecord& log_record,
+                           const Insert& insert) {
   std::unique_lock<std::mutex> lock(mutex_);
   if (closed_.load(std::memory_order_relaxed)) {
     return ClosedError();
@@ -321,23 +349,25 @@ Status DBImpl::Write(ValueType type, std::string_view key,
   if (!s.ok()) {
     return s;
   }
-  const SequenceNumber seq = versions_->last_sequence() + 1;
-  if (seq > kMaxSequenceNumber) {
+  const SequenceNumber last = versions_->last_sequence();
+  if (count > kMaxSequenceNumber - last) {
     return Status::InvalidArgument("sequence numbers exhausted");
   }
-  s = type == kTypeValue ? log_->AddPut(key, value) : log_->AddDelete(key);
+  s = log_record();
   if (!s.ok()) {
     // The log may end in a partial record now; nothing may follow it.
     SetBackgroundError(s);
     return s;
   }
-  s = mem_->Add(seq, type, key, value);
+  s = insert(last + 1);
   if (!s.ok()) {
-    // The WAL holds a record the MemTable lacks; stop accepting writes.
+    // The WAL holds a record the MemTable lacks; stop accepting writes. The
+    // writes of it that are in the MemTable stay invisible: their sequence
+    // numbers are never published.
     SetBackgroundError(s);
     return s;
   }
-  PublishSequence(seq);
+  PublishSequence(last + count);
   return Status::OK();
 }
 

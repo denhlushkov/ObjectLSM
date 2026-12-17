@@ -123,6 +123,78 @@ TEST(EngineConcurrencyTest, KeyThatIsNeverDeletedIsAlwaysFound) {
   EXPECT_EQ(GetString(db.get(), "k"), std::to_string(i - 1));
 }
 
+// Each batch writes "n" to every key, or deletes them all, while flushes and
+// compactions run. A scan reads one moment, so it sees one batch whole: every
+// key with the same value, or no key. A later scan of the same thread never
+// sees an earlier batch.
+TEST(EngineConcurrencyTest, BatchIsSeenWholeOrNotAtAll) {
+  auto env = NewMemEnv();
+  Options options;
+  options.env = env.get();
+  options.write_buffer_size = 4096;
+  options.level0_compaction_trigger = 2;
+  std::unique_ptr<StorageEngine> db;
+  ASSERT_OK(StorageEngine::Open(kDb, options, &db));
+  constexpr int kKeys = 8;
+  auto key = [](int k) { return "key" + std::to_string(k); };
+
+  Failures failures;
+  std::atomic<bool> done{false};
+  std::vector<std::thread> threads;
+  const int processors =
+      static_cast<int>(std::max(2u, std::thread::hardware_concurrency()));
+  for (int i = 0; i < processors; ++i) {
+    threads.emplace_back([&, i] {
+      for (int last = 0; !done;) {
+        auto it = i % 2 == 0 ? db->Scan("key", "kez") : db->NewIterator();
+        it->SeekToFirst();
+        KVMap seen;
+        for (; it->Valid(); it->Next()) {
+          seen.emplace(it->key(), it->value());
+        }
+        if (!it->status().ok()) {
+          failures.Add("scan: " + it->status().to_string());
+          continue;
+        }
+        const bool all = seen.size() == kKeys;
+        const std::string value = all ? seen.begin()->second : "";
+        if (!seen.empty() &&
+            (!all || std::any_of(seen.begin(), seen.end(),
+                                 [&](auto& e) { return e.second != value; }))) {
+          failures.Add("a scan sees part of a batch: " +
+                       std::to_string(seen.size()) + " keys");
+        }
+        const int version = all ? std::stoi(value) : 0;
+        if (all && version < last) {
+          failures.Add("batch " + value + " after batch " +
+                       std::to_string(last));
+        }
+        last = std::max(last, version);
+      }
+    });
+  }
+  const auto until =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  for (int n = 1; n <= 3000 && std::chrono::steady_clock::now() < until; ++n) {
+    WriteBatch batch;
+    for (int k = 0; k < kKeys; ++k) {
+      // Every fifth batch deletes all; the others write in another order.
+      EXPECT_OK(n % 5 == 0
+                    ? batch.Delete(key(k))
+                    : batch.Put(key((k + n) % kKeys), std::to_string(n)));
+    }
+    EXPECT_OK(db->Write(batch));
+    if (n % 7 == 0) {
+      EXPECT_OK(n % 14 == 0 ? db->CompactAll() : db->FlushMemTable());
+    }
+  }
+  done = true;
+  for (auto& t : threads) {
+    t.join();
+  }
+  ASSERT_OK(db->CheckInvariants());
+}
+
 // Two threads write and delete the same keys. The writes have one order, so
 // of the values of one writer no reader sees an older one after a newer one,
 // and both writers, the files and a reopened database agree on the last one.

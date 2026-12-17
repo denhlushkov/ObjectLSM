@@ -1,7 +1,9 @@
 // DBImpl: the StorageEngine implementation (design doc, sections 2.3, 3).
 //
-// Write path (3.1): under mutex_, assign the next sequence number, append
-// the record to the WAL, insert it into the MemTable, publish the sequence.
+// Write path (3.1): under mutex_, assign the next sequence numbers (one for
+// each write of a batch), append one record to the WAL, insert the writes
+// into the MemTable, then publish the last sequence number: a reader sees
+// the whole record or nothing of it.
 // When the MemTable is full it becomes immutable, a new MemTable and a new
 // WAL file are started, and the background thread flushes it into a
 // Level-0 table. When Level 0 holds level0_compaction_trigger tables the
@@ -49,6 +51,7 @@ class DBImpl final : public StorageEngine {
 
   Status Put(std::string_view key, std::string_view value) override;
   Status Delete(std::string_view key) override;
+  Status Write(const WriteBatch& batch) override;
   Status Get(std::string_view key, std::string* value) override;
   std::unique_ptr<Iterator> Scan(std::string_view start_key,
                                  std::string_view end_key) override;
@@ -90,7 +93,13 @@ class DBImpl final : public StorageEngine {
   Status StartSession(const std::vector<FileMetaData>& replayed_tables);
 
   // --- Writes ---------------------------------------------------------------
-  Status Write(ValueType type, std::string_view key, std::string_view value);
+  Status WriteOne(ValueType type, std::string_view key, std::string_view value);
+  // Takes mutex_ and makes room; then appends a WAL record with log_record(),
+  // adds `count` writes to the MemTable with insert(first sequence number)
+  // and publishes them. An error of either step stops all writes.
+  template <typename LogRecord, typename Insert>
+  Status WriteRecord(uint64_t count, const LogRecord& log_record,
+                     const Insert& insert);
   // REQUIRES: mutex_ held (through lock). Makes room in the MemTable,
   // switching to a new one (and a new WAL) if it is full; waits while the
   // previous MemTable is still being flushed or Level 0 is too large.

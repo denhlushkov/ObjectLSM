@@ -33,6 +33,7 @@ set(LSM_UNIT_TESTS
   recovery_test.cc
   file_cache_test.cc
   engine_test.cc
+  write_batch_test.cc
   engine_files_test.cc
   engine_fault_test.cc
   engine_concurrency_test.cc
