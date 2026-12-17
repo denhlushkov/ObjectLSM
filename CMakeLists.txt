@@ -91,6 +91,7 @@ add_library(lsm STATIC
   src/env/mem_env.cc
   src/objstore/object_store.cc
   src/objstore/mem_object_store.cc
+  src/objstore/local_object_store.cc
   src/format/dbformat.cc
   src/db/filename.cc
   src/db/builder.cc
