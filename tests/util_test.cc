@@ -263,6 +263,8 @@ TEST(StatusTest, EachCodeHasItsPredicate) {
   EXPECT_IO_ERROR(Status::IOError("x"));
   EXPECT_INVALID_ARGUMENT(Status::InvalidArgument("x"));
   EXPECT_NOT_SUPPORTED(Status::NotSupported("x"));
+  EXPECT_ALREADY_EXISTS(Status::AlreadyExists("x"));
+  EXPECT_TRUE(Status::AlreadyExists("x").is_already_exists());
   EXPECT_FALSE(Status::NotFound("x").ok());
   EXPECT_FALSE(Status::NotFound("x").is_corruption());
 }
@@ -286,6 +288,7 @@ TEST(StatusTest, EveryCodeHasItsOwnText) {
       {StatusCode::kIOError, "IO error", "kIOError"},
       {StatusCode::kInvalidArgument, "Invalid argument", "kInvalidArgument"},
       {StatusCode::kNotSupported, "Not supported", "kNotSupported"},
+      {StatusCode::kAlreadyExists, "Already exists", "kAlreadyExists"},
   };
   for (const auto& c : kCodes) {
     EXPECT_EQ(Status(c.code, "").to_string(), c.text);

@@ -16,6 +16,9 @@ enum class StatusCode {
   // Extension over the design doc: a file written by a newer format version
   // (distinguishable from a damaged file).
   kNotSupported = 5,
+  // A conditional write found its target taken: an object store write in
+  // WriteMode::kIfAbsent to a key that already names an object.
+  kAlreadyExists = 6,
 };
 
 // [[nodiscard]]: an ignored Status is a compiler warning. Deliberate
@@ -41,6 +44,9 @@ class [[nodiscard]] Status {
   static Status NotSupported(std::string_view msg = {}) {
     return Status(StatusCode::kNotSupported, msg);
   }
+  static Status AlreadyExists(std::string_view msg = {}) {
+    return Status(StatusCode::kAlreadyExists, msg);
+  }
 
   bool ok() const { return code_ == StatusCode::kOk; }
   bool is_not_found() const { return code_ == StatusCode::kNotFound; }
@@ -50,6 +56,7 @@ class [[nodiscard]] Status {
     return code_ == StatusCode::kInvalidArgument;
   }
   bool is_not_supported() const { return code_ == StatusCode::kNotSupported; }
+  bool is_already_exists() const { return code_ == StatusCode::kAlreadyExists; }
 
   StatusCode code() const { return code_; }
   const std::string& message() const { return msg_; }
