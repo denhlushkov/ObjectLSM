@@ -5,3 +5,5 @@ compile_commands.json
 *.swp
 .vscode/
 .idea/
+*.pdf
+*_FEEDBACK.md

@@ -202,3 +202,8 @@ with GCC (there also against RocksDB), with clang under ASan+UBSan and under
 TSan, and with MinGW on Windows; it also runs Valgrind, the coverage gate,
 libFuzzer on every target, Mull and the benchmarks. It starts on a push to
 `main`, on a pull request, and by hand (Actions → CI → Run workflow).
+
+## License
+
+lsm-hdv is licensed under the [Apache License, Version 2.0](LICENSE).
+Copyright 2026 Denys Hlushkov; see [NOTICE](NOTICE).
