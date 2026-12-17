@@ -10,7 +10,8 @@ verification catalogue, and the results of the quality gates.
 
 The engine is moving its storage to object stores such as Amazon S3: see
 [docs/OBJECT_STORE.md](docs/OBJECT_STORE.md) for the design and the roadmap.
-Its first phase, the object store interface, is implemented.
+Its first two phases are implemented: the object store interface, and atomic
+write batches.
 
 ## Status
 
@@ -23,12 +24,12 @@ All milestones **M0–M5** of the design are implemented:
 | `src/objstore/` | Object store abstraction ([include/lsm/object_store.h](include/lsm/object_store.h)) with atomic and conditional writes: in memory (`NewMemObjectStore()`) and in a local directory (`NewLocalObjectStore()`) |
 | `src/format/` | Internal keys (user key, sequence number, type) and their order |
 | `src/memtable/` | Concurrent SkipList (p = 1/4, max height 16, bidirectional iterators); MemTable with tombstones and a flush threshold |
-| `src/wal/` | Write-ahead log writer and reader: versioned file header, header and record CRCs, torn-tail detection |
+| `src/wal/` | Write-ahead log writer and reader: versioned file header, header and record CRCs, torn-tail detection, batch records |
 | `src/filter/` | Bloom filter: 10 bits/key and 7 probes using Kirsch–Mitzenmacher double hashing |
 | `src/cache/` | Sharded LRU block cache (hash table + intrusive doubly linked list); cache of open table files (`max_open_files`) |
 | `src/sstable/` | Prefix-compressed data blocks with restart points; index, filter and a versioned footer; table builder and reader |
 | `src/compaction/` | K-way merging iterator, compaction iterator, Level 0 → Level 1 compaction |
-| `src/db/` | File names, flush, MANIFEST/CURRENT (`VersionSet`), WAL replay (`recovery`), the `StorageEngine` (`DBImpl`) with one background thread, snapshot iterators |
+| `src/db/` | File names, flush, MANIFEST/CURRENT (`VersionSet`), WAL replay (`recovery`), the `StorageEngine` (`DBImpl`) with one background thread, snapshot iterators, `WriteBatch` |
 
 The public API is in [include/lsm/db.h](include/lsm/db.h):
 
@@ -40,6 +41,10 @@ s = db->Put("key", "value");
 std::string value;
 s = db->Get("key", &value);           // OK, or NotFound
 s = db->Delete("key");
+lsm::WriteBatch batch;                // atomic: all of it or none, also after a crash
+s = batch.Put("a", "1");
+s = batch.Delete("b");
+s = db->Write(batch);
 for (auto it = db->Scan("a", "m"); it->Valid(); it->Next()) {  // [a, m)
   // it->key(), it->value(); check it->status() at the end
 }
@@ -56,6 +61,11 @@ in that order. The contracts are in the comments of
 together, with `Corruption` and the name of the file, and changes nothing.
 The end of the newest log may be cut off: that is what a crash leaves. Files
 in the directory that the engine did not write are ignored and kept.
+
+Logs and manifests are written in WAL format version 2, which added the
+records of write batches. This version reads databases of the version before
+it; that one refuses a database once this version has opened it, with
+`NotSupported`.
 
 ## Building and testing
 

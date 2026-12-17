@@ -64,6 +64,10 @@ request per 100 ms is about 26 million.
 
 A full MemTable becomes a table that is uploaded as `sst/<n>.sst`.
 
+A `WriteBatch` (phase 2) is one record of the WAL, so it is in one `wal/<n>`
+object whole: recovery applies all of its writes or none. The records of a
+group are the same records as in a local log; a group is a sequence of them.
+
 ### 3.3. Reads
 
 ```text
@@ -199,7 +203,7 @@ under TSan.
 | Phase | Content | Status |
 |---|---|---|
 | 1 | `ObjectStore` interface, memory and local stores, fault injection, contract tests | **Done** |
-| 2 | Atomic write batches (`WriteBatch`): several keys in one WAL record | Planned |
+| 2 | Atomic write batches (`WriteBatch`): several keys in one WAL record (WAL format version 2) | **Done** |
 | 3 | Tables in the object store: uploaded when finished, read by range through the block cache; WAL and MANIFEST stay on the local disk | Planned |
 | 4 | Manifests and WAL in the object store with epochs and fencing (3.4); the local disk becomes optional | Planned |
 | 5 | S3 store: HTTP client, Signature V4, conditional and multipart uploads, retries with backoff; an optional dependency; CI against MinIO in a container | Planned |

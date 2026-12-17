@@ -111,17 +111,19 @@
 
 ### 4.1. Формат запису WAL (Write-Ahead Log Record)
 
-WAL-файл починається з 8-байтового заголовка: magic `"LSML"` (4 байти) і версія формату `uint32` LE (= 1). Далі йдуть записи; кожен запис має наступну байтову структуру (уточнено під час реалізації, див. 9.3):
+WAL-файл починається з 8-байтового заголовка: magic `"LSML"` (4 байти) і версія формату `uint32` LE (= 2; рушій читає також версію 1, див. 9.2, п. 2). Далі йдуть записи; кожен запис має наступну байтову структуру (уточнено під час реалізації, див. 9.3):
 
 - **Record CRC32** (4 байти, зміщення 0): IEEE 802.3 контрольна сума байтів [4, 13) запису (тип і довжини), ключа та значення.
-- **Record Type** (1 байт, зміщення 4): `0x01` для PUT, `0x02` для DELETE (Tombstone).
+- **Record Type** (1 байт, зміщення 4): `0x01` для PUT, `0x02` для DELETE (Tombstone), `0x03` для BATCH (лише у версії 2; довжина ключа дорівнює 0).
 - **Key Length** (4 байти, Little-Endian, зміщення 5).
 - **Value Length** (4 байти, Little-Endian, зміщення 9; для DELETE дорівнює 0).
 - **Header CRC32** (4 байти, зміщення 13): контрольна сума байтів [0, 13). Читач перевіряє її до того, як використати довжини, тож пошкоджена довжина дає `Corruption`, а не хибний «обрізаний кінець».
 - **Key Data** (Key Length байтів, ≤ 64 КіБ).
 - **Value Data** (Value Length байтів; ключ + значення ≤ 64 МіБ).
 
-Межі розмірів ключа й значення визначено в одному місці (`include/lsm/options.h`), їх перевіряють і письменник, і читач.
+Запис BATCH містить записи одного `WriteBatch`; відновлення застосовує їх усі або жодного. Його значення (≤ 256 МіБ, `kMaxBatchSize`) — `count` (`uint32` LE, ≥ 1) і стільки ж елементів `тип (1 байт: 0x01 PUT або 0x02 DELETE) | довжина ключа uint32 | довжина значення uint32 | ключ | значення` з тими самими правилами й межами, що й для записів PUT і DELETE; після останнього елемента нічого немає. Елементи отримують послідовні номери послідовності; читачі бачать пакет лише після того, як опубліковано номер останнього.
+
+Межі розмірів ключа, значення й пакета визначено в одному місці (`include/lsm/options.h`), їх перевіряють і письменник, і читач.
 
 ### 4.2. Математичні формули підсистем
 
@@ -186,7 +188,8 @@ enum class StatusCode {
     kCorruption = 2,
     kIOError = 3,
     kInvalidArgument = 4,
-    kNotSupported = 5   // файл новішої версії формату (не те саме, що пошкоджений)
+    kNotSupported = 5,  // файл новішої версії формату (не те саме, що пошкоджений)
+    kAlreadyExists = 6  // умовний запис в ObjectStore: об'єкт уже є
 };
 
 class [[nodiscard]] Status {
@@ -237,6 +240,9 @@ public:
 
     virtual Status Put(std::string_view key, std::string_view value) = 0;
     virtual Status Delete(std::string_view key) = 0;
+    // Атомарно: читання бачить усі записи пакета або жодного, відновлення
+    // після збою повертає всі або жодного (розширення, include/lsm/write_batch.h).
+    virtual Status Write(const WriteBatch& batch) = 0;
     // OK і *value, або NotFound (ключа немає чи його видалено).
     virtual Status Get(std::string_view key, std::string* value) = 0;
 
@@ -403,7 +409,7 @@ M0: Каркас проєкту & CI
 Кожне рішення перевіряє названий тест.
 
 1. **Сумісність формату.** Формат лише в стилі LevelDB і не читається LevelDB/RocksDB: контрольна сума — CRC-32 IEEE 802.3 (не CRC-32C з маскуванням), трейлер блоку без байта стиснення, футер з версією, прапорцями та ідентифікатором компаратора. Що правильно, вирішує розділ 4, а не код: `TableTest.MagicNumberKnownAnswer`, `FooterFieldsKnownAnswer`, `FirstDataBlockKnownAnswer`, `BlockTest.LayoutKnownAnswer`, `WalTest.RecordLayoutKnownAnswer`, `FileHeaderKnownAnswer`, `VersionEditTest.KnownAnswerForCounters` — очікувані байти виписано вручну з розділів 4.1, 4.3 і 9.3.
-2. **Версії форматів.** WAL має заголовок файлу з версією, таблиця — версію у футері. Файл іншої версії дає `Status::NotSupported`, а не `Corruption`, тож відновлення відрізняє чужий формат від пошкодження (`WalTest.OtherFormatVersionIsNotSupported`, `TableTest.OtherFormatVersionIsNotSupported`, `UnknownFlagIsNotSupported`).
+2. **Версії форматів.** WAL має заголовок файлу з версією, таблиця — версію у футері. Файл іншої версії дає `Status::NotSupported`, а не `Corruption`, тож відновлення відрізняє чужий формат від пошкодження (`WalTest.OtherFormatVersionIsNotSupported`, `TableTest.OtherFormatVersionIsNotSupported`, `UnknownFlagIsNotSupported`). Версія 2 WAL додала записи BATCH (4.1); письменник пише версію 2 (також MANIFEST), читач читає версії 1 і 2, а у файлі версії 1 тип `0x03` невідомий. Тож рушій відкриває бази попередньої версії, а попередня версія відмовляє базі, яку вже відкривав новий рушій, з `NotSupported`, а не з `Corruption` (`WalTest.Version1LogIsRead`, `BatchInAVersion1LogIsAnUnknownType`, `FileHeaderKnownAnswer`).
 3. **Файл записує, як його створено.** Футер таблиці містить прапорець «фільтр за user key» та ідентифікатор компаратора; MANIFEST — ім'я компаратора. Відкриття іншим компаратором чи в іншому режимі фільтра дає `InvalidArgument` (`TableTest.OtherComparatorIsInvalidArgument`, `OtherFilterModeIsInvalidArgument`, `VersionSetTest.OtherComparatorIsInvalidArgument`, `EngineTest.OtherComparatorIsRejectedAtOpen`).
 4. **Номери послідовності не зберігаються у WAL.** Рушій ніколи не дописує в наявний журнал: кожна MemTable і кожен `Open` починають новий WAL-файл. Запис MANIFEST після flush одночасно фіксує нову таблицю, номер першого живого WAL (`log_number`) і `last_sequence`. Replay призначає номери від `last_sequence + 1` у порядку файлів і записів, тож вони не перетинаються з номерами в таблицях, а вже скинутий у таблицю журнал не відтворюється повторно (`EngineTest.SequenceNumbersContinueAcrossReopen`, `ReopenReplaysTheWal`, `RecoveryFlushesALargeLogIntoSeveralTables`). Останній запис отримує номер 2⁵⁶ − 1; наступний `Put` дає `InvalidArgument`, а WAL, у якому записів більше, ніж лишилося номерів, — `Corruption` під час `Open` (`SequenceNumbersEndAtTheMaximum`, `ReplayPastTheLastSequenceNumberIsCorruption`).
 5. **Відновлення після `Corruption` у WAL.** Правило: `Open` відновлює підтверджені записи до якогось моменту без пропусків; бракувати можуть лише останні, які обірвав збій. Пошкоджений запис усередині журналу (помилка CRC, невідомий тип, DELETE зі значенням, довжина понад межі) — `Open` повертає `Corruption` з іменем файлу і не змінює жодного файлу; рішення лишається за користувачем (`EngineTest.DamagedWalRecordFailsOpenAndChangesNothing`, ціль фазингу `recovery`). Обірваний запис (torn tail) приймається: це запис, обрізаний кінцем файлу, або кінець журналу з самих нульових байтів будь-якої довжини, також журнал із самих нулів (файл виріс, а блоки не записані). Він можливий лише в останньому журналі, де є записи: якщо після обірваного журналу інший журнал містить запис, це `Corruption` (`ReplayLogsTest.TornTailOfTheNewestLogIsAccepted`, `TornLogFollowedByEmptyLogsIsAccepted`, `TornLogFollowedByAWriteIsCorruption`). Нулі, за якими йдуть ненульові байти, і запис, частину якого замінено нулями, — `Corruption`: такий кінець не відрізнити від пошкодження (`WalTest.ZeroFilledTailIsTornTail`, `LogOfZerosIsTornTail`, `ZerosFollowedByDataAreCorruption`, `EngineTest.TornWalTailIsRecoveredAndLaterWritesSurvive`). Обрізання найновішого журналу ззовні не відрізнити від обірваного запису; `Close` не записує в MANIFEST його розмір.
@@ -436,6 +442,7 @@ M0: Каркас проєкту & CI
 25. **Внутрішній ключ перевіряється в кожній збірці.** Пошук, якому передали ключ користувача замість внутрішнього, — помилка в коді рушія. `InternalKeyComparator::Compare` і `ExtractUserKey` перевіряють довжину ключа також у збірці Release і зупиняють процес із повідомленням, а не повертають хибне «не знайдено» (`InternalKeyDeathTest.KeyWithoutATagStopsTheProcess`, `SearchKeyDeathTest.UserKeyAsTheTargetStopsTheProcess`). Це одне порівняння чисел на виклик. Окремий тип для внутрішніх ключів не введено: блоки, таблиці й ітератори працюють з обома видами ключів, і майже кожен інтерфейс довелося б мати двічі.
 26. **Розмір MemTable** — це байти, зайняті записами, а не виділена пам'ять: арена виділяє блоки по 4 КіБ, і порожня MemTable не має рахуватися повною, коли `write_buffer_size` менший за блок (`ArenaTest.*`, `MemTableTest.SmallestWriteBufferHoldsSeveralEntries`, `FlushIsDueExactlyAtTheWriteBufferSize`).
 27. **Що рушій не виявляє.** Якщо хтось змінить вміст таблиці й перерахує CRC, то помилку структури блоку рушій помітить, а неправильний порядок ключів або змінені біти фільтра — ні: порівнювати сусідні ключі довелося б у кожному читанні. Випадкове пошкодження знаходить CRC, а кожну таблицю, яку пише сам рушій, перед публікацією перевіряє `VerifyTableFile`: порядок ключів, їх кількість, межі й фільтр (`VerifyTableFileTest.*`).
+28. **Пакети записів (`WriteBatch`, розширення).** Пакет — один запис WAL (BATCH, 4.1): контрольна сума покриває його цілим, тож обрізаний збоєм пакет губиться весь, а пакет з цілими контрольними сумами, але неправильною структурою — `Corruption`. Записи пакета отримують послідовні номери послідовності й потрапляють в одну MemTable; рушій публікує номер останнього лише після всіх, тож `Get`, `Scan` та ітератори бачать пакет цілим або не бачать зовсім. Відновлення ріже таблиці лише між записами WAL. `WriteBatch::Put`/`Delete` відмовляють понад межі ключа, значення й `kMaxBatchSize` (256 МіБ) з `InvalidArgument` і нічого не змінюють; з `sync_wal` пакет — один `fsync`; порожній пакет нічого не пише (`EngineTest.TornBatchIsRecoveredWholeOrNotAtAll`, `BatchCutByAFullDiskIsLostWhole`, `SyncedBatchIsSyncedOnce`, `EngineConcurrencyTest.BatchIsSeenWholeOrNotAtAll`, `ReplayLogsTest.BatchIsNotSplitAcrossTables`, `WalBatchTest.MalformedBatchIsRejectedWithItsReason`, `WriteBatchTest.PutUpToExactlyTheBatchSizeLimitIsAccepted`; навантаження `EngineCrashTest`, `EngineFaultTest`, `lsm_crashtest` і фазери `wal_reader`, `recovery` містять пакети).
 
 ### 9.3. Бінарні формати
 
@@ -445,7 +452,7 @@ M0: Каркас проєкту & CI
 - **Data Block.** Запис: `varint32 shared | varint32 non_shared | varint32 value_len | key_delta | value`; restart interval за замовчуванням 16 (`Options::block_restart_interval`); блок закінчується масивом `fixed32` restart-зміщень і їх кількістю. Читач перевіряє, що перше зміщення — 0, зміщення строго зростають і кожне вказує на початок запису з `shared == 0`.
 - **Index Block.** Ключ запису — найбільший ключ data-блоку; значення — `varint64 offset | varint64 size`. Restart interval індексу = 1.
 - **Bloom filter.** Бітовий масив (мінімум 64 біти) + 1 байт *k*; *k* = round(bits_per_key · ln 2), обмежено [1, 30]. Невідоме *k* трактується як «можливо присутній». Фільтр є лише тоді, коли рівні за компаратором ключі мають однакові байти (9.2, п. 24).
-- **MANIFEST і CURRENT.** MANIFEST має формат WAL (4.1) з більшою межею значення — 2³² − 1 байтів; кожен запис — PUT з порожнім ключем, значення якого — закодований `VersionEdit`: послідовність полів «тег `varint32` + значення»: 1 — ім'я компаратора, 2 — `log_number`, 3 — наступний номер файлу, 4 — `last_sequence`, 5 — видалений файл (рівень і номер), 6 — новий файл (рівень, номер, розмір, кількість записів, найменший і найбільший ключ), 7 — новий журнал (номер), 8 — закритий журнал (номер і остаточний розмір у байтах). `Corruption`: невідомий тег, обрізане поле, рівень поза [0, 2), номер файлу понад 2⁶⁰, номер послідовності понад 2⁵⁶ − 1, ключ без тегу. Поле, якого в записі немає, зберігає значення з попередніх записів; якщо жоден запис MANIFEST не містить `log_number`, наступного номера файлу або `last_sequence`, це `Corruption` (`VersionSetTest.ManifestThatLacksACounterIsCorruption`, `LaterEditWithoutCountersKeepsTheirValues`). Кожен `Open` пише новий MANIFEST зі знімком стану; `CURRENT` містить `MANIFEST-NNNNNN\n` і замінюється атомарно.
+- **MANIFEST і CURRENT.** MANIFEST має формат WAL (4.1) з більшою межею значення — 2³² − 1 байтів — і без записів BATCH; кожен запис — PUT з порожнім ключем, значення якого — закодований `VersionEdit`: послідовність полів «тег `varint32` + значення»: 1 — ім'я компаратора, 2 — `log_number`, 3 — наступний номер файлу, 4 — `last_sequence`, 5 — видалений файл (рівень і номер), 6 — новий файл (рівень, номер, розмір, кількість записів, найменший і найбільший ключ), 7 — новий журнал (номер), 8 — закритий журнал (номер і остаточний розмір у байтах). `Corruption`: невідомий тег, обрізане поле, рівень поза [0, 2), номер файлу понад 2⁶⁰, номер послідовності понад 2⁵⁶ − 1, ключ без тегу. Поле, якого в записі немає, зберігає значення з попередніх записів; якщо жоден запис MANIFEST не містить `log_number`, наступного номера файлу або `last_sequence`, це `Corruption` (`VersionSetTest.ManifestThatLacksACounterIsCorruption`, `LaterEditWithoutCountersKeepsTheirValues`). Кожен `Open` пише новий MANIFEST зі знімком стану; `CURRENT` містить `MANIFEST-NNNNNN\n` і замінюється атомарно.
 - **Імена файлів:** `NNNNNN.log` (WAL), `NNNNNN.sst` (таблиця), `NNNNNN.tmp` (файл до публікації), `MANIFEST-NNNNNN`, `CURRENT`, `LOCK`. `NNNNNN` — номер файлу від 1, щонайменше шість цифр; нулі попереду — лише до шести цифр. Файл з іншим іменем рушієві не належить (9.2, п. 20).
 
 ### 9.4. Відповідність тестів каталогу 6.2
