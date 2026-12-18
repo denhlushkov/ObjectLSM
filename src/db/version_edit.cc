@@ -16,6 +16,8 @@ enum Tag : uint32_t {
   kNewLog = 7,
   kClosedLog = 8,
   kTableStoreId = 9,
+  kWriter = 10,
+  kWalStart = 11,
 };
 
 bool GetLevel(std::string_view* input, int* level) {
@@ -46,6 +48,15 @@ void VersionEdit::EncodeTo(std::string* dst) const {
   if (table_store_id) {
     PutVarint32(dst, kTableStoreId);
     PutLengthPrefixedSlice(dst, *table_store_id);
+  }
+  if (writer) {
+    PutVarint32(dst, kWriter);
+    PutVarint64(dst, writer->epoch);
+    PutLengthPrefixedSlice(dst, writer->id);
+  }
+  if (wal_start) {
+    PutVarint32(dst, kWalStart);
+    PutVarint64(dst, *wal_start);
   }
   if (log_number) {
     PutVarint32(dst, kLogNumber);
@@ -107,6 +118,23 @@ Status VersionEdit::DecodeFrom(std::string_view input) {
         if (ok) {
           table_store_id = std::string(id);
         }
+        break;
+      }
+      case kWriter: {
+        WriterTag tag_value;
+        std::string_view id;
+        ok = GetVarint64(&input, &tag_value.epoch) && tag_value.epoch > 0 &&
+             GetLengthPrefixedSlice(&input, &id) && !id.empty();
+        if (ok) {
+          tag_value.id = std::string(id);
+          writer = std::move(tag_value);
+        }
+        break;
+      }
+      case kWalStart: {
+        uint64_t start = 0;
+        ok = GetVarint64(&input, &start) && start > 0;
+        wal_start = start;
         break;
       }
       case kLogNumber: {

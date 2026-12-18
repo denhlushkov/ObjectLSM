@@ -94,6 +94,7 @@ add_library(lsm STATIC
   src/objstore/local_object_store.cc
   src/format/dbformat.cc
   src/db/filename.cc
+  src/db/object_log.cc
   src/db/builder.cc
   src/db/version_edit.cc
   src/db/version_set.cc

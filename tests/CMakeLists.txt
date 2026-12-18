@@ -20,6 +20,7 @@ set(LSM_UNIT_TESTS
   env_test.cc
   object_store_test.cc
   table_store_test.cc
+  object_log_test.cc
   arena_skiplist_test.cc
   memtable_test.cc
   wal_test.cc

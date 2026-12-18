@@ -89,6 +89,31 @@ TEST(VersionEditTest, KnownAnswerForLogs) {
                                       9));
 }
 
+// Of a diskless database (db/object_log.h): tag 10, the writer (varint64
+// epoch, length-prefixed id); tag 11, the WAL start.
+TEST(VersionEditTest, KnownAnswerForTheWriterAndTheWalStart) {
+  VersionEdit edit;
+  edit.writer = WriterTag{300, "id"};
+  edit.wal_start = 5;
+  EXPECT_EQ(Encode(edit), std::string("\x0a\xac\x02\x02id"
+                                      "\x0b\x05",
+                                      8));
+  VersionEdit decoded;
+  ASSERT_OK(decoded.DecodeFrom(Encode(edit)));
+  EXPECT_EQ(decoded.writer, edit.writer);
+  EXPECT_EQ(decoded.wal_start, edit.wal_start);
+}
+
+TEST(VersionEditTest, WriterNeedsAnEpochAndAnIdAndTheWalStartIsPositive) {
+  VersionEdit decoded;
+  EXPECT_OK(decoded.DecodeFrom(std::string("\x0a\x01\x01x\x0b\x01", 6)));
+  EXPECT_CORRUPTION(decoded.DecodeFrom(std::string("\x0a\x00\x01x", 4)));
+  EXPECT_CORRUPTION(decoded.DecodeFrom(std::string("\x0a\x01\x00", 3)));
+  EXPECT_CORRUPTION(decoded.DecodeFrom(std::string("\x0a\x01", 2)));
+  EXPECT_CORRUPTION(decoded.DecodeFrom(std::string("\x0b\x00", 2)));
+  EXPECT_CORRUPTION(decoded.DecodeFrom(std::string("\x0b", 1)));
+}
+
 TEST(VersionEditTest, RoundTripsEveryField) {
   VersionEdit edit;
   edit.comparator_name = "lsm.BytewiseComparator";

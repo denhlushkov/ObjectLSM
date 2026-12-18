@@ -14,9 +14,14 @@
 //   9 table store id     length-prefixed string, not empty: the tables are
 //                        objects of an object store, whose IDENTITY holds
 //                        this id (db/table_store.h)
+//  10 writer             varint64 epoch (>= 1) | lp id (not empty): the
+//                        writer that owns a database in an object store
+//                        (db/object_log.h)
+//  11 WAL start          varint64 (>= 1): the first WAL object of a database
+//                        in an object store whose writes are not in tables
 // Corruption: an unknown tag, a truncated field, a level outside
-// [0, kNumLevels), a file number above kMaxFileNumber, or a smallest or
-// largest key that is not an internal key.
+// [0, kNumLevels), a file number above kMaxFileNumber, a smallest or largest
+// key that is not an internal key, or a value of 10 or 11 out of its range.
 #pragma once
 
 #include <cstdint>
@@ -41,12 +46,28 @@ inline constexpr int kNumLevels = 2;  // Level 0 (flushes) and Level 1
 inline constexpr EntryLimits kManifestLimits{kMaxKeySize, UINT32_MAX,
                                              /*max_batch_size=*/0};
 
+// The writer of a database in an object store (docs/OBJECT_STORE.md 3.4).
+// Each Open takes the database over with the next epoch; the id, random,
+// tells this writer's objects from any other's.
+struct WriterTag {
+  uint64_t epoch = 0;
+  std::string id;
+
+  friend bool operator==(const WriterTag& a, const WriterTag& b) {
+    return a.epoch == b.epoch && a.id == b.id;
+  }
+};
+
 class VersionEdit {
  public:
   std::optional<std::string> comparator_name;
   // Present in every snapshot of a database whose tables are in an object
   // store (db/table_store.h).
   std::optional<std::string> table_store_id;
+  // Present in every manifest of a database that lives in an object store
+  // (db/object_log.h), and only there.
+  std::optional<WriterTag> writer;
+  std::optional<uint64_t> wal_start;
   std::optional<FileNumber> log_number;
   std::optional<FileNumber> next_file_number;
   std::optional<SequenceNumber> last_sequence;
