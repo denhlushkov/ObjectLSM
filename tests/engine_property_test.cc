@@ -20,6 +20,7 @@
 
 #include "generators.h"
 #include "lsm/db.h"
+#include "lsm/object_store.h"
 #include "lsm/write_batch.h"
 #include "test_util.h"
 
@@ -95,11 +96,21 @@ void CheckGet(StorageEngine* db, const Model& model, const std::string& key) {
   }
 }
 
+// Half of the runs keep the tables in an object store.
+std::unique_ptr<ObjectStore> AnyObjectStore() {
+  return *rc::gen::arbitrary<bool>() ? NewMemObjectStore() : nullptr;
+}
+
 // Small files and buffers, so that a history of some dozens of operations
 // passes through every part of the engine.
-Options AnyOptions(Env* env) {
+// With a store, the tables are objects in it.
+Options AnyOptions(Env* env, ObjectStore* store) {
   Options options;
   options.env = env;
+  if (store != nullptr) {
+    options.object_store = store;
+    options.object_prefix = "db/";
+  }
   options.write_buffer_size = *Full(rc::gen::inRange<size_t>(1024, 8192));
   options.block_size = *Full(rc::gen::inRange<size_t>(16, 512));
   options.block_restart_interval = *Full(rc::gen::inRange(1, 17));
@@ -118,7 +129,8 @@ Options AnyOptions(Env* env) {
 RC_GTEST_PROP(EngineProperty, P04_ScanIsTheSameAfterCompaction,
               (const std::vector<Op>& ops)) {
   auto env = NewMemEnv();
-  Options options = AnyOptions(env.get());
+  auto store = AnyObjectStore();
+  Options options = AnyOptions(env.get(), store.get());
   options.level0_compaction_trigger = 1000;  // compact only when asked
   options.level0_stop_writes_trigger = 1001;
   const int flush_every = *Full(rc::gen::inRange(1, 30));
@@ -195,7 +207,8 @@ RC_GTEST_PROP(EngineProperty, AnySequenceOfCallsMatchesTheModel, ()) {
   static const test::ReverseComparator reverse;
   static const test::CaseFoldComparator case_fold;
   auto env = NewMemEnv();
-  Options options = AnyOptions(env.get());
+  auto store = AnyObjectStore();
+  Options options = AnyOptions(env.get(), store.get());
   options.comparator = *rc::gen::element<const Comparator*>(
       BytewiseComparator(), &reverse, &case_fold);
   const auto steps = *rc::gen::container<std::vector<Step>>(AnyStep());
@@ -440,8 +453,10 @@ constexpr int kConcurrentWrites = 500;  // of each writer
 // call, or one that ran during the call.
 RC_GTEST_PROP(EngineProperty, P02_ReadAfterDeleteWithConcurrentThreads, ()) {
   auto env = NewMemEnv();
+  auto store = AnyObjectStore();
   std::unique_ptr<StorageEngine> db;
-  RC_ASSERT(StorageEngine::Open(kDb, AnyOptions(env.get()), &db).ok());
+  RC_ASSERT(
+      StorageEngine::Open(kDb, AnyOptions(env.get(), store.get()), &db).ok());
   Writer writers[2] = {{OpsOfWriter(0), kConcurrentWrites},
                        {OpsOfWriter(1), kConcurrentWrites}};
   std::vector<std::pair<const Writer*, std::string>> keys;
@@ -483,7 +498,8 @@ RC_GTEST_PROP(EngineProperty, P02_ReadAfterDeleteWithConcurrentThreads, ()) {
     }
     RC_ASSERT(db->Close().ok());
     db.reset();
-    RC_ASSERT(StorageEngine::Open(kDb, AnyOptions(env.get()), &db).ok());
+    RC_ASSERT(
+        StorageEngine::Open(kDb, AnyOptions(env.get(), store.get()), &db).ok());
   }
   RC_CLASSIFY(absent > 0, "some Get found nothing");
 }
@@ -495,8 +511,10 @@ RC_GTEST_PROP(EngineProperty, P02_ReadAfterDeleteWithConcurrentThreads, ()) {
 RC_GTEST_PROP(EngineProperty, P03_StrictlyIncreasingKeysWithConcurrentThreads,
               ()) {
   auto env = NewMemEnv();
+  auto store = AnyObjectStore();
   std::unique_ptr<StorageEngine> db;
-  RC_ASSERT(StorageEngine::Open(kDb, AnyOptions(env.get()), &db).ok());
+  RC_ASSERT(
+      StorageEngine::Open(kDb, AnyOptions(env.get(), store.get()), &db).ok());
   Writer writers[2] = {{OpsOfWriter(0), kConcurrentWrites},
                        {OpsOfWriter(1), kConcurrentWrites}};
   const auto ranges = *rc::gen::nonEmpty(
