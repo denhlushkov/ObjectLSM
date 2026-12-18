@@ -96,6 +96,8 @@ replaced by a rename. An object store has neither. Instead:
    object carries the writer's epoch and a unique id, and a writer that gets
    `AlreadyExists` reads the object back to tell its own from a rival's.
 
+Phase 4 implements this; 6.3 describes how, with the cases it adds.
+
 ### 3.5. Compaction and garbage collection
 
 Compaction reads tables and writes new ones, as today; it can run on a
@@ -203,7 +205,7 @@ under TSan.
 With `Options::object_store` set, every table of the database is an object
 of that store, under `Options::object_prefix` (empty, or ending in `/`).
 The WAL, the manifest, `CURRENT` and `LOCK` stay in the local directory, as
-before; phase 4 moves them.
+before. A diskless database (6) has no directory at all.
 
 ```text
 <prefix>IDENTITY            the id of the database that owns the prefix
@@ -282,7 +284,7 @@ and the index block are read together for local tables as well.
 
 - The local disk holds each table while it is written and checked.
 - Without the local directory the tables are useless: the manifest is
-  there. Phase 4 moves it.
+  there. A diskless database (6) needs no directory.
 - A failed upload stops the engine, like a failed write of a local table;
   retries with backoff belong to the store (phase 5).
 
@@ -308,21 +310,212 @@ and the index block are read together for local tables as well.
   object store: 40 kills and 59,530 operations on Windows, every
   acknowledged write recovered.
 
-## 6. Roadmap
+## 6. A diskless database (phase 4, implemented)
+
+`StorageEngine::Open` with an empty path and `Options::object_store` set
+opens a database that lives only in the store. It has no directory and
+writes no local file:
+
+```text
+<prefix>IDENTITY                        the id of the database (5.2)
+<prefix>manifest/00000000000000000042   a state of the database
+<prefix>wal/00000000000000001337        a group of writes, or a fence
+<prefix>sst/000123.sst                  a table
+```
+
+A database with a directory keeps it, and a diskless one stays diskless:
+`Open` refuses the other kind with `InvalidArgument`, by its `IDENTITY`.
+
+```cpp
+std::unique_ptr<lsm::ObjectStore> store;
+s = lsm::NewLocalObjectStore("/mnt/shared/objects", &store);  // S3: phase 5
+lsm::Options options;
+options.object_store = store.get();
+options.object_prefix = "databases/orders/";
+options.wal_upload_interval_ms = 100;  // the default
+std::unique_ptr<lsm::StorageEngine> db;
+s = lsm::StorageEngine::Open("", options, &db);  // "": no directory
+```
+
+### 6.1. Formats
+
+Both kinds of log object are written once, in `kIfAbsent` mode, and never
+changed ([src/db/object_log.h](../src/db/object_log.h)).
+
+- **A manifest object** is a log in the format of a local log, holding one
+  record: a PUT with an empty key whose value is a `VersionEdit` with the
+  whole state. It is a snapshot, not an edit, so `Open` reads one object
+  and the older ones can be deleted. Besides the fields of a local
+  manifest it has two new ones: tag 10, the **writer** (varint64 epoch
+  of at least 1, then the length-prefixed id: 32 random hexadecimal
+  digits), and tag 11, the **WAL start** (varint64 of at least 1: the
+  first WAL object whose writes are not in tables). Its log number is 0.
+- **A WAL object** is a 52-byte header and a log:
+
+  ```text
+  magic "LSMW" | format version u32 (1) | epoch u64 | writer id (32 bytes)
+  | CRC32 of the bytes before it u32            (little-endian)
+  ```
+
+  The log holds the records of one group: PUT, DELETE and BATCH records,
+  as in a local log. A **fence** is a WAL object with no records.
+
+### 6.2. Writes
+
+- A write appends its record to the open group in memory and inserts its
+  entries into the MemTable, under the engine's mutex as before.
+- The WAL thread uploads the groups one at a time, in order. The open group
+  is due once `wal_upload_interval_ms` (default 100, at most 60,000) has
+  passed since the previous upload started, and at once when `Sync`,
+  `Close` or a writer with `sync_wal` waits for it. The writes that arrive
+  during an upload form the next group, so with an interval of 0 the
+  engine commits in groups.
+- Without `sync_wal` a write returns, and is visible, at once. A crash of
+  the process loses the groups that were not uploaded yet. With `sync_wal`
+  a write returns, and becomes visible, once its group is uploaded, so a
+  reader never sees a write that a crash could take back.
+- A switch of the MemTable seals the open group: the group gets the next
+  id and waits in a queue for its upload, and the next MemTable's writes go
+  to a new group. A flush then records as the WAL start the first id of
+  the next MemTable, whether the groups before it are uploaded by then or
+  not. With `sync_wal` a flush first waits until every write of its
+  MemTable is uploaded: a compaction keeps only the newest write of a key,
+  so a table may hold only writes that readers can see.
+- An upload whose answer was lost is read back, and the same bytes count as
+  success. A failed upload stops the writes: a replay stops at the first
+  missing id, so nothing may follow it.
+
+### 6.3. Taking over, and fencing the writer before
+
+`Open` makes the opening process the only writer:
+
+1. It lists `manifest/` and reads the newest one, n. If there is none, it
+   creates the database, provided that the prefix has no `IDENTITY`.
+2. It writes manifest n+1 in `kIfAbsent` mode: the same state, with the
+   next epoch and its own new id. If another writer took n+1 first, it
+   starts over, at most 100 times in all.
+3. It lists `manifest/` after n+1. A writer that took the database over
+   since the first listing may have deleted its own claim of n+1 already,
+   which let this claim in. A newer manifest means exactly that: the claim
+   is garbage, which no writer reads, and `Open` starts over.
+4. It claims `IDENTITY` (5.2) and opens the tables.
+5. It lists `wal/` from the WAL start and replays every object into
+   tables. The ids must follow one another without a gap. An object of a
+   later epoch than its own means that another writer took the database
+   over meanwhile (`Fenced`); an object of its own epoch, or of an epoch
+   below one before it, is `Corruption`.
+6. It writes a fence at the next id. If that id exists, because the writer
+   before uploaded it just now, it replays that object as well and tries
+   the next id.
+7. It writes manifest n+2: the replayed tables, and the WAL start after the
+   fence. It lists `manifest/` once more: if a newer writer took over
+   meanwhile, `Open` fails with `Fenced`. Then it deletes what became
+   obsolete (6.4).
+
+The writer before, perhaps a process that stalled and woke up, learns that
+it was fenced:
+
+- Its next WAL upload has the id of the fence and fails with
+  `AlreadyExists`. Fences are never deleted, so this holds however late it
+  wakes up.
+- Its next manifest has the number of the claim, n+1. If the new writer has
+  already deleted that manifest, the write succeeds, but no writer reads
+  it: `Open` reads the newest. So after each flush and compaction a writer
+  lists `manifest/` after its own manifest, and a newer one means `Fenced`.
+- `Fenced` is sticky: every later call returns it, `Close` included.
+
+Nothing the writer before does after that reaches the new writer:
+
+- With `sync_wal`, a write it acknowledged is in an uploaded object, which
+  the new writer replays. A later write fails.
+- Its compaction deletes the tables it replaced only after the listing of
+  `manifest/` found no newer manifest: the new writer's tables may still
+  use them. If the listing fails, they stay.
+- Each epoch numbers its tables from (epoch − 1) · 2^32 up, so the new
+  writer never picks a number that the writer before may still upload.
+- At `Open`, a table that the state does not use is deleted only after the
+  listing found no manifest newer than its own. A writer that takes the
+  database over later numbers its tables above every table listed, so the
+  listing holds none of its tables.
+
+### 6.4. What is deleted
+
+| Object | Deleted |
+|---|---|
+| Manifest | once the same writer wrote a newer one |
+| WAL object with writes | once the WAL start is past it |
+| Fence | never: a few dozen bytes for each `Open` |
+| Table | once no version uses it (5.1); a table that no manifest names, at the next `Open` |
+
+The background thread deletes, outside the mutex. A failed delete leaves an
+object that no writer reads. Such objects stay, as do the late objects of
+a fenced writer, until the garbage collection of phase 6.
+
+### 6.5. What writes cost
+
+| Operation | Requests |
+|---|---|
+| Writes without `sync_wal` | one PUT per group: at most one per interval, and one per switch of the MemTable |
+| A write with `sync_wal` | one PUT, shared with the writes that wait at the same time |
+| Flush | the table, the manifest, one listing of `manifest/`, and the deletes |
+| Compaction | the tables, the manifest, one listing, and the deletes |
+| `Open` | a listing of `manifest/` and a read of the newest, the claim and a listing after it, the identity, the tables (5.3), a listing of `wal/` and a read of each object, the fence, the manifest, a listing of `manifest/`, and the deletes |
+
+### 6.6. Limits of this phase
+
+- A table is written in memory before its upload: a flush needs up to
+  `write_buffer_size` of memory, a compaction up to `target_file_size`.
+- A manifest is written under the engine's mutex, so writes wait for that
+  request during a flush or a compaction.
+- `Open` writes its claim even if it then fails, e.g. with `Corruption`.
+- A failed upload stops the engine; retries with backoff belong to the
+  store (phase 5).
+- Each `Open` leaves a fence of about 60 bytes.
+
+### 6.7. Tests
+
+- [tests/object_log_test.cc](../tests/object_log_test.cc): the keys and
+  their order, both formats with known answers, every prefix and every
+  changed byte, the conditional write with its answer lost, the listings.
+- [tests/version_test.cc](../tests/version_test.cc): tags 10 and 11.
+- [tests/engine_diskless_test.cc](../tests/engine_diskless_test.cc): no
+  local file is touched; the options; the kinds of database do not mix;
+  reopen with and without `sync_wal`; what is deleted and that fences stay;
+  a crash loses only the groups not uploaded; the interval; a write with
+  `sync_wal` stays invisible until its upload; one request for each synced
+  write, fewer for concurrent ones; fencing: the writer before fails to
+  write, to flush and to compact, never deletes a table of the new writer,
+  and its WAL object that races the fence is replayed; table numbers by
+  epoch; a missing or damaged WAL object, a damaged manifest, an epoch that
+  is later or falls; races of `Open` with another writer at each request
+  that matters: a claim lost, the newest manifest deleted before its read,
+  a claim in a number that the other writer freed, a takeover at the end
+  of `Open`, a failed `Open` that still fences the writer before, a WAL
+  object deleted after its listing; every request of a workload failed in turn, with its
+  answer dropped or lost, the same during recovery and creation; a crash of
+  the process before every request of a workload.
+- The engine properties of `lsm_property_tests` run a third of their cases
+  on a diskless database, half of them with `sync_wal`, the concurrent ones
+  included. They found the bug that the flush with `sync_wal` now avoids.
+- `lsm_crashtest loop --diskless` kills a writer whose whole database is in
+  a local object store: 40 kills and 2,819 operations on Windows, every
+  acknowledged write recovered.
+
+## 7. Roadmap
 
 | Phase | Content | Status |
 |---|---|---|
 | 1 | `ObjectStore` interface, memory and local stores, fault injection, contract tests | **Done** |
 | 2 | Atomic write batches (`WriteBatch`): several keys in one WAL record (WAL format version 2) | **Done** |
 | 3 | Tables in the object store: uploaded when finished, read by range through the block cache; WAL and MANIFEST stay on the local disk | **Done** (5) |
-| 4 | Manifests and WAL in the object store with epochs and fencing (3.4); the local disk becomes optional | Planned |
+| 4 | Manifests and WAL in the object store with epochs and fencing (3.4); the local disk becomes optional | **Done** (6) |
 | 5 | S3 store: HTTP client, Signature V4, conditional and multipart uploads, retries with backoff; an optional dependency; CI against MinIO in a container | Planned |
 | 6 | Disk cache, delayed garbage collection, read-only replicas, checkpoints and clones, compaction that weighs request costs | Planned |
 
-## 7. Open questions
+## 8. Open questions
 
-- Whether the WAL interval and size become options of `Options` or of a
-  separate object storage configuration.
+- Whether a WAL group should also be uploaded once it reaches a size, not
+  only after `wal_upload_interval_ms`.
 - Which HTTP and TLS library the S3 store uses (libcurl with OpenSSL is the
   likely choice); the core library must keep building without it.
 - How a reader learns about new manifests: by polling `List`, or by a

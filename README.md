@@ -10,8 +10,9 @@ verification catalogue, and the results of the quality gates.
 
 The engine is moving its storage to object stores such as Amazon S3: see
 [docs/OBJECT_STORE.md](docs/OBJECT_STORE.md) for the design and the roadmap.
-Its first three phases are implemented: the object store interface, atomic
-write batches, and tables kept in an object store.
+Its first four phases are implemented: the object store interface, atomic
+write batches, tables kept in an object store, and a database that lives
+only in an object store, with a single writer that fences the one before.
 
 ## Status
 
@@ -29,7 +30,7 @@ All milestones **M0–M5** of the design are implemented:
 | `src/cache/` | Sharded LRU block cache (hash table + intrusive doubly linked list); cache of open table files (`max_open_files`) |
 | `src/sstable/` | Prefix-compressed data blocks with restart points; index, filter and a versioned footer; table builder and reader; buffered reads with readahead |
 | `src/compaction/` | K-way merging iterator, compaction iterator, Level 0 → Level 1 compaction |
-| `src/db/` | File names, flush, MANIFEST/CURRENT (`VersionSet`), WAL replay (`recovery`), the `StorageEngine` (`DBImpl`) with one background thread, snapshot iterators, `WriteBatch`, tables in an object store (`table_store`) |
+| `src/db/` | File names, flush, MANIFEST/CURRENT (`VersionSet`), WAL replay (`recovery`), the `StorageEngine` (`DBImpl`) with one background thread, snapshot iterators, `WriteBatch`, tables in an object store (`table_store`), the manifests and WAL objects of a diskless database (`object_log`) |
 
 The public API is in [include/lsm/db.h](include/lsm/db.h):
 
@@ -94,6 +95,32 @@ delete the first one's tables. A database keeps its tables where it was
 created: opening it with the other setting fails with `InvalidArgument`.
 An engine of the version before this one refuses such a database too: its
 manifest has a field that the older engine does not know (`Corruption`).
+
+## A database without a directory
+
+With an empty path, all of the database is objects of the store: the
+tables, the manifests and the WAL. Nothing is written to a local disk:
+
+```cpp
+options.object_store = store.get();
+options.object_prefix = "databases/orders/";
+options.wal_upload_interval_ms = 100;  // the default
+s = lsm::StorageEngine::Open("", options, &db);
+```
+
+Writes are collected in memory and uploaded as one WAL object per group: at
+most once per `wal_upload_interval_ms`, or at once when `Sync` or `Close`
+waits for them. Without `sync_wal` a write returns at once, and a crash of
+the process loses the writes not uploaded yet; with `sync_wal` it returns
+once its group is uploaded, and concurrent writes share one upload.
+
+`Open` takes the database over: it writes the next manifest with the next
+epoch, replays the WAL objects, and fences them with an empty one. A process
+that had the database open before fails from then on with `Fenced`, and
+none of its later writes reaches the database. Conditional writes
+(`If-None-Match: *` in S3) are all it needs: no lock service and no lease.
+The formats and the rules are in
+[docs/OBJECT_STORE.md](docs/OBJECT_STORE.md), section 6.
 
 ## Building and testing
 
@@ -170,6 +197,7 @@ the argument, or type `put KEY` and one space in the interactive shell;
 lsm_crashtest loop --rounds=200             # kill after 20-1000 ms, 200 times
 lsm_crashtest loop --rounds=50 --sync       # with fsync after every write
 lsm_crashtest loop --rounds=50 --objects    # tables in a local object store
+lsm_crashtest loop --rounds=50 --diskless   # all of it in a local object store
 ```
 
 Each round starts a writer process. The writer runs puts and deletes with
