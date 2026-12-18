@@ -19,6 +19,9 @@ enum class StatusCode {
   // A conditional write found its target taken: an object store write in
   // WriteMode::kIfAbsent to a key that already names an object.
   kAlreadyExists = 6,
+  // Another engine has taken over the database, which lives in an object
+  // store (docs/OBJECT_STORE.md 3.4): this one no longer writes to it.
+  kFenced = 7,
 };
 
 // [[nodiscard]]: an ignored Status is a compiler warning. Deliberate
@@ -47,6 +50,9 @@ class [[nodiscard]] Status {
   static Status AlreadyExists(std::string_view msg = {}) {
     return Status(StatusCode::kAlreadyExists, msg);
   }
+  static Status Fenced(std::string_view msg = {}) {
+    return Status(StatusCode::kFenced, msg);
+  }
 
   bool ok() const { return code_ == StatusCode::kOk; }
   bool is_not_found() const { return code_ == StatusCode::kNotFound; }
@@ -57,6 +63,7 @@ class [[nodiscard]] Status {
   }
   bool is_not_supported() const { return code_ == StatusCode::kNotSupported; }
   bool is_already_exists() const { return code_ == StatusCode::kAlreadyExists; }
+  bool is_fenced() const { return code_ == StatusCode::kFenced; }
 
   StatusCode code() const { return code_; }
   const std::string& message() const { return msg_; }

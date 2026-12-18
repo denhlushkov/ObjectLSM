@@ -265,6 +265,8 @@ TEST(StatusTest, EachCodeHasItsPredicate) {
   EXPECT_NOT_SUPPORTED(Status::NotSupported("x"));
   EXPECT_ALREADY_EXISTS(Status::AlreadyExists("x"));
   EXPECT_TRUE(Status::AlreadyExists("x").is_already_exists());
+  EXPECT_FENCED(Status::Fenced("x"));
+  EXPECT_TRUE(Status::Fenced("x").is_fenced());
   EXPECT_FALSE(Status::NotFound("x").ok());
   EXPECT_FALSE(Status::NotFound("x").is_corruption());
 }
@@ -289,6 +291,7 @@ TEST(StatusTest, EveryCodeHasItsOwnText) {
       {StatusCode::kInvalidArgument, "Invalid argument", "kInvalidArgument"},
       {StatusCode::kNotSupported, "Not supported", "kNotSupported"},
       {StatusCode::kAlreadyExists, "Already exists", "kAlreadyExists"},
+      {StatusCode::kFenced, "Fenced", "kFenced"},
   };
   for (const auto& c : kCodes) {
     EXPECT_EQ(Status(c.code, "").to_string(), c.text);

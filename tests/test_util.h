@@ -55,6 +55,7 @@ inline ::testing::AssertionResult StatusHasCode(const char* expr_text,
 #define EXPECT_INVALID_ARGUMENT(expr) LSM_EXPECT_CODE(expr, kInvalidArgument)
 #define EXPECT_NOT_SUPPORTED(expr) LSM_EXPECT_CODE(expr, kNotSupported)
 #define EXPECT_ALREADY_EXISTS(expr) LSM_EXPECT_CODE(expr, kAlreadyExists)
+#define EXPECT_FENCED(expr) LSM_EXPECT_CODE(expr, kFenced)
 #define ASSERT_CORRUPTION(expr) LSM_ASSERT_CODE(expr, kCorruption)
 #define ASSERT_IO_ERROR(expr) LSM_ASSERT_CODE(expr, kIOError)
 
