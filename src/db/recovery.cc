@@ -4,6 +4,7 @@
 #include <memory>
 
 #include "db/filename.h"
+#include "db/object_log.h"
 #include "db/write_batch_internal.h"
 #include "memtable/memtable.h"
 #include "wal/log_format.h"
@@ -78,41 +79,20 @@ class LogReplay {
     if (!s.ok()) {
       return s;
     }
-    wal::Reader reader(file.get());
-    wal::Record record;
-    while (reader.ReadRecord(&record)) {
-      if (log.unnamed) {
-        return Status::Corruption(
-            fname +
-            ": holds writes, but the manifest "
-            "does not name it: the manifest is cut short");
-      }
-      if (!torn_log_.empty()) {
-        return Status::Corruption(torn_log_ + ": is cut short, but " + fname +
-                                  " holds later writes");
-      }
-      s = AddRecord(record);
-      if (!s.ok()) {
-        return s;
-      }
-    }
-    if (reader.status().is_corruption()) {
-      // A damaged record before the end: the records after it cannot be
-      // trusted to be the next writes.
-      return Status::Corruption(fname + ": " + reader.status().message());
-    }
-    if (!reader.status().ok()) {
-      return reader.status();
-    }
-    if (reader.end() == wal::LogEnd::kTornTail) {
-      if (log.final_size) {
-        return Status::Corruption(fname +
-                                  ": is cut short, although it was "
-                                  "closed");
-      }
-      torn_log_ = fname;
-    }
-    return Status::OK();
+    uint64_t records = 0;
+    return ReplayReader(
+        file.get(), fname, log.unnamed,
+        log.final_size ? ": is cut short, although it was closed" : nullptr,
+        &records);
+  }
+
+  // A log that is whole by construction, e.g. the log of a WAL object: a
+  // record cut short is damage, as in a closed log.
+  Status ReplayWhole(const std::string& name, std::string_view log,
+                     uint64_t* records) {
+    auto file = NewStringSequentialFile(log);
+    return ReplayReader(file.get(), name, /*unnamed=*/false, ": is cut short",
+                        records);
   }
 
   // Writes the MemTable, if any, into a Level-0 table.
@@ -131,6 +111,48 @@ class LogReplay {
   }
 
  private:
+  // Replays every record of file, the log `name`. cut_short: the message
+  // of Corruption for a log that ends in a torn tail, or null if that tail
+  // is the trace of a crash.
+  Status ReplayReader(SequentialFile* file, const std::string& name,
+                      bool unnamed, const char* cut_short, uint64_t* records) {
+    *records = 0;
+    wal::Reader reader(file);
+    wal::Record record;
+    while (reader.ReadRecord(&record)) {
+      if (unnamed) {
+        return Status::Corruption(
+            name +
+            ": holds writes, but the manifest "
+            "does not name it: the manifest is cut short");
+      }
+      if (!torn_log_.empty()) {
+        return Status::Corruption(torn_log_ + ": is cut short, but " + name +
+                                  " holds later writes");
+      }
+      Status s = AddRecord(record);
+      if (!s.ok()) {
+        return s;
+      }
+      ++*records;
+    }
+    if (reader.status().is_corruption()) {
+      // A damaged record before the end: the records after it cannot be
+      // trusted to be the next writes.
+      return Status::Corruption(name + ": " + reader.status().message());
+    }
+    if (!reader.status().ok()) {
+      return reader.status();
+    }
+    if (reader.end() == wal::LogEnd::kTornTail) {
+      if (cut_short != nullptr) {
+        return Status::Corruption(name + cut_short);
+      }
+      torn_log_ = name;
+    }
+    return Status::OK();
+  }
+
   // A record holds one write, or a batch of them (the reader checked that its
   // value decodes). A batch goes into one MemTable: the record is applied
   // whole, and a table is cut only between records.
@@ -165,6 +187,14 @@ class LogReplay {
   std::string torn_log_;           // the log that ended in a torn tail, if any
 };
 
+// After a failed replay: removes the tables it wrote.
+void RemoveTables(Env& env, const std::string& dbname, ReplayResult* result) {
+  for (const FileMetaData& meta : result->tables) {
+    env.RemoveFile(TableFileName(dbname, meta.number)).IgnoreError();
+  }
+  result->tables.clear();
+}
+
 }  // namespace
 
 Status ReplayLogs(Env& env, const std::string& dbname, const Options& options,
@@ -187,10 +217,136 @@ Status ReplayLogs(Env& env, const std::string& dbname, const Options& options,
     s = replay.Flush();
   }
   if (!s.ok()) {
-    for (const FileMetaData& meta : result->tables) {
-      env.RemoveFile(TableFileName(dbname, meta.number)).IgnoreError();
+    RemoveTables(env, dbname, result);
+  }
+  return s;
+}
+
+namespace {
+
+// Tries to take a number above every WAL object of a database: at most this
+// many objects that other writers wrote meanwhile are replayed.
+constexpr int kMaxFenceAttempts = 1000;
+
+class WalObjectReplay {
+ public:
+  WalObjectReplay(ObjectStore& store, const std::string& prefix,
+                  const WriterTag& writer, LogReplay& replay,
+                  WalObjectsReplayed* replayed)
+      : store_(store),
+        prefix_(prefix),
+        writer_(writer),
+        replay_(replay),
+        replayed_(*replayed) {}
+
+  Status Replay(uint64_t wal_start) {
+    std::vector<uint64_t> ids;
+    Status s =
+        ListLogObjects(store_, WalObjectDir(prefix_), wal_start - 1, &ids);
+    if (!s.ok()) {
+      return s;
     }
-    result->tables.clear();
+    uint64_t next = wal_start;
+    for (const uint64_t id : ids) {
+      if (id != next) {
+        return Status::Corruption(WalObjectKey(prefix_, next) +
+                                  ": missing, but " +
+                                  WalObjectKey(prefix_, id) + " exists");
+      }
+      std::string data;
+      s = store_.Get(WalObjectKey(prefix_, id), &data);
+      if (s.is_not_found()) {
+        return Status::Corruption(WalObjectKey(prefix_, id) +
+                                  ": listed, but missing");
+      }
+      if (s.ok()) {
+        s = ReplayObject(id, data);
+      }
+      if (!s.ok()) {
+        return s;
+      }
+      ++next;
+    }
+    const std::string fence = EncodeWalObject(writer_, EmptyLog());
+    for (int attempt = 0; attempt < kMaxFenceAttempts; ++attempt, ++next) {
+      std::string existing;
+      s = CreateObject(store_, WalObjectKey(prefix_, next), fence, &existing);
+      if (s.ok()) {
+        replayed_.fence = next;
+        return s;
+      }
+      if (!s.is_already_exists()) {
+        return s;
+      }
+      // Written after the listing by a writer before this one.
+      s = ReplayObject(next, existing);
+      if (!s.ok()) {
+        return s;
+      }
+    }
+    return Status::IOError(WalObjectDir(prefix_) +
+                           ": other writers keep writing WAL objects");
+  }
+
+ private:
+  Status ReplayObject(uint64_t id, const std::string& data) {
+    const std::string key = WalObjectKey(prefix_, id);
+    WalObject object;
+    Status s = DecodeWalObject(data, &object);
+    if (s.is_corruption()) {
+      return Status::Corruption(key + ": " + s.message());
+    }
+    if (!s.ok()) {
+      return s;
+    }
+    if (object.writer.epoch > writer_.epoch) {
+      return Status::Fenced(key + ": written by the writer of epoch " +
+                            std::to_string(object.writer.epoch) +
+                            ", which has taken the database over");
+    }
+    if (object.writer.epoch == writer_.epoch ||
+        object.writer.epoch < last_epoch_) {
+      return Status::Corruption(key + ": of epoch " +
+                                std::to_string(object.writer.epoch) +
+                                ", out of order");
+    }
+    last_epoch_ = object.writer.epoch;
+    uint64_t records = 0;
+    s = replay_.ReplayWhole(key, object.log, &records);
+    if (s.ok() && records > 0) {
+      replayed_.data_objects.push_back(id);
+    }
+    return s;
+  }
+
+  ObjectStore& store_;
+  const std::string& prefix_;
+  const WriterTag& writer_;
+  LogReplay& replay_;
+  WalObjectsReplayed& replayed_;
+  uint64_t last_epoch_ = 0;
+};
+
+}  // namespace
+
+Status ReplayWalObjects(ObjectStore& store, const std::string& prefix,
+                        uint64_t wal_start, const WriterTag& writer, Env& env,
+                        const std::string& dbname, const Options& options,
+                        const InternalKeyComparator& icmp,
+                        SequenceNumber last_sequence,
+                        const std::function<FileNumber()>& new_file_number,
+                        ReplayResult* result, WalObjectsReplayed* replayed) {
+  *result = ReplayResult();
+  *replayed = WalObjectsReplayed();
+  result->last_sequence = last_sequence;
+  LogReplay replay(env, dbname, options, icmp, new_file_number, result);
+  WalObjectReplay objects(store, prefix, writer, replay, replayed);
+  Status s = objects.Replay(wal_start);
+  if (s.ok()) {
+    s = replay.Flush();
+  }
+  if (!s.ok()) {
+    RemoveTables(env, dbname, result);
   }
   return s;
 }

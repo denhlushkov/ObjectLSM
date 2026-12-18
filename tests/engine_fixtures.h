@@ -18,6 +18,7 @@
 #include "fault_env.h"
 #include "format/dbformat.h"
 #include "lsm/db.h"
+#include "lsm/object_store.h"
 #include "test_util.h"
 
 namespace lsm::test {
@@ -27,6 +28,30 @@ using Entries = std::vector<std::pair<std::string, std::string>>;
 using FileImage = std::map<std::string, std::string>;  // name -> contents
 
 inline constexpr const char* kDb = "/db";
+
+// The objects of a store as plain data: key -> contents.
+using Objects = std::map<std::string, std::string>;
+
+inline Objects SaveObjects(ObjectStore* store) {
+  std::vector<ObjectInfo> list;
+  EXPECT_OK(store->List("", "", &list));
+  Objects objects;
+  for (const auto& o : list) {
+    std::string data;
+    if (store->Get(o.key, &data).ok()) {  // may be deleted meanwhile
+      objects[o.key] = std::move(data);
+    }
+  }
+  return objects;
+}
+
+inline std::unique_ptr<ObjectStore> LoadObjects(const Objects& objects) {
+  auto store = NewMemObjectStore();
+  for (const auto& [key, data] : objects) {
+    EXPECT_OK(store->Put(key, data));
+  }
+  return store;
+}
 
 // The value, "NOT_FOUND", or "ERROR: <status>".
 inline std::string GetString(StorageEngine* db, std::string_view key) {

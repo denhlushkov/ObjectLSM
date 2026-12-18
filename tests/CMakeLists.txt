@@ -41,6 +41,7 @@ set(LSM_UNIT_TESTS
   engine_fault_test.cc
   engine_concurrency_test.cc
   engine_object_test.cc
+  engine_diskless_test.cc
 )
 
 add_executable(lsm_tests ${LSM_UNIT_TESTS})

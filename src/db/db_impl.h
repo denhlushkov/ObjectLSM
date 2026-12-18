@@ -17,10 +17,25 @@
 // Recovery (Open): read the manifest, replay every WAL file it does not
 // cover into Level-0 tables (recovery.h), record them in a new manifest, and
 // only then delete the old WAL files.
+//
+// A diskless database (an empty path with an object store; db/object_log.h)
+// has no directory. Open takes it over (VersionSet::TakeOver), replays its
+// WAL objects and fences them (ReplayWalObjects). A write appends its record
+// to a group in memory; the WAL thread uploads the group as the next WAL
+// object, at most once per wal_upload_interval_ms, or at once when a switch
+// of the MemTable, Sync or Close waits for it. With sync_wal a write returns,
+// and becomes visible, once its group is uploaded. A switch of the MemTable
+// seals the group: it gets its id and waits for its upload in a queue, and
+// the writes of the next MemTable go to a new group. So the flush of a
+// MemTable makes the WAL objects before the next one's first obsolete,
+// whether they are uploaded by then or not. Objects that become obsolete are
+// deleted by the background thread, outside the mutex.
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -93,6 +108,8 @@ class DBImpl final : public StorageEngine {
   Status PrepareDirectory();
   // Starts the first log and the first manifest of this session.
   Status StartSession(const std::vector<FileMetaData>& replayed_tables);
+  // Recover of a diskless database, up to the threads.
+  Status RecoverDiskless(std::unique_lock<std::mutex>& lock);
 
   // --- Writes ---------------------------------------------------------------
   Status WriteOne(ValueType type, std::string_view key, std::string_view value);
@@ -106,8 +123,11 @@ class DBImpl final : public StorageEngine {
   // switching to a new one (and a new WAL) if it is full; waits while the
   // previous MemTable is still being flushed or Level 0 is too large.
   Status MakeRoomForWrite(std::unique_lock<std::mutex>& lock, bool force);
-  // REQUIRES: mutex_ held. Starts a new WAL file and MemTable.
+  // REQUIRES: mutex_ held. Starts a new WAL file (of a diskless database: a
+  // new group) and MemTable.
   Status SwitchMemTable();
+  // REQUIRES: mutex_ held. Makes the WAL file durable, and starts the next.
+  Status SwitchLogFile();
   // Creates WAL file `number`; on failure nothing is left of it.
   Status CreateLogFile(FileNumber number, std::unique_ptr<WritableFile>* file);
   // Makes file the log that the next writes go to.
@@ -117,6 +137,44 @@ class DBImpl final : public StorageEngine {
   void SetBackgroundError(const Status& s);
   // REQUIRES: mutex_ held. Records that every write up to seq is complete.
   void PublishSequence(SequenceNumber seq);
+  // REQUIRES: mutex_ held. Appends a record to the WAL: to the log file, or
+  // to the group in memory of a diskless database.
+  Status AppendToLog(wal::RecordType type, std::string_view key,
+                     std::string_view value);
+
+  // --- The WAL of a diskless database ---------------------------------------
+  struct WalGroup {
+    uint64_t id;
+    std::string log;
+    SequenceNumber last;  // its last write
+  };
+  void WalThread();
+  // REQUIRES: mutex_ held. Waits until a group is due for upload: a sealed
+  // one at once, the open one after the interval (or at once if someone waits
+  // for it or Close asked for it). False once Close asked the thread to stop
+  // and every group is uploaded.
+  bool WaitForWalGroup(std::unique_lock<std::mutex>& lock);
+  // REQUIRES: mutex_ held. Ends the open group, if it has a record: it gets
+  // the next id and joins the queue of sealed groups.
+  void SealWalGroup();
+  // Uploads a group as WAL object id. Fenced if another writer has that id.
+  Status UploadWalObject(uint64_t id, const std::string& log) const;
+  // REQUIRES: mutex_ held. Waits until every write up to seq is uploaded;
+  // with urgent, the WAL thread does not wait for the interval. The error
+  // that stopped the writes if one did first.
+  Status WaitForWal(std::unique_lock<std::mutex>& lock, SequenceNumber seq,
+                    bool urgent);
+  // REQUIRES: mutex_ held. Adds the objects that are obsolete to
+  // obsolete_objects_: the WAL objects with writes below the WAL start, the
+  // manifests before the last one, and with table_names (at Open, the names
+  // of the tables in the store) the tables that no writer can use.
+  void CollectObsoleteObjects(const std::vector<std::string>* table_names);
+  // REQUIRES: mutex_ held; released while it deletes obsolete_objects_.
+  void DeleteObsoleteObjects(std::unique_lock<std::mutex>& lock);
+  // REQUIRES: mutex_ held; released while it lists. OK if no manifest is
+  // newer than the last one of this writer, Fenced if one is: another writer
+  // has taken the database over. Or the error of the listing.
+  Status CheckNoNewerWriter(std::unique_lock<std::mutex>& lock);
 
   // --- Reads ----------------------------------------------------------------
   void InstallSuperVersion();  // REQUIRES: mutex_ held
@@ -139,6 +197,11 @@ class DBImpl final : public StorageEngine {
   // live (leftovers of a crash). REQUIRES: mutex_ held.
   void RemoveObsoleteFiles(bool at_open);
 
+  // The WAL and the manifests are objects; there is no directory.
+  const bool diskless_;
+  // The directory; of a diskless database, <object_prefix>sst, where its
+  // tables are written in memory before they become the objects of the same
+  // names.
   const std::string dbname_;
   const Options options_;  // env resolved
   const std::shared_ptr<const ReadResources> resources_;
@@ -170,6 +233,32 @@ class DBImpl final : public StorageEngine {
   LockFreeSharedPtr<const SuperVersion> sv_;  // stored under mutex_
 
   std::thread bg_thread_;
+
+  // --- Diskless: the WAL (under mutex_) -------------------------------------
+  WriterTag writer_;              // set by Open, then constant
+  std::string wal_group_buffer_;  // the log of the open group; empty: none
+  std::unique_ptr<WritableFile> wal_group_file_;  // appends to the buffer
+  std::unique_ptr<wal::Writer> wal_group_;
+  SequenceNumber wal_group_last_ = 0;  // the last write in the open group
+  std::deque<WalGroup> wal_sealed_;    // to upload, in this order
+  bool wal_stop_ = false;              // Close: upload the rest, then stop
+  // Some caller waits for this write: upload without waiting.
+  SequenceNumber wal_wanted_ = 0;
+  // Every write up to it is in an uploaded WAL object, or in a table.
+  SequenceNumber wal_durable_ = 0;
+  uint64_t next_wal_id_ = 0;  // the id of the next sealed group
+  // The first WAL object that may hold writes of mem_.
+  uint64_t mem_wal_start_ = 0;
+  SequenceNumber imm_last_sequence_ = 0;  // the last write of imm_
+  // The WAL objects with writes that may exist, in increasing order. Fences
+  // are not among them: they stay, so that a writer that took the database
+  // over before this one fails to write their numbers.
+  std::vector<uint64_t> wal_data_objects_;
+  std::chrono::steady_clock::time_point wal_last_upload_;
+  std::vector<std::string> obsolete_objects_;  // to delete
+  std::condition_variable wal_work_cv_;        // wakes the WAL thread
+  std::condition_variable wal_done_cv_;        // a group uploaded, or an error
+  std::thread wal_thread_;
 };
 
 }  // namespace lsm

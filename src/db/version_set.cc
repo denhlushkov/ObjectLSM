@@ -3,12 +3,19 @@
 #include <algorithm>
 
 #include "db/filename.h"
+#include "db/object_log.h"
 #include "db/table_store.h"
 #include "wal/log_reader.h"
 
 namespace lsm {
 
 namespace {
+
+// TakeOver tries again after another writer took the database over first, at
+// most this many times.
+constexpr int kMaxTakeOverAttempts = 100;
+// The tables of writer epoch e are numbered from (e - 1) << kEpochFileShift.
+constexpr int kEpochFileShift = 32;
 
 // The option, unless the system allows fewer open files. Half of its limit is
 // left to the other files of the engine and of the program.
@@ -20,12 +27,13 @@ size_t MaxOpenTables(const Options& options, const Env& env) {
 }  // namespace
 
 ReadResources::ReadResources(const Options& options, Env* base_env,
-                             const std::string& dbname)
+                             const std::string& dbname, bool diskless)
     : icmp(options.comparator),
+      scratch_env(diskless ? NewMemEnv() : nullptr),
       table_store_env(options.object_store != nullptr
-                          ? NewTableStoreEnv(base_env, dbname,
-                                             options.object_store,
-                                             options.object_prefix)
+                          ? NewTableStoreEnv(
+                                diskless ? scratch_env.get() : base_env, dbname,
+                                options.object_store, options.object_prefix)
                           : nullptr),
       env(table_store_env ? table_store_env.get() : base_env),
       block_cache(options.block_cache_capacity > 0
@@ -190,7 +198,8 @@ bool UpdateLogs(const VersionEdit& edit, LiveLogs* logs) {
 }  // namespace
 
 VersionSet::VersionSet(std::string dbname, Env* env, const Options& options,
-                       std::shared_ptr<const ReadResources> resources)
+                       std::shared_ptr<const ReadResources> resources,
+                       bool diskless)
     : dbname_(std::move(dbname)),
       env_(env),
       resources_(std::move(resources)),
@@ -198,6 +207,7 @@ VersionSet::VersionSet(std::string dbname, Env* env, const Options& options,
       table_options_(TableOptions::ForEngine(options, &icmp_)),
       object_store_(options.object_store),
       object_prefix_(options.object_prefix),
+      diskless_(diskless),
       current_(std::make_shared<Version>()) {}
 
 Status VersionSet::WriteCurrentFile(FileNumber manifest_number) {
@@ -288,51 +298,79 @@ Status VersionSet::ReadManifest(const std::string& fname,
     }
     VersionEdit edit;
     s = edit.DecodeFrom(record.value);
+    if (s.ok()) {
+      s = ApplyEdit(edit, state);
+    }
     if (!s.ok()) {
       return s;
     }
-    if (edit.comparator_name &&
-        *edit.comparator_name != icmp_.user_comparator()->Name()) {
-      return Status::InvalidArgument("database was created with comparator " +
-                                     *edit.comparator_name);
+  }
+  if (reader.status().ok()) {
+    return CheckComplete(*state);
+  }
+  return reader.status();
+}
+
+Status VersionSet::ApplyEdit(const VersionEdit& edit,
+                             ManifestState* state) const {
+  if (edit.comparator_name &&
+      *edit.comparator_name != icmp_.user_comparator()->Name()) {
+    return Status::InvalidArgument("database was created with comparator " +
+                                   *edit.comparator_name);
+  }
+  if (edit.table_store_id) {
+    if (state->table_store_id &&
+        *state->table_store_id != *edit.table_store_id) {
+      return Status::Corruption("names two ids of the table store");
     }
-    if (edit.table_store_id) {
-      if (state->table_store_id &&
-          *state->table_store_id != *edit.table_store_id) {
-        return Status::Corruption("names two ids of the table store");
-      }
-      state->table_store_id = edit.table_store_id;
-    }
-    // A field that an edit lacks keeps the value of the earlier edits.
-    if (edit.log_number) state->log_number = edit.log_number;
-    if (edit.next_file_number) state->next_file_number = edit.next_file_number;
-    if (edit.last_sequence) state->last_sequence = edit.last_sequence;
-    for (const auto& [level, number] : edit.deleted_files) {
-      if (state->files[level].erase(number) == 0) {
-        return Status::Corruption("deletes a table that is not live");
-      }
-    }
-    for (const auto& [level, meta] : edit.new_files) {
-      for (const auto& files : state->files) {
-        if (files.count(meta.number) > 0) {
-          return Status::Corruption("adds a table that is live");
-        }
-      }
-      state->files[level].emplace(meta.number, meta);
-    }
-    if (!UpdateLogs(edit, &state->logs)) {
-      return Status::Corruption(
-          "starts a log twice, or closes one that is "
-          "not open");
+    state->table_store_id = edit.table_store_id;
+  }
+  // A field that an edit lacks keeps the value of the earlier edits.
+  if (edit.writer) state->writer = edit.writer;
+  if (edit.wal_start) state->wal_start = edit.wal_start;
+  if (edit.log_number) state->log_number = edit.log_number;
+  if (edit.next_file_number) state->next_file_number = edit.next_file_number;
+  if (edit.last_sequence) state->last_sequence = edit.last_sequence;
+  for (const auto& [level, number] : edit.deleted_files) {
+    if (state->files[level].erase(number) == 0) {
+      return Status::Corruption("deletes a table that is not live");
     }
   }
-  if (reader.status().ok() && (!state->log_number || !state->next_file_number ||
-                               !state->last_sequence)) {
+  for (const auto& [level, meta] : edit.new_files) {
+    for (const auto& files : state->files) {
+      if (files.count(meta.number) > 0) {
+        return Status::Corruption("adds a table that is live");
+      }
+    }
+    state->files[level].emplace(meta.number, meta);
+  }
+  if (!UpdateLogs(edit, &state->logs)) {
+    return Status::Corruption(
+        "starts a log twice, or closes one that is "
+        "not open");
+  }
+  return Status::OK();
+}
+
+Status VersionSet::CheckComplete(const ManifestState& state) const {
+  if (!state.log_number || !state.next_file_number || !state.last_sequence) {
     return Status::Corruption(
         "lacks the log number, the next file number or "
         "the last sequence number");
   }
-  return reader.status();
+  // A manifest in an object store names its writer and WAL; one in a
+  // directory names neither.
+  const bool in_store = state.writer.has_value() || state.wal_start.has_value();
+  if (in_store != diskless_ ||
+      (diskless_ && (!state.writer || !state.wal_start ||
+                     !state.table_store_id || !state.logs.empty()))) {
+    return Status::Corruption(
+        diskless_ ? "lacks the writer, the WAL start or the id of the "
+                    "database, or names a log file"
+                  : "names a writer or a WAL object: it belongs in an "
+                    "object store");
+  }
+  return Status::OK();
 }
 
 Status VersionSet::Recover() {
@@ -348,8 +386,148 @@ Status VersionSet::Recover() {
     return Status::Corruption(fname + ": " + s.message());
   }
   if (s.ok()) {
-    s = CheckTableStore(state);
+    s = Install(&state);
   }
+  if (!s.ok()) {
+    return s;
+  }
+  manifest_number_ = manifest_number;
+  MarkFileNumberUsed(manifest_number);
+  return Status::OK();
+}
+
+Status VersionSet::TakeOver(bool create_if_missing, bool error_if_exists) {
+  ObjectStore& store = *object_store_;
+  const std::string& prefix = object_prefix_;
+  const std::string id = NewDatabaseId();
+  for (int attempt = 0; attempt < kMaxTakeOverAttempts; ++attempt) {
+    std::vector<uint64_t> manifests;
+    Status s = ListLogObjects(store, ManifestObjectDir(prefix), 0, &manifests);
+    if (!s.ok()) {
+      return s;
+    }
+    VersionEdit snapshot;
+    std::string key;
+    if (manifests.empty()) {
+      if (!create_if_missing) {
+        return Status::InvalidArgument("the prefix \"" + prefix +
+                                       "\" holds no database "
+                                       "(create_if_missing is off)");
+      }
+      s = CheckPrefixIsFree();
+      if (s.is_invalid_argument()) {
+        // Unless another writer has just created the database: its first
+        // manifest comes before its IDENTITY.
+        std::vector<uint64_t> again;
+        if (ListLogObjects(store, ManifestObjectDir(prefix), 0, &again).ok() &&
+            !again.empty()) {
+          continue;
+        }
+      }
+      if (!s.ok()) {
+        return s;
+      }
+      snapshot.comparator_name = icmp_.user_comparator()->Name();
+      snapshot.table_store_id = NewDatabaseId();
+      snapshot.writer = WriterTag{1, id};
+      snapshot.wal_start = 1;
+      snapshot.log_number = FileNumber(0);
+      snapshot.next_file_number = FileNumber(2);
+      snapshot.last_sequence = 0;
+    } else {
+      if (error_if_exists) {
+        return Status::InvalidArgument("the prefix \"" + prefix +
+                                       "\" holds a database "
+                                       "(error_if_exists is on)");
+      }
+      key = ManifestObjectKey(prefix, manifests.back());
+      std::string data;
+      s = store.Get(key, &data);
+      if (s.is_not_found()) {
+        continue;  // replaced by a newer one, and deleted, since the listing
+      }
+      if (s.ok()) {
+        s = DecodeManifestObject(data, &snapshot);
+      }
+      if (s.ok() && !snapshot.writer) {
+        s = Status::Corruption("names no writer");
+      }
+      if (s.ok()) {
+        snapshot.writer = WriterTag{snapshot.writer->epoch + 1, id};
+      }
+    }
+    if (s.ok()) {
+      // Each writer numbers its tables from a range of its own, so that one
+      // that takes the database over never picks a number that the one
+      // before it may still upload: that one stays below the next range as
+      // long as it numbers fewer than 2^32 tables.
+      const uint64_t epoch = snapshot.writer->epoch;
+      if (epoch - 1 < (kMaxFileNumber >> kEpochFileShift)) {
+        const FileNumber first((epoch - 1) << kEpochFileShift);
+        if (*snapshot.next_file_number < first) {
+          snapshot.next_file_number = first;
+        }
+      }
+    }
+    ManifestState state;
+    if (s.ok()) {
+      s = ApplyEdit(snapshot, &state);
+    }
+    if (s.ok()) {
+      s = CheckComplete(state);
+    }
+    if (s.is_corruption()) {
+      return Status::Corruption(key + ": " + s.message());
+    }
+    if (!s.ok()) {
+      return s;
+    }
+    // The same state, with this writer: written first, it makes this writer
+    // the owner.
+    const uint64_t number = manifests.empty() ? 1 : manifests.back() + 1;
+    s = CreateObject(store, ManifestObjectKey(prefix, number),
+                     EncodeManifestObject(snapshot), nullptr);
+    if (s.is_already_exists()) {
+      continue;  // another writer came first
+    }
+    if (!s.ok()) {
+      return s;
+    }
+    // A writer that took the database over since the listing may have
+    // deleted its claim of this number already, which let this claim in.
+    s = CheckNoNewerManifest(store, prefix, number);
+    if (s.is_fenced()) {
+      continue;  // the claim is garbage, which no writer reads
+    }
+    if (!s.ok()) {
+      return s;
+    }
+    writer_ = *state.writer;
+    wal_start_ = *state.wal_start;
+    object_manifest_ = number;
+    obsolete_manifests_ = std::move(manifests);
+    return Install(&state);
+  }
+  return Status::IOError(ManifestObjectDir(prefix) +
+                         ": other writers keep taking the database over");
+}
+
+Status VersionSet::CheckPrefixIsFree() const {
+  std::string contents;
+  const std::string key = IdentityObjectKey(object_prefix_);
+  Status s = object_store_->Get(key, &contents);
+  if (s.ok()) {
+    return Status::InvalidArgument(
+        key +
+        ": the prefix belongs to a database whose manifest is in a "
+        "directory");
+  }
+  return s.is_not_found() ? Status::OK() : s;
+}
+
+Status VersionSet::Install(ManifestState* state_ptr) {
+  ManifestState& state = *state_ptr;
+  Status s = CheckTableStore(state);
   if (!s.ok()) {
     return s;
   }
@@ -373,10 +551,8 @@ Status VersionSet::Recover() {
   log_number_ = *state.log_number;
   live_logs_ = std::move(state.logs);
   last_sequence_ = *state.last_sequence;
-  manifest_number_ = manifest_number;
   next_file_number_ =
       std::max(next_file_number_, state.next_file_number->value);
-  MarkFileNumberUsed(manifest_number);
   MarkFileNumberUsed(log_number_);
   for (const auto& [number, final_size] : live_logs_) {
     MarkFileNumberUsed(number);
@@ -470,23 +646,7 @@ Status VersionSet::StartNewManifest() {
   auto writer = std::make_unique<wal::Writer>(
       file.get(), /*sync_each_record=*/true, kManifestLimits);
   // The first record is a snapshot of the whole state.
-  VersionEdit snapshot;
-  snapshot.comparator_name = icmp_.user_comparator()->Name();
-  snapshot.table_store_id = table_store_id_;
-  snapshot.log_number = log_number_;
-  snapshot.next_file_number = FileNumber(next_file_number_);
-  snapshot.last_sequence = last_sequence_;
-  for (int level = 0; level < kNumLevels; ++level) {
-    for (const auto& f : current_->files[level]) {
-      snapshot.AddFile(level, f->meta());
-    }
-  }
-  for (const auto& [log, final_size] : live_logs_) {
-    snapshot.new_logs.push_back(log);
-    if (final_size) {
-      snapshot.closed_logs.emplace_back(log, *final_size);
-    }
-  }
+  const VersionEdit snapshot = Snapshot(*current_, log_number_, wal_start_);
   std::string record;
   snapshot.EncodeTo(&record);
   s = writer->AddPut("", record);
@@ -531,6 +691,9 @@ Status VersionSet::LogAndApply(VersionEdit* edit) {
   if (!s.ok()) {
     return s;
   }
+  if (diskless_) {
+    return WriteManifestObject(edit, std::move(v));
+  }
   if (!manifest_log_) {
     s = StartNewManifest();
     if (!s.ok()) {
@@ -553,6 +716,67 @@ Status VersionSet::LogAndApply(VersionEdit* edit) {
   log_number_ = *edit->log_number;
   live_logs_ = std::move(logs);
   return Status::OK();
+}
+
+VersionEdit VersionSet::Snapshot(const Version& v, FileNumber log_number,
+                                 uint64_t wal_start) const {
+  VersionEdit snapshot;
+  snapshot.comparator_name = icmp_.user_comparator()->Name();
+  snapshot.table_store_id = table_store_id_;
+  snapshot.log_number = log_number;
+  snapshot.next_file_number = FileNumber(next_file_number_);
+  snapshot.last_sequence = last_sequence_;
+  for (int level = 0; level < kNumLevels; ++level) {
+    for (const auto& f : v.files[level]) {
+      snapshot.AddFile(level, f->meta());
+    }
+  }
+  for (const auto& [log, final_size] : live_logs_) {
+    snapshot.new_logs.push_back(log);
+    if (final_size) {
+      snapshot.closed_logs.emplace_back(log, *final_size);
+    }
+  }
+  if (diskless_) {
+    snapshot.writer = writer_;
+    snapshot.wal_start = wal_start;
+  }
+  return snapshot;
+}
+
+// In an object store every manifest is a snapshot of the whole state, and
+// the next number is written in kIfAbsent mode: if it exists, another writer
+// has taken the database over since this one wrote the last.
+Status VersionSet::WriteManifestObject(VersionEdit* edit,
+                                       std::shared_ptr<Version> v) {
+  edit->next_file_number = FileNumber(next_file_number_);
+  edit->last_sequence = last_sequence_;
+  const uint64_t wal_start = edit->wal_start.value_or(wal_start_);
+  const uint64_t number = object_manifest_ + 1;
+  const std::string key = ManifestObjectKey(object_prefix_, number);
+  Status s = CreateObject(
+      *object_store_, key,
+      EncodeManifestObject(Snapshot(*v, log_number_, wal_start)), nullptr);
+  if (s.is_already_exists()) {
+    return Status::Fenced(key +
+                          ": written by another writer, which has taken the "
+                          "database over");
+  }
+  if (!s.ok()) {
+    return s;
+  }
+  obsolete_manifests_.push_back(object_manifest_);
+  object_manifest_ = number;
+  current_ = std::move(v);
+  wal_start_ = wal_start;
+  return Status::OK();
+}
+
+void VersionSet::TakeObsoleteManifests(std::vector<std::string>* keys) {
+  for (const uint64_t number : obsolete_manifests_) {
+    keys->push_back(ManifestObjectKey(object_prefix_, number));
+  }
+  obsolete_manifests_.clear();
 }
 
 }  // namespace lsm

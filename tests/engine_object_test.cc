@@ -32,36 +32,16 @@ using test::FaultInjectionObjectStore;
 using test::GetString;
 using test::kDb;
 using test::KVMap;
+using test::LoadObjects;
 using test::ModelAfter;
 using test::ObjectOp;
+using test::Objects;
+using test::SaveObjects;
 using test::ScanAll;
 using test::SmallOptions;
 using test::WorkOp;
 
 constexpr const char* kPrefix = "p/";
-
-using Objects = std::map<std::string, std::string>;  // key -> contents
-
-Objects SaveObjects(ObjectStore* store) {
-  std::vector<ObjectInfo> list;
-  EXPECT_OK(store->List("", "", &list));
-  Objects objects;
-  for (const auto& o : list) {
-    std::string data;
-    if (store->Get(o.key, &data).ok()) {  // may be deleted meanwhile
-      objects[o.key] = std::move(data);
-    }
-  }
-  return objects;
-}
-
-std::unique_ptr<ObjectStore> LoadObjects(const Objects& objects) {
-  auto store = NewMemObjectStore();
-  for (const auto& [key, data] : objects) {
-    EXPECT_OK(store->Put(key, data));
-  }
-  return store;
-}
 
 // The numbers of the table objects under prefix.
 std::set<uint64_t> TableObjects(ObjectStore* store,

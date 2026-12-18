@@ -47,18 +47,25 @@ struct EngineStats {
 class StorageEngine {
  public:
   // Opens (and with options.create_if_missing creates) the database in
-  // directory db_path, replaying the WAL files of the last session. On
+  // directory db_path, replaying the WAL files of the last session. With an
+  // empty path and options.object_store the database has no directory (a
+  // diskless database, lsm/options.h): Open takes it over from the writer
+  // that had it open, if any, which fails with Fenced from then on. On
   // success *db holds the engine; otherwise it is null, and the status is
-  //  * InvalidArgument: an empty path, options out of range, a database
-  //    created with another comparator, or one that exists or does not exist
-  //    against create_if_missing and error_if_exists;
-  //  * IOError: the database is open already, or a call of the file system
-  //    failed;
-  //  * Corruption: a file of the database is missing (CURRENT, the manifest,
-  //    a table or a WAL), or damaged. No file is changed then. Blocks of the
-  //    tables are checked when they are read, so damage there is reported by
-  //    the read. The end of the newest WAL may be cut off: that is what a
-  //    crash during a write leaves, and only that write is lost;
+  //  * InvalidArgument: an empty path without an object store, options out
+  //    of range, a database created with another comparator, or one that
+  //    exists or does not exist against create_if_missing and
+  //    error_if_exists;
+  //  * IOError: the database is open already (in its directory), or a call
+  //    of the file system or the object store failed;
+  //  * Fenced: another writer took the diskless database over meanwhile;
+  //  * Corruption: a file or an object of the database is missing (CURRENT,
+  //    the manifest, a table or a WAL), or damaged. No file is changed then;
+  //    a diskless database gets only the manifest that claims it. Blocks of
+  //    the tables are checked when they are read, so damage there is
+  //    reported by the read. The end of the newest WAL file may be cut off:
+  //    that is what a crash during a write leaves, and only that write is
+  //    lost;
   //  * NotSupported: a file was written by a newer version.
   // Files that the engine did not write are ignored and kept, whatever their
   // names.
@@ -75,6 +82,8 @@ class StorageEngine {
   // kMaxValueSize. After a background error (e.g. a full disk during a
   // flush) every write returns that error; the data written before is safe
   // in the WAL and is recovered by the next Open.
+  // Writes to a diskless database return Fenced once another Open has taken
+  // it over; the engine stops for good then.
   virtual Status Put(std::string_view key, std::string_view value) = 0;
   virtual Status Delete(std::string_view key) = 0;
 
@@ -102,13 +111,16 @@ class StorageEngine {
   virtual std::unique_ptr<Iterator> NewIterator() = 0;
 
   // Makes every write that has returned durable (fsync of the WAL; older WAL
-  // files were synced when they were closed).
+  // files were synced when they were closed). Of a diskless database: waits
+  // until every write that has returned is in an uploaded WAL object.
   virtual Status Sync() = 0;
   // Waits for a flush or a compaction that is running, syncs and closes the
   // WAL, and lets go of the directory. What is not flushed stays in the WAL
   // for the next Open. Returns the first background error, if any. Calls
   // after Close, a second Close among them, return InvalidArgument; only
   // GetStats goes on to work.
+  // A diskless database uploads the writes that are not uploaded yet, and
+  // deletes the objects that became obsolete.
   virtual Status Close() = 0;
 
   // --- Maintenance and test hooks (extensions over the design doc) --------

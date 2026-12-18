@@ -39,11 +39,15 @@ namespace lsm {
 // working after the engine is gone.
 struct ReadResources {
   // env is the resolved environment of the options. dbname, the directory of
-  // the database, is needed with an object store only.
+  // the database, is needed with an object store only. A diskless database
+  // (db/object_log.h) writes its tables into memory instead of env.
   ReadResources(const Options& options, Env* env,
-                const std::string& dbname = {});
+                const std::string& dbname = {}, bool diskless = false);
 
   const InternalKeyComparator icmp;
+  // Of a diskless database: the in-memory Env that holds each table while it
+  // is written and checked, before it is uploaded. Null otherwise.
+  const std::unique_ptr<Env> scratch_env;
   // With an object store, the Env that keeps the tables in it
   // (db/table_store.h); null otherwise. Owned here because the tables, and
   // the iterators reading them, use it as long as they live.
@@ -122,8 +126,11 @@ using LiveLogs = std::map<FileNumber, std::optional<uint64_t>>;
 
 class VersionSet {
  public:
+  // diskless: the manifests are objects of options.object_store
+  // (db/object_log.h), and dbname names no directory.
   VersionSet(std::string dbname, Env* env, const Options& options,
-             std::shared_ptr<const ReadResources> resources);
+             std::shared_ptr<const ReadResources> resources,
+             bool diskless = false);
   VersionSet(const VersionSet&) = delete;
   VersionSet& operator=(const VersionSet&) = delete;
 
@@ -140,11 +147,28 @@ class VersionSet {
   // the logs against live_logs().
   Status Recover();
 
+  // The same for a diskless database: takes it over. Reads its newest
+  // manifest, or creates the database (as the two options allow), and writes
+  // the next manifest, with the same state and the next epoch, in kIfAbsent
+  // mode; written first, it makes this writer the owner. Then claims the
+  // prefix and opens every table, as Recover does. A writer that loses the
+  // race for a number reads the newer manifest and tries again; of writers
+  // that open the database at once, each succeeds in turn, and the last one
+  // owns it. Errors as for Recover, and InvalidArgument for a database that
+  // exists, or does not, against the two options, or a prefix that belongs to
+  // a database whose manifest is in a directory. The manifest written stays
+  // also if the database then fails to open.
+  Status TakeOver(bool create_if_missing, bool error_if_exists);
+
   // Sets the counters in *edit, applies it to the current Version, writes
   // it to the manifest (starting a new manifest with a full snapshot first,
   // if none is open yet) and installs the result. On failure nothing changes
   // in memory, but the edit may have reached the disk. InvalidArgument for an
   // edit that does not fit the current state.
+  //
+  // A diskless database writes the whole new state as the next manifest
+  // object instead. Fenced if another writer has written that number: it
+  // has taken the database over.
   Status LogAndApply(VersionEdit* edit);
 
   std::shared_ptr<const Version> current() const { return current_; }
@@ -163,6 +187,17 @@ class VersionSet {
   const LiveLogs& live_logs() const { return live_logs_; }
   FileNumber manifest_number() const { return manifest_number_; }
 
+  // --- A diskless database, once taken over -------------------------------
+  // This writer: its epoch and id.
+  const WriterTag& writer() const { return writer_; }
+  // The first WAL object whose writes are not in tables.
+  uint64_t wal_start() const { return wal_start_; }
+  // The number of the last manifest that this writer wrote.
+  uint64_t object_manifest() const { return object_manifest_; }
+  // Appends the keys of the manifests before the last one, which are
+  // obsolete, and forgets them.
+  void TakeObsoleteManifests(std::vector<std::string>* keys);
+
  private:
   // What the records of a manifest add up to.
   struct ManifestState {
@@ -172,10 +207,21 @@ class VersionSet {
     std::map<FileNumber, FileMetaData> files[kNumLevels];
     LiveLogs logs;
     std::optional<std::string> table_store_id;
+    std::optional<WriterTag> writer;
+    std::optional<uint64_t> wal_start;
   };
   Status ReadCurrentFile(FileNumber* manifest_number) const;
   // Messages of Corruption do not name the file; the caller does.
   Status ReadManifest(const std::string& fname, ManifestState* state) const;
+  Status ApplyEdit(const VersionEdit& edit, ManifestState* state) const;
+  // Corruption if a field is missing, or one of the other kind of database.
+  Status CheckComplete(const ManifestState& state) const;
+  // Checks the tables (CheckTableStore), opens them, and makes the state
+  // the current one.
+  Status Install(ManifestState* state);
+  // A new diskless database may not take a prefix that has an IDENTITY:
+  // InvalidArgument.
+  Status CheckPrefixIsFree() const;
   // Checks that the tables are where the options look for them, and claims
   // the prefix of the object store for the database.
   Status CheckTableStore(const ManifestState& state);
@@ -188,6 +234,11 @@ class VersionSet {
                std::shared_ptr<Version>* result) const;
   Status StartNewManifest();
   Status WriteCurrentFile(FileNumber manifest_number);
+  // The whole state with v as its Version.
+  VersionEdit Snapshot(const Version& v, FileNumber log_number,
+                       uint64_t wal_start) const;
+  // LogAndApply of a diskless database.
+  Status WriteManifestObject(VersionEdit* edit, std::shared_ptr<Version> v);
 
   const std::string dbname_;
   Env* const env_;
@@ -196,7 +247,14 @@ class VersionSet {
   const TableOptions table_options_;
   ObjectStore* const object_store_;  // of the options
   const std::string object_prefix_;
+  const bool diskless_;
   std::optional<std::string> table_store_id_;  // once recovered
+
+  // Diskless only.
+  WriterTag writer_;
+  uint64_t wal_start_ = 0;
+  uint64_t object_manifest_ = 0;
+  std::vector<uint64_t> obsolete_manifests_;  // may exist still
 
   std::shared_ptr<const Version> current_;
   uint64_t next_file_number_ = 2;

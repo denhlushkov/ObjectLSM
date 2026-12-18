@@ -32,6 +32,7 @@ inline constexpr size_t kMinWriteBufferSize = 1024;
 inline constexpr size_t kMaxBlockSize = size_t{1} << 30;  // 1 GiB
 inline constexpr int kMaxBloomBitsPerKey = 64;
 inline constexpr int kMaxCacheShardBits = 8;
+inline constexpr int kMaxWalUploadIntervalMs = 60000;  // one minute
 
 struct Options {
   // MemTable size after which it becomes immutable and is flushed (4 MB).
@@ -50,7 +51,8 @@ struct Options {
   // have equal bytes (Comparator::EqualKeysHaveEqualBytes).
   // [0, kMaxBloomBitsPerKey]
   int bloom_bits_per_key = 10;
-  // fsync the WAL after every Put/Delete.
+  // fsync the WAL after every write. Of a diskless database: a write returns
+  // once its WAL object is uploaded (wal_upload_interval_ms).
   bool sync_wal = false;
 
   // --- Extensions over the design document --------------------------------
@@ -99,11 +101,21 @@ struct Options {
   // Where the tables live. nullptr: as files in the database directory.
   // Otherwise every table is an object of this store, under object_prefix:
   // written whole once it is finished and checked, and read by ranges through
-  // the block cache. The WAL, the MANIFEST, CURRENT and LOCK stay in the
-  // directory, as does each table while it is written. A database keeps its
-  // tables where it was created: Open fails with InvalidArgument if this
-  // option does not match the database. The same lifetime rule as for the
-  // comparator.
+  // the block cache. A database keeps its tables where it was created: Open
+  // fails with InvalidArgument if this option does not match the database.
+  // The same lifetime rule as for the comparator.
+  //
+  // With a directory (a non-empty path), the WAL, the MANIFEST, CURRENT and
+  // LOCK stay in the directory, as does each table while it is written.
+  //
+  // With an empty path the database is diskless: everything is an object of
+  // the store, and the engine writes no file. The WAL is a series of
+  // objects, each holding the writes of a group (wal_upload_interval_ms), and
+  // the manifest is a series of numbered snapshots. Open takes the database
+  // over: a writer that had it open before fails from then on with Fenced,
+  // and none of its later writes is lost or applied (docs/OBJECT_STORE.md,
+  // section 6). A diskless database stays diskless, and one with a directory
+  // keeps its directory: Open fails with InvalidArgument otherwise.
   ObjectStore* object_store = nullptr;
   // The beginning of the keys of the database's objects: empty, or ending in
   // "/", e.g. "databases/orders/". Table 123 is the object
@@ -112,6 +124,20 @@ struct Options {
   // fails with InvalidArgument if the prefix belongs to another database.
   // Must be empty without object_store.
   std::string object_prefix;
+  // Of a diskless database: the longest a write waits in memory for the
+  // upload of its group, in milliseconds. A group is uploaded once this much
+  // time has passed since the previous upload started, and at once when
+  // Sync, Close or a writer with sync_wal waits for it. Each upload is one
+  // request; one is in flight at a time, and the writes that arrive
+  // meanwhile form the next group. 0: upload as soon as the previous upload
+  // ends.
+  //
+  // Without sync_wal a write returns, and is visible, at once, and a crash
+  // of the process loses the writes of the groups not uploaded yet. With
+  // sync_wal a write returns, and becomes visible, once its group is
+  // uploaded: up to one interval and one request later.
+  // [0, kMaxWalUploadIntervalMs]
+  int wal_upload_interval_ms = 100;
 };
 
 }  // namespace lsm
