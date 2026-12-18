@@ -10,8 +10,8 @@ verification catalogue, and the results of the quality gates.
 
 The engine is moving its storage to object stores such as Amazon S3: see
 [docs/OBJECT_STORE.md](docs/OBJECT_STORE.md) for the design and the roadmap.
-Its first two phases are implemented: the object store interface, and atomic
-write batches.
+Its first three phases are implemented: the object store interface, atomic
+write batches, and tables kept in an object store.
 
 ## Status
 
@@ -27,9 +27,9 @@ All milestones **M0–M5** of the design are implemented:
 | `src/wal/` | Write-ahead log writer and reader: versioned file header, header and record CRCs, torn-tail detection, batch records |
 | `src/filter/` | Bloom filter: 10 bits/key and 7 probes using Kirsch–Mitzenmacher double hashing |
 | `src/cache/` | Sharded LRU block cache (hash table + intrusive doubly linked list); cache of open table files (`max_open_files`) |
-| `src/sstable/` | Prefix-compressed data blocks with restart points; index, filter and a versioned footer; table builder and reader |
+| `src/sstable/` | Prefix-compressed data blocks with restart points; index, filter and a versioned footer; table builder and reader; buffered reads with readahead |
 | `src/compaction/` | K-way merging iterator, compaction iterator, Level 0 → Level 1 compaction |
-| `src/db/` | File names, flush, MANIFEST/CURRENT (`VersionSet`), WAL replay (`recovery`), the `StorageEngine` (`DBImpl`) with one background thread, snapshot iterators, `WriteBatch` |
+| `src/db/` | File names, flush, MANIFEST/CURRENT (`VersionSet`), WAL replay (`recovery`), the `StorageEngine` (`DBImpl`) with one background thread, snapshot iterators, `WriteBatch`, tables in an object store (`table_store`) |
 
 The public API is in [include/lsm/db.h](include/lsm/db.h):
 
@@ -66,6 +66,34 @@ Logs and manifests are written in WAL format version 2, which added the
 records of write batches. This version reads databases of the version before
 it; that one refuses a database once this version has opened it, with
 `NotSupported`.
+
+## Tables in an object store
+
+With `Options::object_store` set, every table is an object of that store,
+under `Options::object_prefix`. The WAL and the manifest stay in the
+directory:
+
+```cpp
+std::unique_ptr<lsm::ObjectStore> store;
+s = lsm::NewLocalObjectStore("/mnt/shared/objects", &store);  // S3: phase 5
+lsm::Options options;
+options.object_store = store.get();
+options.object_prefix = "databases/orders/";  // empty, or ending in "/"
+s = lsm::StorageEngine::Open("/var/lib/orders", options, &db);
+```
+
+A table is written to the directory first, checked, then uploaded whole as
+`<prefix>sst/000123.sst`, and the local copy is removed. Reads are range
+reads through the block cache. The index and filter of every table stay in
+memory, so a lookup costs at most one request, and a key that is absent
+usually none. Scans and compactions read ahead, up to 1 MiB at a time.
+
+`<prefix>IDENTITY` names the database that owns the prefix. A second
+database given the same prefix is refused with `InvalidArgument`; it cannot
+delete the first one's tables. A database keeps its tables where it was
+created: opening it with the other setting fails with `InvalidArgument`.
+An engine of the version before this one refuses such a database too: its
+manifest has a field that the older engine does not know (`Corruption`).
 
 ## Building and testing
 
@@ -141,6 +169,7 @@ the argument, or type `put KEY` and one space in the interactive shell;
 ```sh
 lsm_crashtest loop --rounds=200             # kill after 20-1000 ms, 200 times
 lsm_crashtest loop --rounds=50 --sync       # with fsync after every write
+lsm_crashtest loop --rounds=50 --objects    # tables in a local object store
 ```
 
 Each round starts a writer process. The writer runs puts and deletes with

@@ -198,18 +198,128 @@ The local store keeps each object as a file:
 They pass on Windows (MinGW GCC) and on Linux under ASan with UBSan and
 under TSan.
 
-## 5. Roadmap
+## 5. Tables in the object store (phase 3, implemented)
+
+With `Options::object_store` set, every table of the database is an object
+of that store, under `Options::object_prefix` (empty, or ending in `/`).
+The WAL, the manifest, `CURRENT` and `LOCK` stay in the local directory, as
+before; phase 4 moves them.
+
+```text
+<prefix>IDENTITY            the id of the database that owns the prefix
+<prefix>sst/000123.sst      table 123
+```
+
+### 5.1. How it fits into the engine
+
+The engine reaches all of its files through one `Env`. With an object
+store that `Env` is a table store `Env`
+([src/db/table_store.h](../src/db/table_store.h)): it passes every call to
+the `Env` of the options, except the calls on table files, which it maps
+to objects. The flush, compaction and recovery code is unchanged, and so is
+the order in which a table is published:
+
+1. the table is written to `000123.tmp` in the directory and synced;
+2. it is opened again and checked against what the writer expected: every
+   entry, the key range, the count, the filter;
+3. the rename to `000123.sst` uploads it in `kIfAbsent` mode and removes
+   the local file;
+4. the manifest records it.
+
+A crash between 3 and 4 leaves an object that no manifest names. The next
+`Open` lists the prefix, counts the numbers it finds as used, and deletes
+the tables that are not live, as it deletes such files in the directory.
+An upload whose answer was lost (4.1) is deleted the same way, by the
+writer at once or by the next `Open`.
+
+### 5.2. One database per prefix
+
+`Open` deletes the tables of the prefix that its manifest does not name. So
+two databases given one prefix, say two copies of a service with their own
+disks, would delete each other's tables. To prevent it:
+
+- `CreateNew` gives the database a random 128-bit id and records it in the
+  manifest (a new field, tag 9; its presence also says that the tables are
+  in an object store);
+- before it opens any table, `Open` reads `<prefix>IDENTITY`. It must hold
+  the id of the database; if it is missing and the database has no tables
+  yet, `Open` writes it in `kIfAbsent` mode. A database whose first `Open`
+  failed, or lost the answer of that write, completes the claim the next
+  time;
+- another id is `InvalidArgument` ("the prefix belongs to another
+  database"); so is a prefix that holds tables but no `IDENTITY` when a
+  database without tables would claim it, because no database owns those
+  tables and `Open` would delete them. A missing `IDENTITY` of a database
+  with tables is `Corruption`. None of these deletes anything.
+
+The prefix is not recorded: the objects may be moved to another prefix, or
+another bucket, and the database opened there. A database keeps its tables
+where it was created; opening it with or without an object store against
+that is `InvalidArgument`. An engine of the version before this one refuses
+such a database too, at the field it does not know.
+
+This guards against configuration mistakes, not against two processes
+writing one database from two copies of its directory: that is the single
+writer of phase 4 (3.4).
+
+### 5.3. What reads cost
+
+| Operation | Requests |
+|---|---|
+| Open a table (at `Open`, after a flush or a compaction) | `GetSize`, then two range reads: the footer, then the filter and the index block together |
+| `Get` of a present key | at most one range read; none if the block is cached |
+| `Get` of an absent key | none if the Bloom filter rules it out (~99% at 10 bits per key) |
+| Scan, compaction | reads ahead: 16 KiB, doubled at each read that follows the last one, up to 1 MiB; about 8 reads for a 2 MiB table instead of ~500 |
+| `Open` of the database | the above per table, plus one read of `IDENTITY` and two listings |
+
+Opening the file of a table makes no request, so the cache of open files
+(`max_open_files`) costs nothing to refill. The readahead is
+[sstable/buffered_file.h](../src/sstable/buffered_file.h); with local files
+it is off, because the operating system reads ahead already. The filter
+and the index block are read together for local tables as well.
+
+### 5.4. Limits of this phase
+
+- The local disk holds each table while it is written and checked.
+- Without the local directory the tables are useless: the manifest is
+  there. Phase 4 moves it.
+- A failed upload stops the engine, like a failed write of a local table;
+  retries with backoff belong to the store (phase 5).
+
+### 5.5. Tests
+
+- [tests/table_store_test.cc](../tests/table_store_test.cc): the `Env`
+  (which calls go where, uploads of large tables, a table that exists, a
+  failed upload, listings that skip foreign objects), the prefix rules, the
+  claim (a rival that comes first, a lost answer, tables of nobody).
+- [tests/buffered_file_test.cc](../tests/buffered_file_test.cc): the
+  readahead and the prefetch.
+- [tests/engine_object_test.cc](../tests/engine_object_test.cc): nothing
+  but tables in the store; two databases on one prefix; a prefix with
+  tables of nobody; moving the objects; missing objects; compaction deletes
+  its inputs; orphans removed at `Open`; the exact requests of `Open`, of
+  lookups, scans and compactions; every request of a workload failed in
+  turn, with its answer dropped or lost (49 points), the same during
+  recovery (35) and creation; a power cut before every mutating call on
+  the local disk, with the objects of that moment (345 points).
+- The engine properties of `lsm_property_tests` keep the tables in an
+  object store in half of their runs, the concurrent ones included.
+- `lsm_crashtest loop --objects` kills a writer whose tables are in a local
+  object store: 40 kills and 59,530 operations on Windows, every
+  acknowledged write recovered.
+
+## 6. Roadmap
 
 | Phase | Content | Status |
 |---|---|---|
 | 1 | `ObjectStore` interface, memory and local stores, fault injection, contract tests | **Done** |
 | 2 | Atomic write batches (`WriteBatch`): several keys in one WAL record (WAL format version 2) | **Done** |
-| 3 | Tables in the object store: uploaded when finished, read by range through the block cache; WAL and MANIFEST stay on the local disk | Planned |
+| 3 | Tables in the object store: uploaded when finished, read by range through the block cache; WAL and MANIFEST stay on the local disk | **Done** (5) |
 | 4 | Manifests and WAL in the object store with epochs and fencing (3.4); the local disk becomes optional | Planned |
 | 5 | S3 store: HTTP client, Signature V4, conditional and multipart uploads, retries with backoff; an optional dependency; CI against MinIO in a container | Planned |
 | 6 | Disk cache, delayed garbage collection, read-only replicas, checkpoints and clones, compaction that weighs request costs | Planned |
 
-## 6. Open questions
+## 7. Open questions
 
 - Whether the WAL interval and size become options of `Options` or of a
   separate object storage configuration.
