@@ -96,20 +96,41 @@ void CheckGet(StorageEngine* db, const Model& model, const std::string& key) {
   }
 }
 
-// Half of the runs keep the tables in an object store.
-std::unique_ptr<ObjectStore> AnyObjectStore() {
-  return *rc::gen::arbitrary<bool>() ? NewMemObjectStore() : nullptr;
+// Where a database lives: a third of the runs keep its tables in an object
+// store, and another third all of it (a diskless database).
+struct Storage {
+  std::unique_ptr<ObjectStore> store;  // null: files only
+  bool diskless = false;
+  std::string path() const { return diskless ? "" : kDb; }
+};
+
+Storage AnyStorage() {
+  const int kind = *rc::gen::inRange(0, 3);
+  Storage storage;
+  if (kind > 0) {
+    storage.store = NewMemObjectStore();
+  }
+  storage.diskless = kind == 2;
+  return storage;
 }
 
 // Small files and buffers, so that a history of some dozens of operations
 // passes through every part of the engine.
-// With a store, the tables are objects in it.
-Options AnyOptions(Env* env, ObjectStore* store) {
+// With a store, the tables are objects in it. Half of the runs of a diskless
+// database wait for the upload of each write (sync_wal); the others upload
+// the WAL groups at once or after a few milliseconds.
+Options AnyOptions(Env* env, const Storage& storage) {
   Options options;
   options.env = env;
-  if (store != nullptr) {
-    options.object_store = store;
+  if (storage.store != nullptr) {
+    options.object_store = storage.store.get();
     options.object_prefix = "db/";
+  }
+  if (storage.diskless) {
+    options.sync_wal = *rc::gen::arbitrary<bool>();
+    // With sync_wal every write waits for the interval: none keeps runs short.
+    options.wal_upload_interval_ms =
+        options.sync_wal ? 0 : *rc::gen::element(0, 1, 5);
   }
   options.write_buffer_size = *Full(rc::gen::inRange<size_t>(1024, 8192));
   options.block_size = *Full(rc::gen::inRange<size_t>(16, 512));
@@ -129,13 +150,13 @@ Options AnyOptions(Env* env, ObjectStore* store) {
 RC_GTEST_PROP(EngineProperty, P04_ScanIsTheSameAfterCompaction,
               (const std::vector<Op>& ops)) {
   auto env = NewMemEnv();
-  auto store = AnyObjectStore();
-  Options options = AnyOptions(env.get(), store.get());
+  const Storage storage = AnyStorage();
+  Options options = AnyOptions(env.get(), storage);
   options.level0_compaction_trigger = 1000;  // compact only when asked
   options.level0_stop_writes_trigger = 1001;
   const int flush_every = *Full(rc::gen::inRange(1, 30));
   std::unique_ptr<StorageEngine> db;
-  RC_ASSERT(StorageEngine::Open(kDb, options, &db).ok());
+  RC_ASSERT(StorageEngine::Open(storage.path(), options, &db).ok());
   Model model;
   for (size_t i = 0; i < ops.size(); ++i) {
     Apply(db.get(), ops[i], &model);
@@ -207,14 +228,14 @@ RC_GTEST_PROP(EngineProperty, AnySequenceOfCallsMatchesTheModel, ()) {
   static const test::ReverseComparator reverse;
   static const test::CaseFoldComparator case_fold;
   auto env = NewMemEnv();
-  auto store = AnyObjectStore();
-  Options options = AnyOptions(env.get(), store.get());
+  const Storage storage = AnyStorage();
+  Options options = AnyOptions(env.get(), storage);
   options.comparator = *rc::gen::element<const Comparator*>(
       BytewiseComparator(), &reverse, &case_fold);
   const auto steps = *rc::gen::container<std::vector<Step>>(AnyStep());
 
   std::unique_ptr<StorageEngine> db;
-  RC_ASSERT(StorageEngine::Open(kDb, options, &db).ok());
+  RC_ASSERT(StorageEngine::Open(storage.path(), options, &db).ok());
   Model model(KeyOrder{options.comparator});
   std::unique_ptr<Iterator> pinned;
   Entries at_pin;
@@ -262,7 +283,7 @@ RC_GTEST_PROP(EngineProperty, AnySequenceOfCallsMatchesTheModel, ()) {
         pinned.reset();
         RC_ASSERT(db->Close().ok());
         db.reset();
-        RC_ASSERT(StorageEngine::Open(kDb, options, &db).ok());
+        RC_ASSERT(StorageEngine::Open(storage.path(), options, &db).ok());
         ++reopens;
         break;
       case Step::kPinIterator:
@@ -453,10 +474,11 @@ constexpr int kConcurrentWrites = 500;  // of each writer
 // call, or one that ran during the call.
 RC_GTEST_PROP(EngineProperty, P02_ReadAfterDeleteWithConcurrentThreads, ()) {
   auto env = NewMemEnv();
-  auto store = AnyObjectStore();
+  const Storage storage = AnyStorage();
   std::unique_ptr<StorageEngine> db;
   RC_ASSERT(
-      StorageEngine::Open(kDb, AnyOptions(env.get(), store.get()), &db).ok());
+      StorageEngine::Open(storage.path(), AnyOptions(env.get(), storage), &db)
+          .ok());
   Writer writers[2] = {{OpsOfWriter(0), kConcurrentWrites},
                        {OpsOfWriter(1), kConcurrentWrites}};
   std::vector<std::pair<const Writer*, std::string>> keys;
@@ -499,7 +521,8 @@ RC_GTEST_PROP(EngineProperty, P02_ReadAfterDeleteWithConcurrentThreads, ()) {
     RC_ASSERT(db->Close().ok());
     db.reset();
     RC_ASSERT(
-        StorageEngine::Open(kDb, AnyOptions(env.get(), store.get()), &db).ok());
+        StorageEngine::Open(storage.path(), AnyOptions(env.get(), storage), &db)
+            .ok());
   }
   RC_CLASSIFY(absent > 0, "some Get found nothing");
 }
@@ -511,10 +534,11 @@ RC_GTEST_PROP(EngineProperty, P02_ReadAfterDeleteWithConcurrentThreads, ()) {
 RC_GTEST_PROP(EngineProperty, P03_StrictlyIncreasingKeysWithConcurrentThreads,
               ()) {
   auto env = NewMemEnv();
-  auto store = AnyObjectStore();
+  const Storage storage = AnyStorage();
   std::unique_ptr<StorageEngine> db;
   RC_ASSERT(
-      StorageEngine::Open(kDb, AnyOptions(env.get(), store.get()), &db).ok());
+      StorageEngine::Open(storage.path(), AnyOptions(env.get(), storage), &db)
+          .ok());
   Writer writers[2] = {{OpsOfWriter(0), kConcurrentWrites},
                        {OpsOfWriter(1), kConcurrentWrites}};
   const auto ranges = *rc::gen::nonEmpty(
