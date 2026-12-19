@@ -351,6 +351,43 @@ TEST_F(CheckpointTest, FailedAttemptKeepsItsTablesUntilOneSucceeds) {
   EXPECT_EQ(ReadCheckpoint("a"), model_);
 }
 
+// The garbage thread lists the checkpoints once in a while, and lets go of
+// the ones that are gone. An attempt that failed is not listed, but its
+// write may still arrive: the listings, and the deletion of another
+// checkpoint, do not let its tables go. Its own deletion does.
+TEST_F(CheckpointTest, FailedAttemptOutlivesTheListingsUntilItIsDeleted) {
+  OpenWriter();
+  Write(100, 1);
+  ASSERT_OK(writer_->CreateCheckpoint("other"));
+  Write(300, 2);
+  ASSERT_OK(writer_->FlushMemTable());
+  writer_store_.SetFailing(ObjectOp::kWrite, true);
+  writer_store_.SetFailing(ObjectOp::kRead, true);
+  EXPECT_IO_ERROR(writer_->CreateCheckpoint("a"));
+  writer_store_.ClearFaults();
+  Write(300, 3);
+  ASSERT_OK(writer_->CompactAll());
+  const size_t live = LiveTables();
+  ASSERT_OK(writer_->DeleteCheckpoint("other"));
+
+  // The second listing starts once the garbage was collected after the
+  // first.
+  std::atomic<int> listings{0};
+  writer_store_.SetHook([&](ObjectOp op, const std::string& prefix) {
+    if (op == ObjectOp::kList &&
+        prefix == std::string(kPrefix) + "checkpoint/") {
+      ++listings;
+    }
+  });
+  EXPECT_TRUE(Eventually([&] { return listings.load() >= 2; }));
+  writer_store_.SetHook(nullptr);
+  EXPECT_GT(TableObjects(), live);
+
+  ASSERT_OK(writer_->DeleteCheckpoint("a"));
+  EXPECT_TRUE(Eventually([&] { return TableObjects() == live; }));
+  EXPECT_EQ(ScanAll(writer_.get()), model_);
+}
+
 TEST_F(CheckpointTest, LostAnswerOfTheWriteIsFoundOut) {
   OpenWriter();
   Write(100, 1);

@@ -167,7 +167,7 @@ class StorageEngine {
   //  * NotSupported: a replica, or a database with a directory;
   //  * Fenced: another writer has taken the database over;
   //  * errors of the store. The checkpoint may exist then; the writer keeps
-  //    its tables until the next Open all the same.
+  //    its tables all the same, until DeleteCheckpoint or the next Open.
   virtual Status CreateCheckpoint(const std::string& name) = 0;
   // Deletes checkpoint `name`; OK if it does not exist. Through the writer,
   // the tables that only the checkpoint used become garbage at once, and

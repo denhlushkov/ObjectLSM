@@ -222,8 +222,9 @@ class DBImpl final : public StorageEngine {
   // REQUIRES: mutex_ held; released while it reads. Brings checkpoints_ in
   // line with the checkpoint objects: keeps the tables of the ones that it
   // did not know (a writer before this one made them, or a clone copied
-  // one), then lets the ones that are gone go (deleted through a replica).
-  // On error nothing changes.
+  // one), then lets the ones that are gone go (deleted through a replica),
+  // but not the attempts that failed: their writes may still arrive. On
+  // error nothing changes.
   Status LoadCheckpoints(std::unique_lock<std::mutex>& lock);
   // REQUIRES: mutex_ held. Makes checkpoint what this writer knows of
   // checkpoint `name`; nullopt: it is gone. A table that no checkpoint keeps

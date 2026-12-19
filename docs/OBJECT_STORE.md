@@ -759,8 +759,9 @@ first a letter or a digit; a name that is taken is `AlreadyExists`.
   write, the writer checks that no newer manifest exists; if one does, it
   deletes the checkpoint and returns `Fenced`.
 - A write whose answer was lost is read back. After a failed attempt the
-  writer keeps the tables until an attempt succeeds, or until it is opened
-  again.
+  writer keeps the tables until an attempt succeeds, until
+  `DeleteCheckpoint` deletes that name, or until it is opened again: the
+  write may still arrive, so a listing that lacks it changes nothing.
 - A replica of a checkpoint reads a state that never changes: it has
   nothing to catch up, and runs no thread.
 
@@ -903,7 +904,8 @@ options.object_store = cached.get();
   a replica reads a checkpoint while the writer goes on; deleting one lets
   its tables go, after the delay from the deletion, also through a replica;
   a copy made before the deletion keeps them; a writer taken over deletes
-  the checkpoint it wrote; a failed attempt and a lost answer; a damaged
+  the checkpoint it wrote; a failed attempt, whose tables outlive the
+  listings that lack it, and a lost answer; a damaged
   checkpoint, one that is no state and one whose tables are gone; a name
   that another process took; a checkpoint deleted while the writer lists
   them; checkpoints made while writes go on hold a prefix of them.
@@ -938,6 +940,11 @@ options.object_store = cached.get();
   instead of following the newer manifest; and a clone succeeded while a
   database made at its prefix meanwhile, with no delay, had deleted its
   first manifest already (8.4).
+- A third defect showed in CI, under Valgrind, which slows the tests down:
+  a listing of the checkpoints a second after a failed `CreateCheckpoint`
+  let the tables of that attempt go, though its write could still arrive
+  (8.3). Now only checkpoints that existed are let go when a listing lacks
+  them.
 - The fault-injecting store calls its hook outside its lock, and the hook
   may now be set while the engine's threads make requests: TSan found a
   test that set it while the garbage collector deleted.

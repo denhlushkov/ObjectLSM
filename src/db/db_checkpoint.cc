@@ -153,7 +153,12 @@ Status DBImpl::DeleteCheckpoint(const std::string& name) {
   // Copies that clones made of it keep its tables: the listing finds them
   // before the tables go.
   std::unique_lock<std::mutex> lock(mutex_);
-  return LoadCheckpoints(lock);
+  s = LoadCheckpoints(lock);
+  const auto it = checkpoints_.find(name);
+  if (s.ok() && it != checkpoints_.end() && !it->second.confirmed) {
+    SetCheckpoint(name, std::nullopt);  // a failed attempt, not listed
+  }
+  return s;
 }
 
 Status DBImpl::ListCheckpoints(std::vector<std::string>* names) {
@@ -204,7 +209,8 @@ Status DBImpl::LoadCheckpoints(std::unique_lock<std::mutex>& lock) {
   const std::set<std::string> listed(names.begin(), names.end());
   std::vector<std::string> gone;
   for (const auto& [name, checkpoint] : checkpoints_) {
-    if (listed.count(name) == 0) {
+    // The write of an attempt that failed may still arrive.
+    if (checkpoint.confirmed && listed.count(name) == 0) {
       gone.push_back(name);
     }
   }
