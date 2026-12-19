@@ -1242,18 +1242,28 @@ void DBImpl::CompactLevel0(std::unique_lock<std::mutex>& lock, bool force) {
   if (!inputs) {
     return;
   }
+  // In an object store a rewrite costs a read and a write of each table:
+  // a table that overlaps nothing goes into Level 1 as it is.
+  std::vector<std::shared_ptr<TableFile>> moved;
+  if (options_.object_store != nullptr) {
+    moved =
+        TakeTrivialMoves(*versions_->current(), options_.comparator, &*inputs);
+  }
 
-  lock.unlock();
+  Status s;
   CompactionResult result;
-  Status s = RunCompaction(
-      *env_, dbname_, versions_->table_options(), options_.comparator, *inputs,
-      options_.target_file_size,
-      [this] {
-        std::lock_guard<std::mutex> guard(mutex_);
-        return versions_->NewFileNumber();
-      },
-      &result);
-  lock.lock();
+  if (!inputs->level0.empty()) {
+    lock.unlock();
+    s = RunCompaction(
+        *env_, dbname_, versions_->table_options(), options_.comparator,
+        *inputs, options_.target_file_size,
+        [this] {
+          std::lock_guard<std::mutex> guard(mutex_);
+          return versions_->NewFileNumber();
+        },
+        &result);
+    lock.lock();
+  }
 
   if (s.ok()) {
     VersionEdit edit;
@@ -1262,6 +1272,10 @@ void DBImpl::CompactLevel0(std::unique_lock<std::mutex>& lock, bool force) {
     }
     for (const auto& f : inputs->level1) {
       edit.DeleteFile(1, f->meta().number);
+    }
+    for (const auto& f : moved) {
+      edit.DeleteFile(0, f->meta().number);
+      edit.AddFile(1, f->meta());
     }
     for (auto& out : result.outputs) {
       edit.AddFile(1, std::move(out));
@@ -1290,6 +1304,7 @@ void DBImpl::CompactLevel0(std::unique_lock<std::mutex>& lock, bool force) {
   }
   ++stats_.compactions;
   stats_.compaction_entries_dropped += result.stats.entries_dropped;
+  stats_.compaction_tables_moved += moved.size();
   InstallSuperVersion();
   RemoveObsoleteFiles(/*at_open=*/false);
 }

@@ -717,20 +717,28 @@ Status VersionSet::FinishVersion(Version* v) const {
 Status VersionSet::Apply(const Version& base, const VersionEdit& edit,
                          std::shared_ptr<Version>* result) const {
   auto v = std::make_shared<Version>();
-  size_t removed = 0;
+  // A table that the edit deletes and adds again moves to another level:
+  // it stays open.
+  std::map<FileNumber, std::shared_ptr<TableFile>> removed_files;
   for (int level = 0; level < kNumLevels; ++level) {
     for (const auto& f : base.files[level]) {
       if (edit.deleted_files.count({level, f->meta().number}) == 0) {
         v->files[level].push_back(f);
       } else {
-        ++removed;
+        removed_files.emplace(f->meta().number, f);
       }
     }
   }
-  if (removed != edit.deleted_files.size()) {
+  if (removed_files.size() != edit.deleted_files.size()) {
     return Status::InvalidArgument("edit deletes a file that is not live");
   }
   for (const auto& [level, meta] : edit.new_files) {
+    const auto moved = removed_files.find(meta.number);
+    if (moved != removed_files.end() &&
+        moved->second->meta().file_size == meta.file_size) {
+      v->files[level].push_back(moved->second);
+      continue;
+    }
     Status s = AddTable(meta, level, v.get());
     if (!s.ok()) {
       return s;
@@ -887,8 +895,15 @@ Status VersionSet::WriteManifestObject(VersionEdit* edit,
   added.push_back(GarbageEntry{GarbageKind::kManifest, object_manifest_,
                                object_manifest_, now});
   for (const auto& [level, file] : edit->deleted_files) {
-    added.push_back(
-        GarbageEntry{GarbageKind::kTable, file.value, file.value, now});
+    const bool moved =
+        std::any_of(edit->new_files.begin(), edit->new_files.end(),
+                    [file = file](const auto& added_file) {
+                      return added_file.second.number == file;
+                    });
+    if (!moved) {
+      added.push_back(
+          GarbageEntry{GarbageKind::kTable, file.value, file.value, now});
+    }
   }
   if (wal_start > wal_start_) {
     added.push_back(

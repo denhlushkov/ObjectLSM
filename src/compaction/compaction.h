@@ -38,6 +38,22 @@ std::optional<CompactionInputs> PickCompaction(const Version& version,
                                                const Comparator* ucmp,
                                                int trigger, bool force);
 
+// The Level-1 tables of version that overlap the user key range of level0
+// (from its smallest to its largest key, whichever table has them).
+std::vector<std::shared_ptr<TableFile>> OverlappingLevel1(
+    const Version& version, const Comparator* ucmp,
+    const std::vector<std::shared_ptr<TableFile>>& level0);
+
+// Where rewriting a table costs requests (an object store): takes out of
+// inputs the Level-0 tables that can go into Level 1 as they are, and
+// returns them. Such a table overlaps no other Level-0 table, no Level-1
+// table, and not the range of what the rest of inputs merges, so that
+// Level 1 stays disjoint; inputs->level1 becomes what the rest overlaps.
+// A moved table keeps its tombstones: in Level 1 they hide nothing, and go
+// once a later compaction merges the table.
+std::vector<std::shared_ptr<TableFile>> TakeTrivialMoves(
+    const Version& version, const Comparator* ucmp, CompactionInputs* inputs);
+
 // Wraps a merged stream of internal keys (newest version of each user key
 // first) and yields only what a compaction into the last level keeps: the
 // newest version of each user key, unless it is a tombstone. Positioned with

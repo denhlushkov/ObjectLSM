@@ -242,7 +242,8 @@ TEST_F(CloneTest, CloneOfACloneHasItsOwnAnchorInTheFirstOrigin) {
   ASSERT_OK(c->CreateCheckpoint("b"));  // Level 0 of c, "z..."
   ASSERT_OK(Clone("c/", "b", "d/"));
   auto d = Open("d/");
-  // Twice, so that the tables of c are rewritten too.
+  // Twice, so that the tables of c are rewritten, not only moved: the
+  // tables of p, apart, stay.
   for (int round = 0; round < 2; ++round) {
     write_range(d.get(), &model, 'z', 200, "d" + std::to_string(round));
     ASSERT_OK(d->CompactAll());

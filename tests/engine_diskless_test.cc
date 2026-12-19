@@ -145,7 +145,9 @@ class DisklessTest : public ::testing::Test {
     options_.target_file_size = 1 << 20;
   }
 
-  // A write into the key range of what Fill wrote.
+  // A write into the key range of what Fill wrote: a compaction merges the
+  // table that holds it with theirs, instead of moving theirs into Level 1
+  // as they are.
   void Overlap() {
     ASSERT_OK(db_->Put(test::NumberKey(200), "overlap"));
     model_[test::NumberKey(200)] = "overlap";
@@ -1252,6 +1254,54 @@ TEST(DisklessCrashTest, EveryCrashPointKeepsTheAcknowledgedWrites) {
     ASSERT_OK(db->Close());
   }
   EXPECT_GT(n, 100u);
+}
+
+// A compaction moves a Level-0 table that overlaps nothing into Level 1,
+// without a request for it; one that overlaps is merged.
+TEST_F(DisklessTest, CompactionMovesTablesThatOverlapNothing) {
+  OneTablePerFlush();
+  test::TurnOffAutomaticCompaction(&options_);
+  Open();
+  for (int range = 0; range < 3; ++range) {
+    for (int i = 0; i < 100; ++i) {
+      const std::string key = std::to_string(range) + test::NumberKey(i);
+      ASSERT_OK(db_->Put(key, "v" + key));
+      model_[key] = "v" + key;
+    }
+    ASSERT_OK(db_->FlushMemTable());
+  }
+  const std::set<uint64_t> before = TableObjects(store_.get());
+  faults_.ResetCounters();
+  ASSERT_OK(db_->CompactAll());
+  EngineStats stats = db_->GetStats();
+  EXPECT_EQ(stats.compaction_tables_moved, 3u);
+  EXPECT_EQ(stats.level0_files, 0u);
+  EXPECT_EQ(stats.level1_files, 3u);
+  EXPECT_EQ(faults_.requests(ObjectOp::kRead), 0u);
+  EXPECT_EQ(faults_.requests(ObjectOp::kWrite), 1u);  // the manifest
+  EXPECT_EQ(TableObjects(store_.get()), before);
+  // Manifests and WAL objects that the thread has not deleted yet may be
+  // listed; no table is.
+  const std::vector<GarbageEntry> garbage =
+      NewestManifest(store_.get()).garbage;
+  EXPECT_TRUE(std::none_of(garbage.begin(), garbage.end(),
+                           [](const GarbageEntry& entry) {
+                             return entry.kind == GarbageKind::kTable;
+                           }))
+      << "a moved table is no garbage";
+  Reopen();
+  EXPECT_EQ(ScanAll(db_.get()), model_);
+  ASSERT_OK(db_->CheckInvariants());
+
+  const std::string key = "1" + test::NumberKey(50);
+  ASSERT_OK(db_->Put(key, "new"));
+  model_[key] = "new";
+  ASSERT_OK(db_->CompactAll());
+  stats = db_->GetStats();
+  EXPECT_EQ(stats.compaction_tables_moved, 0u);
+  EXPECT_EQ(stats.level1_files, 3u);
+  EXPECT_EQ(ScanAll(db_.get()), model_);
+  ASSERT_OK(db_->CheckInvariants());
 }
 
 }  // namespace

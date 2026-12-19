@@ -42,6 +42,9 @@ struct EngineStats {
   uint64_t flushes = 0;
   uint64_t compactions = 0;
   uint64_t compaction_entries_dropped = 0;
+  // Level-0 tables that went into Level 1 as they were: with an object
+  // store, a compaction does not rewrite a table that overlaps nothing.
+  uint64_t compaction_tables_moved = 0;
 };
 
 class StorageEngine {
