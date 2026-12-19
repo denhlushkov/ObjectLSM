@@ -1,7 +1,9 @@
-// The object store contract (lsm/object_store.h), checked against both
-// implementations: in memory and in a local directory. Then what only the
-// local store shows (its files, several stores on one directory), and the
-// fault-injecting store of tests/fault_object_store.h.
+// The object store contract (lsm/object_store.h), checked against each
+// implementation: in memory, in a local directory, a disk cache in front of
+// a store, and S3 when configured. Then what only the local store shows (its
+// files, several stores on one directory), and the fault-injecting store of
+// tests/fault_object_store.h. The disk cache's own tests are in
+// tests/cached_object_store_test.cc.
 #include "lsm/object_store.h"
 
 #include <gtest/gtest.h>
@@ -16,6 +18,8 @@
 #include <vector>
 
 #include "fault_object_store.h"
+#include "lsm/cached_object_store.h"
+#include "lsm/env.h"
 #include "s3_test_stores.h"
 #include "test_util.h"
 #include "util/random.h"
@@ -58,6 +62,20 @@ class ObjectStoreContractTest : public ::testing::TestWithParam<std::string> {
     } else if (GetParam() == "local") {
       dir_ = NewTempDir("contract");
       ASSERT_OK(NewLocalObjectStore(dir_.generic_string(), &store_));
+    } else if (GetParam() == "cached") {
+      // Every key cached, in chunks of 4 KiB and at most 64 KiB of them:
+      // reads cross chunks, and chunks are evicted.
+      base_ = NewMemObjectStore();
+      cache_env_ = NewMemEnv();
+      DiskCacheOptions cache;
+      cache.env = cache_env_.get();
+      cache.dir = "/cache";
+      cache.capacity = 64 << 10;
+      cache.chunk_size = 4 << 10;
+      cache.cacheable = [](const std::string&) { return true; };
+      std::unique_ptr<CachedObjectStore> cached;
+      ASSERT_OK(NewCachedObjectStore(base_.get(), cache, &cached));
+      store_ = std::move(cached);
     } else {
       // Parts of 1 MiB: the large objects below are multipart uploads.
       ASSERT_OK(test::OpenS3TestStore(GetParam(), 1 << 20, &s3_));
@@ -86,13 +104,15 @@ class ObjectStoreContractTest : public ::testing::TestWithParam<std::string> {
     return Keys(objects);
   }
 
+  std::unique_ptr<ObjectStore> base_;  // under the cache
+  std::unique_ptr<Env> cache_env_;
   std::unique_ptr<ObjectStore> store_;
   fs::path dir_;
   test::S3TestStore s3_;
 };
 
 std::vector<std::string> ContractBackends() {
-  std::vector<std::string> backends = {"memory", "local"};
+  std::vector<std::string> backends = {"memory", "local", "cached"};
   for (const std::string& kind : test::S3TestStoreKinds()) {
     backends.push_back(kind);
   }

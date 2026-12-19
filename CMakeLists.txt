@@ -96,6 +96,7 @@ add_library(lsm STATIC
   src/objstore/object_store.cc
   src/objstore/mem_object_store.cc
   src/objstore/local_object_store.cc
+  src/objstore/cached_object_store.cc
   src/objstore/http.cc
   src/objstore/s3_signer.cc
   src/objstore/s3_xml.cc

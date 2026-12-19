@@ -19,6 +19,7 @@ set(LSM_UNIT_TESTS
   lock_free_ptr_test.cc
   env_test.cc
   object_store_test.cc
+  cached_object_store_test.cc
   table_store_test.cc
   object_log_test.cc
   s3_protocol_test.cc
