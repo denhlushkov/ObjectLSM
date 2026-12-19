@@ -284,8 +284,8 @@ TEST_F(CheckpointTest, DeletedThroughAReplicaTheNextOpenLetsItsTablesGo) {
   EXPECT_EQ(ScanAll(writer_.get()), model_);
 }
 
-// Somebody copies a checkpoint under another name, which the writer does not
-// know of; deleting the original finds the copy.
+// A clone copies the checkpoint that it starts from, which the writer does
+// not know of; deleting the original finds the copy.
 TEST_F(CheckpointTest, CopyMadeBeforeTheDeletionKeepsTheTables) {
   OpenWriter();
   Write(300, 1);
@@ -397,9 +397,11 @@ TEST_F(CheckpointTest, CheckpointThatIsNoStateOrLacksItsTablesIsCorruption) {
   ASSERT_OK(store_->Get(key, &data));
   VersionEdit state;
   ASSERT_OK(DecodeManifestObject(data, &state));
-  std::vector<VersionEdit> bad(2, state);
+  std::vector<VersionEdit> bad(3, state);
   bad[0].garbage.push_back(GarbageEntry{GarbageKind::kManifest, 1, 1, 0});
   bad[1].writer.reset();
+  bad[2].external_tables.push_back(
+      ExternalTable{FileNumber(1000), 7, FileNumber(3)});  // no origin 7
   std::unique_ptr<StorageEngine> db;
   for (size_t i = 0; i < bad.size(); ++i) {
     ASSERT_OK(store_->Put(key, EncodeManifestObject(bad[i])));

@@ -47,6 +47,7 @@ set(LSM_UNIT_TESTS
   engine_diskless_test.cc
   engine_replica_test.cc
   engine_checkpoint_test.cc
+  engine_clone_test.cc
   engine_s3_test.cc
 )
 if(LSM_HAVE_CURL)

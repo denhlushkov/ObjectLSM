@@ -214,13 +214,14 @@ class DBImpl final : public StorageEngine {
   // What a writer knows of a checkpoint: the tables that it keeps for it.
   struct KnownCheckpoint {
     std::vector<FileNumber> tables;
+    std::set<uint32_t> origins;  // of a clone: those its tables are of
     // Its object names exactly these tables. Otherwise attempts to create
     // it failed without a clear answer, and the tables of each one stay.
     bool confirmed = false;
   };
   // REQUIRES: mutex_ held; released while it reads. Brings checkpoints_ in
   // line with the checkpoint objects: keeps the tables of the ones that it
-  // did not know (a writer before this one made them, or somebody copied
+  // did not know (a writer before this one made them, or a clone copied
   // one), then lets the ones that are gone go (deleted through a replica).
   // On error nothing changes.
   Status LoadCheckpoints(std::unique_lock<std::mutex>& lock);
@@ -235,9 +236,15 @@ class DBImpl final : public StorageEngine {
   }
   // Open of a replica of a checkpoint (Options::checkpoint).
   Status OpenCheckpoint();
+  // REQUIRES: mutex_ held; released while it deletes. Of a clone: deletes
+  // the anchor of each origin that no table that it records and no
+  // checkpoint uses any more, and drops the origin. False if a deletion
+  // failed.
+  bool ReleaseOrigins(std::unique_lock<std::mutex>& lock);
   // REQUIRES: mutex_ held; released while it lists. Of the garbage thread:
   // once in a while, LoadCheckpoints, to let go of the checkpoints that
-  // were deleted elsewhere: through a replica.
+  // were deleted elsewhere: through a replica, or by a clone that released
+  // this database.
   void RelistCheckpoints(std::unique_lock<std::mutex>& lock);
 
   // --- A read-only replica (db_replica.cc) ----------------------------------

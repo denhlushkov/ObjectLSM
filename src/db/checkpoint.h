@@ -6,7 +6,8 @@
 // without garbage: the state of the writer that made it, right after a
 // flush, so that its tables hold every write up to its last sequence and it
 // has no WAL to replay. The writer keeps every table that a checkpoint
-// names, and a replica can open it (Options::checkpoint).
+// names; a replica can open it (Options::checkpoint), and a new database can
+// start from it without copying a table (a clone).
 #pragma once
 
 #include <string>
@@ -34,9 +35,11 @@ Status CheckCheckpointName(const std::string& name);
 Status ListCheckpointNames(ObjectStore& store, const std::string& prefix,
                            std::vector<std::string>* names);
 
-// Reads checkpoint `name`: InvalidArgument if it does not exist, Corruption
-// (naming it) if it is damaged or not a whole state.
+// Reads checkpoint `name`, and its bytes into *data if not null:
+// InvalidArgument if it does not exist, Corruption (naming it) if it is
+// damaged or not a whole state.
 Status ReadCheckpoint(ObjectStore& store, const std::string& prefix,
-                      const std::string& name, VersionEdit* state);
+                      const std::string& name, VersionEdit* state,
+                      std::string* data = nullptr);
 
 }  // namespace lsm

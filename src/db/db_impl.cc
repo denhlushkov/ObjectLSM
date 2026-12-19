@@ -524,10 +524,20 @@ std::optional<std::chrono::milliseconds> DBImpl::CollectGarbage(
   versions_->SetGarbage(std::move(keep));
   bool failed = false;
   for (const GarbageEntry& entry : due) {
+    if (entry.kind == GarbageKind::kTable &&
+        versions_->IsExternal(entry.first)) {
+      // Another database's table, which its origin keeps: a clone only
+      // forgets it.
+      versions_->ForgetExternalTable(FileNumber(entry.first));
+      continue;
+    }
     if (!DeleteGarbage(lock, entry)) {
       versions_->AddGarbage(entry);  // tried again later
       failed = true;
     }
+  }
+  if (!ReleaseOrigins(lock)) {
+    failed = true;
   }
 
   std::optional<std::chrono::milliseconds> sleep;
@@ -546,6 +556,9 @@ std::optional<std::chrono::milliseconds> DBImpl::CollectGarbage(
       wait = std::max(wait, kGarbageRetry);
     }
     sleep = sleep ? std::min(*sleep, wait) : wait;
+  }
+  if (failed && !sleep) {
+    sleep = kGarbageRetry;  // an origin to release
   }
   return sleep;
 }

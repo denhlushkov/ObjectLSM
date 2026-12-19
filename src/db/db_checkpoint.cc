@@ -5,9 +5,10 @@
 // writer keeps every table that a checkpoint it knows of names: the garbage
 // thread skips such a table (TableProtected), also once a compaction made it
 // garbage, until the checkpoint is deleted. The writer learns of the
-// checkpoints at Open, and again when it deletes one, by listing them: so
-// it finds a copy that somebody made of one before the deletion, and the
-// tables stay.
+// checkpoints at Open, and again when it deletes one, by listing them. A
+// clone copies the checkpoint that it starts from under a new name and then
+// checks that the original still exists: so a listing after the original's
+// deletion finds the copy, and the tables stay.
 //
 // A writer that has been taken over may still write a checkpoint after the
 // new writer listed them, which then does not keep its tables. So the old
@@ -41,6 +42,14 @@ std::vector<FileNumber> TablesOf(const VersionEdit& state) {
     tables.push_back(meta.number);
   }
   return tables;
+}
+
+std::set<uint32_t> OriginsOf(const VersionEdit& state) {
+  std::set<uint32_t> origins;
+  for (const ExternalTable& table : state.external_tables) {
+    origins.insert(table.origin);
+  }
+  return origins;
 }
 
 }  // namespace
@@ -84,6 +93,7 @@ Status DBImpl::CreateCheckpoint(const std::string& name) {
   for (const FileNumber table : TablesOf(state)) {
     known.tables.push_back(table);
   }
+  known.origins.merge(OriginsOf(state));
   std::sort(known.tables.begin(), known.tables.end());
   known.tables.erase(std::unique(known.tables.begin(), known.tables.end()),
                      known.tables.end());
@@ -96,7 +106,8 @@ Status DBImpl::CreateCheckpoint(const std::string& name) {
     // Some other state holds the name: keep the tables that it names.
     VersionEdit other;
     if (DecodeManifestObject(existing, &other).ok()) {
-      SetCheckpoint(name, KnownCheckpoint{TablesOf(other), true});
+      SetCheckpoint(name,
+                    KnownCheckpoint{TablesOf(other), OriginsOf(other), true});
     }
     return Status::AlreadyExists(key + ": the checkpoint exists");
   }
@@ -118,7 +129,7 @@ Status DBImpl::CreateCheckpoint(const std::string& name) {
   if (!s.ok()) {
     return s;  // it exists, but whether this writer still owns it is unknown
   }
-  SetCheckpoint(name, KnownCheckpoint{TablesOf(state), true});
+  SetCheckpoint(name, KnownCheckpoint{TablesOf(state), OriginsOf(state), true});
   return Status::OK();
 }
 
@@ -139,7 +150,7 @@ Status DBImpl::DeleteCheckpoint(const std::string& name) {
   if (!s.ok() || read_only_) {
     return s;  // a writer learns of it at its next Open
   }
-  // A copy of it, under another name, keeps its tables: the listing finds it
+  // Copies that clones made of it keep its tables: the listing finds them
   // before the tables go.
   std::unique_lock<std::mutex> lock(mutex_);
   return LoadCheckpoints(lock);
@@ -187,7 +198,8 @@ Status DBImpl::LoadCheckpoints(std::unique_lock<std::mutex>& lock) {
     return s;
   }
   for (const auto& [name, state] : found) {
-    SetCheckpoint(name, KnownCheckpoint{TablesOf(state), true});
+    SetCheckpoint(name,
+                  KnownCheckpoint{TablesOf(state), OriginsOf(state), true});
   }
   const std::set<std::string> listed(names.begin(), names.end());
   std::vector<std::string> gone;
@@ -250,6 +262,35 @@ void DBImpl::RelistCheckpoints(std::unique_lock<std::mutex>& lock) {
   if (guard.owns_lock()) {
     LoadCheckpoints(lock).IgnoreError();  // tried again a round later
   }
+}
+
+bool DBImpl::ReleaseOrigins(std::unique_lock<std::mutex>& lock) {
+  std::vector<Origin> unused;
+  for (const auto& [id, origin] : versions_->origins()) {
+    const uint32_t origin_id = id;
+    const bool kept = std::any_of(
+        checkpoints_.begin(), checkpoints_.end(), [origin_id](const auto& c) {
+          return c.second.origins.count(origin_id) > 0;
+        });
+    if (!kept && !versions_->OriginUsed(id)) {
+      unused.push_back(origin);
+    }
+  }
+  // No table can be of them again: a clone gets tables of other databases
+  // only when it is made.
+  bool ok = true;
+  for (const Origin& origin : unused) {
+    lock.unlock();
+    const Status s = options_.object_store->Delete(
+        CheckpointObjectKey(origin.prefix, origin.anchor));
+    lock.lock();
+    if (s.ok()) {
+      versions_->DropOrigin(origin.id);
+    } else {
+      ok = false;
+    }
+  }
+  return ok;
 }
 
 Status DBImpl::OpenCheckpoint() {

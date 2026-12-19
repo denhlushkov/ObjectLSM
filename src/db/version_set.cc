@@ -30,11 +30,13 @@ ReadResources::ReadResources(const Options& options, Env* base_env,
                              const std::string& dbname, bool diskless)
     : icmp(options.comparator),
       scratch_env(diskless ? NewMemEnv() : nullptr),
-      table_store_env(options.object_store != nullptr
-                          ? NewTableStoreEnv(
-                                diskless ? scratch_env.get() : base_env, dbname,
-                                options.object_store, options.object_prefix)
-                          : nullptr),
+      external_keys(diskless ? std::make_unique<ExternalTableKeys>() : nullptr),
+      table_store_env(
+          options.object_store != nullptr
+              ? NewTableStoreEnv(diskless ? scratch_env.get() : base_env,
+                                 dbname, options.object_store,
+                                 options.object_prefix, external_keys.get())
+              : nullptr),
       env(table_store_env ? table_store_env.get() : base_env),
       block_cache(options.block_cache_capacity > 0
                       ? std::make_unique<LRUCache>(options.block_cache_capacity,
@@ -350,6 +352,18 @@ Status VersionSet::ApplyEdit(const VersionEdit& edit,
         "starts a log twice, or closes one that is "
         "not open");
   }
+  for (const Origin& origin : edit.origins) {
+    if (!state->origins.emplace(origin.id, origin).second) {
+      return Status::Corruption("names origin " + std::to_string(origin.id) +
+                                " twice");
+    }
+  }
+  for (const ExternalTable& table : edit.external_tables) {
+    if (!state->external.emplace(table.number, table).second) {
+      return Status::Corruption("names external table " +
+                                std::to_string(table.number.value) + " twice");
+    }
+  }
   return Status::OK();
 }
 
@@ -362,7 +376,8 @@ Status VersionSet::CheckComplete(const ManifestState& state) const {
   // A manifest in an object store names its writer and WAL, and maybe
   // garbage; one in a directory names none of them.
   const bool in_store = state.writer.has_value() ||
-                        state.wal_start.has_value() || state.has_garbage;
+                        state.wal_start.has_value() || state.has_garbage ||
+                        !state.origins.empty() || !state.external.empty();
   if (in_store != diskless_ ||
       (diskless_ && (!state.writer || !state.wal_start ||
                      !state.table_store_id || !state.logs.empty()))) {
@@ -372,7 +387,28 @@ Status VersionSet::CheckComplete(const ManifestState& state) const {
                   : "names a writer, a WAL object or garbage: it belongs "
                     "in an object store");
   }
+  for (const auto& [number, table] : state.external) {
+    if (state.origins.count(table.origin) == 0 ||
+        number >= *state.next_file_number) {
+      return Status::Corruption(
+          "external table " + std::to_string(number.value) +
+          " is of no origin that it names, or not below the next file number");
+    }
+  }
   return Status::OK();
+}
+
+void VersionSet::UseExternalTables(const ManifestState& state) {
+  for (const auto& [number, table] : state.external) {
+    const Origin& origin = state.origins.at(table.origin);
+    resources_->external_keys->Set(
+        number, TableObjectKey(origin.prefix, table.origin_number));
+  }
+}
+
+bool VersionSet::OriginUsed(uint32_t id) const {
+  return std::any_of(external_.begin(), external_.end(),
+                     [id](const auto& e) { return e.second.origin == id; });
 }
 
 Status VersionSet::Recover() {
@@ -539,6 +575,7 @@ Status VersionSet::Follow(const VersionEdit& snapshot) {
   if (!s.ok()) {
     return s;
   }
+  UseExternalTables(state);
   std::map<FileNumber, std::shared_ptr<TableFile>> open;
   if (current_) {
     for (const auto& files : current_->files) {
@@ -566,6 +603,8 @@ Status VersionSet::Follow(const VersionEdit& snapshot) {
     return s;
   }
   current_ = std::move(version);
+  origins_ = std::move(state.origins);
+  external_ = std::move(state.external);
   table_store_id_ = state.table_store_id;
   writer_ = *state.writer;
   wal_start_ = *state.wal_start;
@@ -593,6 +632,7 @@ Status VersionSet::Install(ManifestState* state_ptr) {
   if (!s.ok()) {
     return s;
   }
+  UseExternalTables(state);
 
   auto version = std::make_shared<Version>();
   for (int level = 0; level < kNumLevels; ++level) {
@@ -610,6 +650,8 @@ Status VersionSet::Install(ManifestState* state_ptr) {
   }
 
   current_ = std::move(version);
+  origins_ = std::move(state.origins);
+  external_ = std::move(state.external);
   log_number_ = *state.log_number;
   live_logs_ = std::move(state.logs);
   last_sequence_ = *state.last_sequence;
@@ -634,9 +676,12 @@ Status VersionSet::CheckTableStore(const ManifestState& state) {
   if (object_store_ == nullptr) {
     return Status::OK();
   }
+  // Under the prefix: the tables of a clone that are of its origins are not.
   bool has_tables = false;
   for (const auto& files : state.files) {
-    has_tables = has_tables || !files.empty();
+    for (const auto& [number, meta] : files) {
+      has_tables = has_tables || state.external.count(number) == 0;
+    }
   }
   Status s = ClaimObjectPrefix(*object_store_, object_prefix_,
                                *state.table_store_id, has_tables);
@@ -809,6 +854,12 @@ VersionEdit VersionSet::Snapshot(const Version& v, FileNumber log_number,
                             unconfirmed_garbage_.begin(),
                             unconfirmed_garbage_.end());
     snapshot.garbage.insert(snapshot.garbage.end(), added.begin(), added.end());
+    for (const auto& [id, origin] : origins_) {
+      snapshot.origins.push_back(origin);
+    }
+    for (const auto& [number, table] : external_) {
+      snapshot.external_tables.push_back(table);
+    }
   }
   return snapshot;
 }
@@ -885,6 +936,22 @@ VersionEdit VersionSet::CheckpointState() const {
   VersionEdit state = Snapshot(*current_, log_number_, wal_start_);
   state.garbage.clear();
   state.last_sequence = wal_start_sequence_;
+  // Of the external tables and origins, the ones of its tables only.
+  std::set<FileNumber> live;
+  for (const auto& [level, meta] : state.new_files) {
+    live.insert(meta.number);
+  }
+  std::set<uint32_t> used;
+  std::erase_if(state.external_tables, [&](const ExternalTable& table) {
+    if (live.count(table.number) == 0) {
+      return true;
+    }
+    used.insert(table.origin);
+    return false;
+  });
+  std::erase_if(state.origins, [&](const Origin& origin) {
+    return used.count(origin.id) == 0;
+  });
   return state;
 }
 

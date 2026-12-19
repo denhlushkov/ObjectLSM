@@ -1,5 +1,6 @@
 #include "db/checkpoint.h"
 
+#include <set>
 #include <utility>
 
 #include "db/object_log.h"
@@ -55,7 +56,8 @@ Status ListCheckpointNames(ObjectStore& store, const std::string& prefix,
 }
 
 Status ReadCheckpoint(ObjectStore& store, const std::string& prefix,
-                      const std::string& name, VersionEdit* state) {
+                      const std::string& name, VersionEdit* state,
+                      std::string* data_out) {
   const std::string key = CheckpointObjectKey(prefix, name);
   std::string data;
   Status s = store.Get(key, &data);
@@ -70,8 +72,22 @@ Status ReadCheckpoint(ObjectStore& store, const std::string& prefix,
                  !state->garbage.empty())) {
     s = Status::Corruption("not the state of a checkpoint");
   }
+  if (s.ok()) {
+    std::set<uint32_t> origins;
+    for (const Origin& origin : state->origins) {
+      origins.insert(origin.id);
+    }
+    for (const ExternalTable& table : state->external_tables) {
+      if (origins.count(table.origin) == 0) {
+        s = Status::Corruption("names a table of an origin that it lacks");
+      }
+    }
+  }
   if (s.is_corruption()) {
     return Status::Corruption(key + ": " + s.message());
+  }
+  if (s.ok() && data_out != nullptr) {
+    *data_out = std::move(data);
   }
   return s;
 }

@@ -62,12 +62,13 @@ class ObjectTableFile final : public RandomAccessFile {
 class TableStoreEnv final : public Env {
  public:
   TableStoreEnv(Env* base, const std::string& dbname, ObjectStore* store,
-                const std::string& prefix)
+                const std::string& prefix, const ExternalTableKeys* external)
       : base_(base),
         dbname_(dbname),
         dir_prefix_(dbname + "/"),
         store_(store),
-        prefix_(prefix) {}
+        prefix_(prefix),
+        external_(external) {}
 
   Status NewSequentialFile(const std::string& fname,
                            std::unique_ptr<SequentialFile>* result) override {
@@ -146,6 +147,10 @@ class TableStoreEnv final : public Env {
   Status RemoveFile(const std::string& fname) override {
     FileNumber number;
     if (IsTable(fname, &number)) {
+      if (external_ != nullptr && external_->Find(number)) {
+        return Status::NotSupported(
+            fname + ": a table of another database is not removed");
+      }
       return store_->Delete(Key(number));
     }
     return base_->RemoveFile(fname);
@@ -212,6 +217,11 @@ class TableStoreEnv final : public Env {
   }
 
   std::string Key(FileNumber number) const {
+    if (external_ != nullptr) {
+      if (std::optional<std::string> key = external_->Find(number)) {
+        return std::move(*key);
+      }
+    }
     return TableObjectKey(prefix_, number);
   }
 
@@ -262,6 +272,7 @@ class TableStoreEnv final : public Env {
   const std::string dir_prefix_;
   ObjectStore* const store_;
   const std::string prefix_;
+  const ExternalTableKeys* const external_;  // may be null
 };
 
 }  // namespace
@@ -292,10 +303,25 @@ std::string IdentityObjectKey(const std::string& prefix) {
   return prefix + std::string(kIdentityName);
 }
 
+void ExternalTableKeys::Set(FileNumber number, const std::string& key) {
+  std::lock_guard<std::mutex> l(mu_);
+  keys_.emplace(number, key);
+}
+
+std::optional<std::string> ExternalTableKeys::Find(FileNumber number) const {
+  std::lock_guard<std::mutex> l(mu_);
+  const auto it = keys_.find(number);
+  if (it == keys_.end()) {
+    return std::nullopt;
+  }
+  return it->second;
+}
+
 std::unique_ptr<Env> NewTableStoreEnv(Env* base, const std::string& dbname,
                                       ObjectStore* store,
-                                      const std::string& prefix) {
-  return std::make_unique<TableStoreEnv>(base, dbname, store, prefix);
+                                      const std::string& prefix,
+                                      const ExternalTableKeys* external) {
+  return std::make_unique<TableStoreEnv>(base, dbname, store, prefix, external);
 }
 
 std::string NewDatabaseId() {

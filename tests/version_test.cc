@@ -157,6 +157,52 @@ TEST(VersionEditTest, GarbageOfAnUnknownKindOrABadRangeIsCorruption) {
   }
 }
 
+// Tag 13, an origin of a clone: varint32 id, then the length-prefixed prefix
+// and anchor. Tag 14, a table of an origin: varint64 number, varint32 origin,
+// varint64 number there.
+TEST(VersionEditTest, KnownAnswerForOriginsAndExternalTables) {
+  VersionEdit edit;
+  edit.origins = {Origin{1, "src/", "clone-ab"}, Origin{2, "", "x"}};
+  edit.external_tables = {ExternalTable{FileNumber(2), 1, FileNumber(300)},
+                          ExternalTable{FileNumber(3), 2, FileNumber(5)}};
+  EXPECT_EQ(Encode(edit), std::string("\x0d\x01\x04src/\x08"
+                                      "clone-ab"
+                                      "\x0d\x02\x00\x01x"
+                                      "\x0e\x02\x01\xac\x02"
+                                      "\x0e\x03\x02\x05",
+                                      30));
+  VersionEdit decoded;
+  ASSERT_OK(decoded.DecodeFrom(Encode(edit)));
+  EXPECT_EQ(decoded.origins, edit.origins);
+  EXPECT_EQ(decoded.external_tables, edit.external_tables);
+}
+
+// An origin needs an id of at least 1 and an anchor; its prefix may be
+// empty. A table of an origin needs an origin of at least 1.
+TEST(VersionEditTest, OriginOrExternalTableOutOfRangeIsCorruption) {
+  VersionEdit decoded;
+  EXPECT_OK(decoded.DecodeFrom(std::string("\x0d\x01\x00\x01x", 5)));
+  EXPECT_OK(decoded.DecodeFrom(std::string("\x0e\x02\x01\x00", 4)));
+  std::string above_max("\x0e", 1);
+  PutVarint64(&above_max, kMaxFileNumber + 1);
+  above_max.append("\x01\x01", 2);
+  std::string origin_above_max("\x0e\x02\x01", 3);
+  PutVarint64(&origin_above_max, kMaxFileNumber + 1);
+  int n = 0;
+  for (const std::string& input : {
+           std::string("\x0d\x00\x00\x01x", 5),  // origin 0
+           std::string("\x0d\x01\x00\x00", 4),   // no anchor
+           std::string("\x0d\x01\x00", 3),       // cut short
+           std::string("\x0d\x01\x05src", 5),    // a prefix cut short
+           std::string("\x0e\x02\x00\x05", 4),   // a table of origin 0
+           std::string("\x0e\x02\x01", 3),       // no number in the origin
+           above_max,
+           origin_above_max,
+       }) {
+    EXPECT_CORRUPTION(decoded.DecodeFrom(input)) << "input " << n++;
+  }
+}
+
 TEST(VersionEditTest, RoundTripsEveryField) {
   VersionEdit edit;
   edit.comparator_name = "lsm.BytewiseComparator";

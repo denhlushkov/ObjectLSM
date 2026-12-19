@@ -33,7 +33,10 @@
 // their manifests do not name.
 #pragma once
 
+#include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 
 #include "format/dbformat.h"
@@ -50,11 +53,25 @@ Status CheckObjectPrefix(const std::string& prefix);
 std::string TableObjectKey(const std::string& prefix, FileNumber number);
 std::string IdentityObjectKey(const std::string& prefix);
 
-// An Env for the database in directory dbname, as described above. base and
-// store must outlive it.
-std::unique_ptr<Env> NewTableStoreEnv(Env* base, const std::string& dbname,
-                                      ObjectStore* store,
-                                      const std::string& prefix);
+// The tables of a clone that are another database's (docs/OBJECT_STORE.md
+// 8.4): their keys, by their numbers in the clone. Thread-safe; the key of a
+// number never changes once set.
+class ExternalTableKeys {
+ public:
+  void Set(FileNumber number, const std::string& key);
+  std::optional<std::string> Find(FileNumber number) const;
+
+ private:
+  mutable std::mutex mu_;
+  std::map<FileNumber, std::string> keys_;
+};
+
+// An Env for the database in directory dbname, as described above. A table
+// that external names is read at its key there, and never removed
+// (NotSupported). base, store and external (if not null) must outlive it.
+std::unique_ptr<Env> NewTableStoreEnv(
+    Env* base, const std::string& dbname, ObjectStore* store,
+    const std::string& prefix, const ExternalTableKeys* external = nullptr);
 
 // A new random id of a database: 32 lowercase hexadecimal digits.
 std::string NewDatabaseId();

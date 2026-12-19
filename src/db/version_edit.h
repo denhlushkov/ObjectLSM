@@ -22,9 +22,14 @@
 //  12 garbage            varint32 kind | varint64 first | varint64 last |
 //                        varint64 since: objects of a database in an object
 //                        store that no state needs any more (GarbageEntry)
+//  13 origin             varint32 id (>= 1) | lp prefix | lp anchor (not
+//                        empty): a database that tables of this clone are
+//                        of (Origin)
+//  14 external table     varint64 number | varint32 origin (>= 1) |
+//                        varint64 number in the origin (ExternalTable)
 // Corruption: an unknown tag, a truncated field, a level outside
 // [0, kNumLevels), a file number above kMaxFileNumber, a smallest or largest
-// key that is not an internal key, or a value of 10 to 12 out of its range.
+// key that is not an internal key, or a value of 10 to 14 out of its range.
 #pragma once
 
 #include <cstdint>
@@ -82,6 +87,27 @@ struct GarbageEntry {
   friend bool operator==(const GarbageEntry&, const GarbageEntry&) = default;
 };
 
+// A clone (docs/OBJECT_STORE.md 8.4) starts with the tables of a checkpoint
+// of another database, its origin, and reads them where they are. The
+// checkpoint `anchor` of the origin, which the clone made, keeps them there
+// until the clone deletes it.
+struct Origin {
+  uint32_t id = 0;  // >= 1; never used again for another one
+  std::string prefix;
+  std::string anchor;
+
+  friend bool operator==(const Origin&, const Origin&) = default;
+};
+
+// A table of a clone that is table `origin_number` of origin `origin`.
+struct ExternalTable {
+  FileNumber number;
+  uint32_t origin = 0;
+  FileNumber origin_number;
+
+  friend bool operator==(const ExternalTable&, const ExternalTable&) = default;
+};
+
 class VersionEdit {
  public:
   std::optional<std::string> comparator_name;
@@ -103,6 +129,10 @@ class VersionEdit {
   std::vector<std::pair<FileNumber, uint64_t>> closed_logs;
   // In the manifests of a diskless database: its whole list of garbage.
   std::vector<GarbageEntry> garbage;
+  // Of a clone, in each manifest and checkpoint: its origins, and its tables
+  // that are theirs.
+  std::vector<Origin> origins;
+  std::vector<ExternalTable> external_tables;
 
   void AddFile(int level, FileMetaData meta) {
     new_files.emplace_back(level, std::move(meta));

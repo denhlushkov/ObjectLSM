@@ -25,6 +25,7 @@
 #include "cache/file_cache.h"
 #include "cache/lru_cache.h"
 #include "db/builder.h"
+#include "db/table_store.h"
 #include "db/version_edit.h"
 #include "format/dbformat.h"
 #include "lsm/env.h"
@@ -49,6 +50,9 @@ struct ReadResources {
   // Of a diskless database: the in-memory Env that holds each table while it
   // is written and checked, before it is uploaded. Null otherwise.
   const std::unique_ptr<Env> scratch_env;
+  // Of a clone: where its tables of other databases are. Set by VersionSet
+  // before it opens them.
+  const std::unique_ptr<ExternalTableKeys> external_keys;
   // With an object store, the Env that keeps the tables in it
   // (db/table_store.h); null otherwise. Owned here because the tables, and
   // the iterators reading them, use it as long as they live.
@@ -234,6 +238,20 @@ class VersionSet {
   // that its tables hold every write up to it.
   VersionEdit CheckpointState() const;
 
+  // --- A clone (docs/OBJECT_STORE.md 8.4) ---------------------------------
+  // Its origins, by id, and its tables that are theirs: the live ones, and
+  // those that the garbage still names.
+  const std::map<uint32_t, Origin>& origins() const { return origins_; }
+  bool IsExternal(uint64_t number) const {
+    return external_.count(FileNumber(number)) > 0;
+  }
+  // Whether a table that the clone records is of origin `id`.
+  bool OriginUsed(uint32_t id) const;
+  // The table is neither live nor garbage any more; the origin is
+  // released. The next manifest records it.
+  void ForgetExternalTable(FileNumber number) { external_.erase(number); }
+  void DropOrigin(uint32_t id) { origins_.erase(id); }
+
  private:
   // What the records of a manifest add up to.
   struct ManifestState {
@@ -245,7 +263,9 @@ class VersionSet {
     std::optional<std::string> table_store_id;
     std::optional<WriterTag> writer;
     std::optional<uint64_t> wal_start;
-    bool has_garbage = false;  // only a diskless database has garbage
+    bool has_garbage = false;            // only a diskless database has garbage
+    std::map<uint32_t, Origin> origins;  // of a clone
+    std::map<FileNumber, ExternalTable> external;  // of a clone
   };
   Status ReadCurrentFile(FileNumber* manifest_number) const;
   // Messages of Corruption do not name the file; the caller does.
@@ -262,6 +282,9 @@ class VersionSet {
   // Checks that the tables are where the options look for them, and claims
   // the prefix of the object store for the database.
   Status CheckTableStore(const ManifestState& state);
+  // Of a clone: makes the external tables of state readable where they are
+  // (ReadResources::external_keys), before they are opened.
+  void UseExternalTables(const ManifestState& state);
   // Opens a table and adds it to a level of *v (unsorted).
   Status AddTable(const FileMetaData& meta, int level, Version* v) const;
   // Sorts the levels of a Version that AddTable filled and checks it.
@@ -299,6 +322,8 @@ class VersionSet {
   uint64_t object_manifest_ = 0;
   std::vector<GarbageEntry> garbage_;
   std::vector<GarbageEntry> unconfirmed_garbage_;
+  std::map<uint32_t, Origin> origins_;
+  std::map<FileNumber, ExternalTable> external_;
 
   std::shared_ptr<const Version> current_;
   uint64_t next_file_number_ = 2;

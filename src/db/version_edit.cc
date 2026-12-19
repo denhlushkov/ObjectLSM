@@ -19,6 +19,8 @@ enum Tag : uint32_t {
   kWriter = 10,
   kWalStart = 11,
   kGarbage = 12,
+  kOrigin = 13,
+  kExternalTable = 14,
 };
 
 bool GetLevel(std::string_view* input, int* level) {
@@ -100,6 +102,18 @@ void VersionEdit::EncodeTo(std::string* dst) const {
     PutVarint64(dst, entry.first);
     PutVarint64(dst, entry.last);
     PutVarint64(dst, entry.since_ms);
+  }
+  for (const Origin& origin : origins) {
+    PutVarint32(dst, kOrigin);
+    PutVarint32(dst, origin.id);
+    PutLengthPrefixedSlice(dst, origin.prefix);
+    PutLengthPrefixedSlice(dst, origin.anchor);
+  }
+  for (const ExternalTable& table : external_tables) {
+    PutVarint32(dst, kExternalTable);
+    PutVarint64(dst, table.number.value);
+    PutVarint32(dst, table.origin);
+    PutVarint64(dst, table.origin_number.value);
   }
 }
 
@@ -215,6 +229,26 @@ Status VersionEdit::DecodeFrom(std::string_view input) {
           ok = entry.first <= kMaxFileNumber;
         }
         garbage.push_back(entry);
+        break;
+      }
+      case kOrigin: {
+        Origin origin;
+        std::string_view prefix;
+        std::string_view anchor;
+        ok = GetVarint32(&input, &origin.id) && origin.id >= 1 &&
+             GetLengthPrefixedSlice(&input, &prefix) &&
+             GetLengthPrefixedSlice(&input, &anchor) && !anchor.empty();
+        origin.prefix = std::string(prefix);
+        origin.anchor = std::string(anchor);
+        origins.push_back(std::move(origin));
+        break;
+      }
+      case kExternalTable: {
+        ExternalTable table;
+        ok = GetFileNumber(&input, &table.number) &&
+             GetVarint32(&input, &table.origin) && table.origin >= 1 &&
+             GetFileNumber(&input, &table.origin_number);
+        external_tables.push_back(table);
         break;
       }
       default:

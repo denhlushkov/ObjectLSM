@@ -72,6 +72,25 @@ class StorageEngine {
   static Status Open(const std::string& db_path, const Options& options,
                      std::unique_ptr<StorageEngine>* db);
 
+  // Creates a diskless database at options.object_prefix whose state is
+  // checkpoint `checkpoint` of the diskless database at source_prefix, in
+  // the same object store, without copying a table (docs/OBJECT_STORE.md
+  // 8.4); Open it then, as any other. The clone reads those tables where
+  // they are, and writes its own under its prefix. The checkpoint
+  // clone-<its id> of the source keeps them for it, until neither its state
+  // nor a checkpoint of its own uses one of them: then it deletes it. A
+  // clone of a clone does the same in each database that its tables are of.
+  //  * InvalidArgument: options without an object store, or bad ones; a bad
+  //    name; no such checkpoint, also one deleted while it is cloned;
+  //    another comparator; a prefix that holds a database, or is the
+  //    source's;
+  //  * Corruption: a damaged checkpoint;
+  //  * errors of the store. The checkpoint clone-<id> may stay in the source
+  //    then, as after a crash; DeleteCheckpoint drops it.
+  static Status CloneCheckpoint(const Options& options,
+                                const std::string& source_prefix,
+                                const std::string& checkpoint);
+
   StorageEngine() = default;
   StorageEngine(const StorageEngine&) = delete;
   StorageEngine& operator=(const StorageEngine&) = delete;
@@ -137,7 +156,8 @@ class StorageEngine {
   // object <object_prefix>checkpoint/<name>, whose tables hold every write
   // that returned before the call. The writer keeps those tables while the
   // checkpoint exists, also once compactions replaced them: a replica can
-  // open the checkpoint (Options::checkpoint).
+  // open the checkpoint (Options::checkpoint), and a new database can start
+  // from it without copying them (CloneCheckpoint).
   //  * InvalidArgument: a name that is not 1 to 128 letters, digits, '.',
   //    '_' and '-', the first a letter or a digit;
   //  * AlreadyExists: the name is taken;
