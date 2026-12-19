@@ -1,7 +1,7 @@
 # lsm-hdv
 
 An embedded LSM-tree key-value storage engine written in C++20, with no
-runtime dependencies.
+runtime dependencies (libcurl is optional, for the S3 store).
 
 The design document, in Ukrainian, is [docs/DESIGN.md](docs/DESIGN.md).
 Section 9 of it records what is implemented, the decisions and format
@@ -10,9 +10,10 @@ verification catalogue, and the results of the quality gates.
 
 The engine is moving its storage to object stores such as Amazon S3: see
 [docs/OBJECT_STORE.md](docs/OBJECT_STORE.md) for the design and the roadmap.
-Its first four phases are implemented: the object store interface, atomic
-write batches, tables kept in an object store, and a database that lives
-only in an object store, with a single writer that fences the one before.
+Its first five phases are implemented: the object store interface, atomic
+write batches, tables kept in an object store, a database that lives only
+in an object store, with a single writer that fences the one before, and
+the store on Amazon S3 and S3-compatible services.
 
 ## Status
 
@@ -22,7 +23,7 @@ All milestones **M0–M5** of the design are implemented:
 |---|---|
 | `src/util/` | Status, varint/fixed coding, CRC32 (IEEE 802.3), MurmurHash3, arena, a `shared_ptr` with lock-free loads (hazard pointers) |
 | `src/env/` | File system abstraction with a documented contract: real files (`Env::Default()`) and in-memory (`NewMemEnv()`) |
-| `src/objstore/` | Object store abstraction ([include/lsm/object_store.h](include/lsm/object_store.h)) with atomic and conditional writes: in memory (`NewMemObjectStore()`) and in a local directory (`NewLocalObjectStore()`) |
+| `src/objstore/` | Object store abstraction ([include/lsm/object_store.h](include/lsm/object_store.h)) with atomic and conditional writes: in memory (`NewMemObjectStore()`), in a local directory (`NewLocalObjectStore()`) and in an S3 bucket (`NewS3ObjectStore()`, [include/lsm/s3_object_store.h](include/lsm/s3_object_store.h)): Signature V4, multipart uploads, retries; HTTP through [include/lsm/http.h](include/lsm/http.h), with a libcurl client |
 | `src/format/` | Internal keys (user key, sequence number, type) and their order |
 | `src/memtable/` | Concurrent SkipList (p = 1/4, max height 16, bidirectional iterators); MemTable with tombstones and a flush threshold |
 | `src/wal/` | Write-ahead log writer and reader: versioned file header, header and record CRCs, torn-tail detection, batch records |
@@ -76,7 +77,7 @@ directory:
 
 ```cpp
 std::unique_ptr<lsm::ObjectStore> store;
-s = lsm::NewLocalObjectStore("/mnt/shared/objects", &store);  // S3: phase 5
+s = lsm::NewLocalObjectStore("/mnt/shared/objects", &store);  // or S3: below
 lsm::Options options;
 options.object_store = store.get();
 options.object_prefix = "databases/orders/";  // empty, or ending in "/"
@@ -122,6 +123,45 @@ none of its later writes reaches the database. Conditional writes
 The formats and the rules are in
 [docs/OBJECT_STORE.md](docs/OBJECT_STORE.md), section 6.
 
+## Objects in S3
+
+`NewS3ObjectStore` keeps the objects in a bucket of Amazon S3 or of an
+S3-compatible service. Both setups above work on it:
+
+```cpp
+lsm::S3Options s3;
+s3.endpoint = "https://s3.eu-central-1.amazonaws.com";  // or "http://127.0.0.1:9000"
+s3.region = "eu-central-1";
+s3.bucket = "my-bucket";
+s3.credentials = {access_key_id, secret_access_key, ""};
+std::unique_ptr<lsm::ObjectStore> store;
+s = lsm::NewS3ObjectStore(s3, &store);
+s = lsm::CheckConditionalWrites(*store, "databases/orders/.check");
+options.object_store = store.get();
+```
+
+The store signs its requests with Signature V4, uploads large objects in
+parts, and retries what S3 asks it to retry, after random, growing waits.
+It sends them through libcurl when the build has it (`LSM_WITH_CURL`), or
+through any `lsm::HttpClient` passed in `S3Options::http`. A diskless
+database needs conditional writes (`If-None-Match: *`), which some
+S3-compatible services ignore: `CheckConditionalWrites` tells. Give the
+bucket a lifecycle rule that aborts incomplete multipart uploads. The
+details are in [docs/OBJECT_STORE.md](docs/OBJECT_STORE.md), section 7.
+
+The object store contract and the engine tests also run against a real
+service when these variables name it: `LSM_TEST_S3_ENDPOINT`,
+`LSM_TEST_S3_BUCKET`, `LSM_TEST_S3_ACCESS_KEY`, `LSM_TEST_S3_SECRET_KEY`,
+and optionally `LSM_TEST_S3_REGION` and `LSM_TEST_S3_VIRTUAL_HOSTED=1`.
+They write under `lsm-test/` in the bucket and delete what they wrote:
+
+```sh
+build/tests/lsm_tests --gtest_filter='*s3_remote*'
+```
+
+`build/tests/lsm_fake_s3_server` serves the fake S3 of the tests on a local
+port and prints those variables, for a run without a real service.
+
 ## Building and testing
 
 You need CMake ≥ 3.20 and a C++20 compiler (tested with GCC 16 / MinGW-w64
@@ -136,7 +176,7 @@ ctest --test-dir build --output-on-failure
 ```
 
 ctest runs the GoogleTest cases (`lsm_tests`), the RapidCheck properties
-(`lsm_property_tests`), a smoke run of each of the 5 fuzz targets, and short
+(`lsm_property_tests`), a smoke run of each of the 6 fuzz targets, and short
 runs of the three tools on the real file system (see below). On Linux it also
 runs `lsm_syscall_tests`: the engine on the real file system while each system
 call in turn fails, or is the last one before the process dies. A few other
@@ -162,6 +202,7 @@ Options:
 | `LSM_MULL` | `OFF` | Mutation testing of the core library with Mull (clang); set `LSM_MULL_PLUGIN` to the Mull IR frontend |
 | `LSM_SANITIZE` | empty | Sanitizers to enable, e.g. `address,undefined` or `thread` (GCC/Clang) |
 | `LSM_WERROR` | `OFF` | Treat warnings as errors |
+| `LSM_WITH_CURL` | `AUTO` | The libcurl client of the S3 store: `AUTO` builds it if CMake finds libcurl (e.g. `apt install libcurl4-openssl-dev`), `ON` requires it, `OFF` leaves it out |
 
 On Linux, sanitizer runs may need address-space randomization turned off:
 `setarch "$(uname -m)" -R ctest --test-dir build`. `scripts/valgrind.sh build`
@@ -238,8 +279,8 @@ only a power cut can. To test one, use a virtual machine:
 ## Fuzzing
 
 Each target in [fuzz/](fuzz/) (`wal_reader`, `block`, `table`,
-`version_edit`, `recovery`) checks a status oracle, not only the absence of
-crashes. With clang:
+`version_edit`, `recovery`, `s3_xml`) checks a status oracle, not only the
+absence of crashes. With clang:
 
 ```sh
 cmake -S . -B build-fuzz -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++ \

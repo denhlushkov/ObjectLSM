@@ -154,7 +154,7 @@ The header states it in full; the points that shape the engine are:
 |---|---|---|
 | `NewMemObjectStore()` | Tests, fault injection | A sorted map of immutable values |
 | `NewLocalObjectStore(dir)` | Development, tests across processes, a shared file system | Below |
-| S3 | Production | Planned (phase 5) |
+| `NewS3ObjectStore(options)` | Production: Amazon S3 and S3-compatible services | Section 7 |
 
 The local store keeps each object as a file:
 
@@ -181,7 +181,7 @@ The local store keeps each object as a file:
 
 [tests/object_store_test.cc](../tests/object_store_test.cc):
 
-- **Contract tests**, run against both stores: reads and range reads,
+- **Contract tests**, run against every store (the S3 stores of 7.6 too): reads and range reads,
   writers, conditional writes (including 8 threads racing for one key),
   deletes, listing by prefix and `start_after`, unusual and invalid keys,
   concurrent writers, and a reader that must never see a torn object while
@@ -286,7 +286,7 @@ and the index block are read together for local tables as well.
 - Without the local directory the tables are useless: the manifest is
   there. A diskless database (6) needs no directory.
 - A failed upload stops the engine, like a failed write of a local table;
-  retries with backoff belong to the store (phase 5).
+  the S3 store retries each request first (7.3).
 
 ### 5.5. Tests
 
@@ -328,7 +328,7 @@ A database with a directory keeps it, and a diskless one stays diskless:
 
 ```cpp
 std::unique_ptr<lsm::ObjectStore> store;
-s = lsm::NewLocalObjectStore("/mnt/shared/objects", &store);  // S3: phase 5
+s = lsm::NewLocalObjectStore("/mnt/shared/objects", &store);  // or NewS3ObjectStore (7)
 lsm::Options options;
 options.object_store = store.get();
 options.object_prefix = "databases/orders/";
@@ -468,8 +468,8 @@ a fenced writer, until the garbage collection of phase 6.
 - A manifest is written under the engine's mutex, so writes wait for that
   request during a flush or a compaction.
 - `Open` writes its claim even if it then fails, e.g. with `Corruption`.
-- A failed upload stops the engine; retries with backoff belong to the
-  store (phase 5).
+- A failed upload stops the engine, once the S3 store has retried it
+  (7.3).
 - Each `Open` leaves a fence of about 60 bytes.
 
 ### 6.7. Tests
@@ -501,7 +501,141 @@ a fenced writer, until the garbage collection of phase 6.
   a local object store: 40 kills and 2,819 operations on Windows, every
   acknowledged write recovered.
 
-## 7. Roadmap
+## 7. The S3 store (phase 5, implemented)
+
+[include/lsm/s3_object_store.h](../include/lsm/s3_object_store.h) keeps
+the objects in a bucket of Amazon S3 or of an S3-compatible service.
+
+```cpp
+lsm::S3Options s3;
+s3.endpoint = "https://s3.eu-central-1.amazonaws.com";
+s3.region = "eu-central-1";
+s3.bucket = "my-bucket";
+s3.credentials = {access_key_id, secret_access_key, ""};
+std::unique_ptr<lsm::ObjectStore> store;
+s = lsm::NewS3ObjectStore(s3, &store);
+// A diskless database needs conditional writes: check the service once.
+s = lsm::CheckConditionalWrites(*store, "databases/orders/.check");
+```
+
+### 7.1. How it is built
+
+- The core has no dependency: SHA-256 and HMAC
+  ([src/util/sha256.cc](../src/util/sha256.cc)), AWS Signature Version 4
+  ([src/objstore/s3_signer.cc](../src/objstore/s3_signer.cc)), a small XML
+  parser for the answers ([src/objstore/s3_xml.cc](../src/objstore/s3_xml.cc))
+  and the store itself.
+- Requests go through `HttpClient`
+  ([include/lsm/http.h](../include/lsm/http.h)): send a request, receive the
+  whole response. The library has one on libcurl (`NewCurlHttpClient`:
+  HTTP/1.1, TLS, connections kept alive, timeouts), built when CMake finds
+  libcurl: `-DLSM_WITH_CURL=AUTO` (the default), `ON` (required) or `OFF`.
+  Without it the library still builds, and the S3 store works with any
+  `HttpClient` the application passes in `S3Options::http`.
+
+### 7.2. Requests
+
+| Call | Requests |
+|---|---|
+| A write of up to `part_size` bytes (16 MiB) | `PUT`; with `If-None-Match: *` for `kIfAbsent` |
+| A larger write | `POST ?uploads`, then a `PUT ?partNumber&uploadId` for each part as the writer streams, then `POST ?uploadId` that completes it (with `If-None-Match: *` for `kIfAbsent`); `DELETE ?uploadId` if it fails or the writer is abandoned |
+| `GetRange` | `GET` with `Range`; `HEAD` for 0 bytes; a range past the end is empty |
+| `GetSize` | `HEAD` |
+| `List` | `ListObjectsV2` with `start-after` and `encoding-type=url`, one request per 1000 keys |
+| `Delete` | `DELETE` |
+
+Answers map to statuses: 404 of a read is `NotFound` (unless the bucket is
+missing), 412 is `AlreadyExists`, 501 is `NotSupported`, and the rest is
+`IOError` with the method, the key, the status and the code and message of
+S3's `<Error>` document. Keys go into the path percent-encoded as they are,
+so `a/../b` is a key of its own. Answers are not trusted: a range longer
+than asked for, a listing out of order or that does not advance, a missing
+`Content-Length`, `UploadId` or `ETag` are `IOError`.
+
+### 7.3. Retries
+
+- A request is retried, up to `max_attempts` (10) in all, when it gets no
+  answer, or 408, 429, 500, 502, 503 or 504, or one of the error codes that
+  S3 asks to retry (`SlowDown`, `InternalError`, `RequestTimeout`,
+  `OperationAborted`, `ConditionalRequestConflict` and others). The wait
+  before retry *k* is random in [0, min(5 s, 50 ms · 2^k)] ("full jitter").
+- `RequestTimeTooSkewed`: the store corrects its clock by the `Date` of the
+  answer and signs again.
+- A complete of a multipart upload may fail with an `<Error>` document in a
+  200 answer; it is retried too.
+- A lost answer is the hard case. A `kIfAbsent` write whose answer was lost
+  is retried, and the retry finds its own object: `AlreadyExists`. The
+  engine reads such an object back: if it holds the same bytes, the write
+  succeeded (tables, manifests and WAL objects alike; 6.2). An application
+  that uses `kIfAbsent` must do the same.
+- A multipart upload whose process dies keeps its parts, which S3 bills,
+  until a lifecycle rule removes them: give the bucket one that aborts
+  incomplete multipart uploads after a day.
+
+### 7.4. What a service must offer
+
+- Strong read-after-write consistency and listings in byte order, as
+  Amazon S3 has.
+- Conditional writes: `If-None-Match: *` on `PUT` and on the complete of a
+  multipart upload, which Amazon S3 has. Some S3-compatible services ignore
+  the header and replace the object; on them two writers of a diskless
+  database would not fence each other. `CheckConditionalWrites` writes one
+  object twice and tells (`NotSupported` if the second write succeeded).
+- Range reads. A service that ignores `Range` and sends the whole object
+  still works, but each read then costs the whole object.
+
+### 7.5. Limits of this phase
+
+- At most 10,000 parts: 156 GiB with the default parts. A writer holds one
+  part in memory.
+- A read returns its range in memory; there is no streaming read.
+- Credentials are static or come from `credentials_provider` before each
+  request; reading them from the environment, files or instance metadata is
+  for the application.
+- No server-side encryption options and no checksums of downloads beyond
+  those of the engine's own formats (every table block, manifest and WAL
+  record has a CRC32). Uploads are protected by the SHA-256 of the body
+  that the signature covers.
+
+### 7.6. Tests
+
+- [tests/s3_protocol_test.cc](../tests/s3_protocol_test.cc): SHA-256 and
+  HMAC with known answers (RFC 4231), the Signature V4 examples of the S3
+  documentation, the canonical request, URL encoding, dates, the XML
+  parser and each S3 document.
+- [tests/fake_s3.h](../tests/fake_s3.h): a fake S3 service in memory. It
+  checks the signature and body hash of every request and the clock skew,
+  and keeps the rules the store relies on: conditional writes, multipart
+  uploads (part sizes and order), ranges, listing pages, missing buckets.
+  It can refuse a request, lose its answer, or answer 500, 503 `SlowDown`
+  or an `<Error>` in a 200.
+- [tests/s3_object_store_test.cc](../tests/s3_object_store_test.cc): the
+  requests of each call, multipart uploads (abandoned, failed, completed
+  twice), retries and their waits, lost answers, a clock that is off,
+  credentials that change, the statuses of error answers, answers that
+  cannot be trusted, the part limit, `CheckConditionalWrites`. With
+  libcurl, the same service over TCP
+  ([tests/http_test_server.h](../tests/http_test_server.h)): connections
+  closed before the request is read, before the answer and in the middle of
+  it, concurrent requests, every client option.
+- The contract tests (4.3) and
+  [tests/engine_s3_test.cc](../tests/engine_s3_test.cc) run on S3 stores of
+  three kinds: `s3`, the fake in process; `s3-curl`, the fake over TCP
+  with libcurl; and `s3-remote`, a real service that the variables
+  `LSM_TEST_S3_ENDPOINT`, `LSM_TEST_S3_BUCKET`, `LSM_TEST_S3_ACCESS_KEY`
+  and `LSM_TEST_S3_SECRET_KEY` (and optionally `LSM_TEST_S3_REGION` and
+  `LSM_TEST_S3_VIRTUAL_HOSTED=1`) name. The engine test also fails each
+  request of a workload once (lost, refused, 500, 503): the workload must
+  succeed, and must reopen to the same state. That found a table upload
+  that failed when its answer was lost.
+- [fuzz/s3_xml_fuzzer.cc](../fuzz/s3_xml_fuzzer.cc): the XML parser and the
+  S3 documents, URL decoding and the `Date` header on arbitrary bytes.
+- CI: the Linux jobs build with libcurl and run the `s3-remote` tests
+  against [tests/fake_s3_server.cc](../tests/fake_s3_server.cc), the fake
+  on a TCP port. The `s3-service` job runs them against a real service
+  when the repository sets those variables and secrets.
+
+## 8. Roadmap
 
 | Phase | Content | Status |
 |---|---|---|
@@ -509,14 +643,15 @@ a fenced writer, until the garbage collection of phase 6.
 | 2 | Atomic write batches (`WriteBatch`): several keys in one WAL record (WAL format version 2) | **Done** |
 | 3 | Tables in the object store: uploaded when finished, read by range through the block cache; WAL and MANIFEST stay on the local disk | **Done** (5) |
 | 4 | Manifests and WAL in the object store with epochs and fencing (3.4); the local disk becomes optional | **Done** (6) |
-| 5 | S3 store: HTTP client, Signature V4, conditional and multipart uploads, retries with backoff; an optional dependency; CI against MinIO in a container | Planned |
+| 5 | S3 store: HTTP client, Signature V4, conditional and multipart uploads, retries with backoff; libcurl as an optional dependency; CI against a fake S3 service over TCP, and against a real one when configured | **Done** (7) |
 | 6 | Disk cache, delayed garbage collection, read-only replicas, checkpoints and clones, compaction that weighs request costs | Planned |
 
-## 8. Open questions
+## 9. Open questions
 
 - Whether a WAL group should also be uploaded once it reaches a size, not
   only after `wal_upload_interval_ms`.
-- Which HTTP and TLS library the S3 store uses (libcurl with OpenSSL is the
-  likely choice); the core library must keep building without it.
+- Which S3-compatible services honour `If-None-Match: *` on both `PUT` and
+  the complete of a multipart upload. `CheckConditionalWrites` tells for
+  one service; a list needs each of them tested.
 - How a reader learns about new manifests: by polling `List`, or by a
   notification the writer publishes.
