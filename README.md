@@ -10,10 +10,12 @@ verification catalogue, and the results of the quality gates.
 
 The engine is moving its storage to object stores such as Amazon S3: see
 [docs/OBJECT_STORE.md](docs/OBJECT_STORE.md) for the design and the roadmap.
-Its first five phases are implemented: the object store interface, atomic
-write batches, tables kept in an object store, a database that lives only
-in an object store, with a single writer that fences the one before, and
-the store on Amazon S3 and S3-compatible services.
+Its six phases are implemented: the object store interface, atomic write
+batches, tables kept in an object store, a database that lives only in an
+object store, with a single writer that fences the one before, the store on
+Amazon S3 and S3-compatible services, and then read-only replicas,
+checkpoints, clones, delayed garbage collection, cheaper compactions and a
+disk cache.
 
 ## Status
 
@@ -23,15 +25,15 @@ All milestones **M0–M5** of the design are implemented:
 |---|---|
 | `src/util/` | Status, varint/fixed coding, CRC32 (IEEE 802.3), MurmurHash3, arena, a `shared_ptr` with lock-free loads (hazard pointers) |
 | `src/env/` | File system abstraction with a documented contract: real files (`Env::Default()`) and in-memory (`NewMemEnv()`) |
-| `src/objstore/` | Object store abstraction ([include/lsm/object_store.h](include/lsm/object_store.h)) with atomic and conditional writes: in memory (`NewMemObjectStore()`), in a local directory (`NewLocalObjectStore()`) and in an S3 bucket (`NewS3ObjectStore()`, [include/lsm/s3_object_store.h](include/lsm/s3_object_store.h)): Signature V4, multipart uploads, retries; HTTP through [include/lsm/http.h](include/lsm/http.h), with a libcurl client |
+| `src/objstore/` | Object store abstraction ([include/lsm/object_store.h](include/lsm/object_store.h)) with atomic and conditional writes: in memory (`NewMemObjectStore()`), in a local directory (`NewLocalObjectStore()`) and in an S3 bucket (`NewS3ObjectStore()`, [include/lsm/s3_object_store.h](include/lsm/s3_object_store.h)): Signature V4, multipart uploads, retries; HTTP through [include/lsm/http.h](include/lsm/http.h), with a libcurl client; a disk cache in front of any of them (`NewCachedObjectStore()`, [include/lsm/cached_object_store.h](include/lsm/cached_object_store.h)) |
 | `src/format/` | Internal keys (user key, sequence number, type) and their order |
 | `src/memtable/` | Concurrent SkipList (p = 1/4, max height 16, bidirectional iterators); MemTable with tombstones and a flush threshold |
 | `src/wal/` | Write-ahead log writer and reader: versioned file header, header and record CRCs, torn-tail detection, batch records |
 | `src/filter/` | Bloom filter: 10 bits/key and 7 probes using Kirsch–Mitzenmacher double hashing |
 | `src/cache/` | Sharded LRU block cache (hash table + intrusive doubly linked list); cache of open table files (`max_open_files`) |
 | `src/sstable/` | Prefix-compressed data blocks with restart points; index, filter and a versioned footer; table builder and reader; buffered reads with readahead |
-| `src/compaction/` | K-way merging iterator, compaction iterator, Level 0 → Level 1 compaction |
-| `src/db/` | File names, flush, MANIFEST/CURRENT (`VersionSet`), WAL replay (`recovery`), the `StorageEngine` (`DBImpl`) with one background thread, snapshot iterators, `WriteBatch`, tables in an object store (`table_store`), the manifests and WAL objects of a diskless database (`object_log`) |
+| `src/compaction/` | K-way merging iterator, compaction iterator, Level 0 → Level 1 compaction; with an object store, tables that overlap nothing move instead of being rewritten |
+| `src/db/` | File names, flush, MANIFEST/CURRENT (`VersionSet`), WAL replay (`recovery`), the `StorageEngine` (`DBImpl`) with one background thread, snapshot iterators, `WriteBatch`, tables in an object store (`table_store`), the manifests and WAL objects of a diskless database (`object_log`), its garbage collection, read-only replicas (`db_replica`), checkpoints (`checkpoint`, `db_checkpoint`) and clones (`clone`) |
 
 The public API is in [include/lsm/db.h](include/lsm/db.h):
 
@@ -161,6 +163,48 @@ build/tests/lsm_tests --gtest_filter='*s3_remote*'
 
 `build/tests/lsm_fake_s3_server` serves the fake S3 of the tests on a local
 port and prints those variables, for a run without a real service.
+
+## Replicas, checkpoints, clones and a disk cache
+
+A diskless database can be shared: other processes read it while its writer
+goes on, and objects that no state needs any more are deleted only
+`object_gc_delay_ms` (60 s by default) after that, so those readers find
+them.
+
+```cpp
+// A read-only replica: it follows the writer every replica_refresh_ms.
+lsm::Options replica = options;
+replica.read_only = true;
+s = lsm::StorageEngine::Open("", replica, &reader);
+
+// A checkpoint: a state whose tables the writer keeps.
+s = db->CreateCheckpoint("before-migration");
+replica.checkpoint = "before-migration";  // a replica of that state
+
+// A clone: a new database that starts from the checkpoint and reads its
+// tables where they are, without copying one.
+lsm::Options clone = options;
+clone.object_prefix = "databases/orders-test/";
+s = lsm::StorageEngine::CloneCheckpoint(clone, "databases/orders/",
+                                        "before-migration");
+```
+
+With an object store, a compaction moves a table that overlaps nothing into
+Level 1 instead of rewriting it. A disk cache in front of any store
+(`NewCachedObjectStore`, [include/lsm/cached_object_store.h](include/lsm/cached_object_store.h))
+keeps chunks of the tables on a local disk, so a range is requested once:
+
+```cpp
+lsm::DiskCacheOptions cache;
+cache.dir = "/var/cache/orders";
+cache.capacity = uint64_t{100} << 30;
+std::unique_ptr<lsm::CachedObjectStore> cached;
+s = lsm::NewCachedObjectStore(store.get(), cache, &cached);
+options.object_store = cached.get();
+```
+
+The rules, the costs and the limits are in
+[docs/OBJECT_STORE.md](docs/OBJECT_STORE.md), section 8.
 
 ## Building and testing
 

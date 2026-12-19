@@ -76,6 +76,7 @@ MemTable → block cache (memory) → disk cache → object store (range read)
 
 Index and filter blocks of every live table stay in memory, so a point
 lookup costs at most one range read, and a key that is absent costs none.
+Phase 6 adds the disk cache (8.6).
 
 ### 3.4. One writer: manifests and fencing
 
@@ -103,7 +104,9 @@ Phase 4 implements this; 6.3 describes how, with the cases it adds.
 Compaction reads tables and writes new ones, as today; it can run on a
 separate node. A table is deleted only when no live manifest, snapshot or
 reader refers to it, and only after a delay, because a reader may still be
-using an older manifest.
+using an older manifest. Phase 6 implements the delay (8.1), checkpoints
+whose tables stay (8.3), and compactions that move a table instead of
+rewriting it (8.5).
 
 ## 4. The `ObjectStore` interface (implemented)
 
@@ -447,9 +450,10 @@ Nothing the writer before does after that reaches the new writer:
 | Fence | never: a few dozen bytes for each `Open` |
 | Table | once no version uses it (5.1); a table that no manifest names, at the next `Open` |
 
-The background thread deletes, outside the mutex. A failed delete leaves an
-object that no writer reads. Such objects stay, as do the late objects of
-a fenced writer, until the garbage collection of phase 6.
+The background thread deletes, outside the mutex. Since phase 6, it deletes
+an object only `object_gc_delay_ms` after it became garbage, and every
+manifest lists what is still to be deleted, so a failed delete is tried
+again, also by a later writer (8.1).
 
 ### 6.5. What writes cost
 
@@ -635,7 +639,310 @@ than asked for, a listing out of order or that does not advance, a missing
   on a TCP port. The `s3-service` job runs them against a real service
   when the repository sets those variables and secrets.
 
-## 8. Roadmap
+## 8. Sharing a database, and fewer requests (phase 6, implemented)
+
+Phase 6 lets other processes use a diskless database (6) while its writer
+goes on: replicas read it, checkpoints keep a state, clones start from one.
+It also makes requests rarer: compactions move tables instead of rewriting
+them, and a disk cache answers repeated reads.
+
+### 8.1. Delayed garbage collection
+
+A reader other than the writer, a replica (8.2) or a read of an older
+state, may still need an object that the writer no longer does. So the
+writer deletes garbage only `object_gc_delay_ms` after it became garbage
+(default 60,000, at most a week; 0 deletes it as soon as nothing in the
+process reads it):
+
+| Object | Garbage once |
+|---|---|
+| Table | a compaction replaced it, and no checkpoint names it (8.3) |
+| Manifest | the same writer wrote a newer one |
+| WAL objects with writes | the WAL start is past them |
+| Fence | never (6.3) |
+
+- **Every manifest holds the list** (tag 12): the kind, a range of numbers,
+  and the moment the objects became garbage, in milliseconds of the
+  writer's clock. A writer that takes the database over goes on with the
+  list, so it deletes what the writer before could not, at the moment that
+  writer recorded.
+- **A thread deletes** what is due, outside the mutex, and sleeps until the
+  next entry is due, at most a minute. `Close` deletes what is due as well.
+- **Not before the check.** The garbage that a manifest adds waits until
+  the writer has listed `manifest/` after it and found no newer one (6.3):
+  until then another writer may have taken over, and use it.
+- **Not while read.** A table that a read of this process still uses, an
+  iterator for instance, is kept until the read ends; the thread looks
+  again every 100 ms.
+- **Not while uploaded.** A WAL object whose upload is in flight is not
+  deleted: the upload would create it again.
+- A failed delete is tried again a second later. An entry that names what
+  the state uses (the engine never writes one) is dropped, and nothing is
+  deleted for it.
+- The clocks of the writers that follow one another should agree to well
+  within the delay: one behind deletes later, one ahead earlier, by the
+  difference.
+
+### 8.2. Read-only replicas
+
+```cpp
+lsm::Options options;
+options.object_store = store.get();
+options.object_prefix = "databases/orders/";
+options.read_only = true;
+options.replica_refresh_ms = 1000;  // the default; 0: only on Refresh()
+std::unique_ptr<lsm::StorageEngine> replica;
+s = lsm::StorageEngine::Open("", options, &replica);
+```
+
+A replica takes nothing over and writes nothing, so any number of them can
+run beside the writer, on any machine
+([src/db/db_replica.cc](../src/db/db_replica.cc)):
+
+- **`Open`** reads the newest manifest, opens its tables, and builds a
+  MemTable from the WAL objects from the manifest's WAL start on.
+- **It catches up** every `replica_refresh_ms`, and on `Refresh`. It lists
+  `manifest/` after its own; if there is a newer one, it follows the newest:
+  it opens the new tables, keeps open those it shares with the old state,
+  and builds its MemTable again from the WAL objects it has read. Then it
+  reads the WAL objects after the last one it read.
+- **Sequence numbers** are not in the WAL: a write gets the next number
+  after the last write of its manifest, at the replica as at the writer. A
+  replica publishes a new last number only with the state that holds it, so
+  a read never pairs a new table with an old number, which a compaction may
+  have left without a version of a key.
+- **What it sees**: the writes that the writer has uploaded; with
+  `sync_wal` on the writer, every write that returned. A read that starts
+  after `Refresh` returned sees every write uploaded when `Refresh` started.
+  Iterators keep their state across catch-ups.
+- **A late replica** finds a WAL object or a table deleted. Then a newer
+  manifest exists, and it follows that one instead. The writer's
+  `object_gc_delay_ms` must be longer than the refresh interval and than
+  the longest read of a replica; a read that still finds a table gone fails
+  with `Corruption`, naming it.
+- After a takeover, a replica follows the new writer. Writes,
+  `FlushMemTable` and `CompactAll` return `NotSupported`.
+
+### 8.3. Checkpoints
+
+```cpp
+s = db->CreateCheckpoint("before-migration");  // through the writer
+
+options.read_only = true;
+options.checkpoint = "before-migration";  // a replica of it
+s = lsm::StorageEngine::Open("", options, &snapshot);
+
+std::vector<std::string> names;
+s = db->ListCheckpoints(&names);  // in byte order
+s = db->DeleteCheckpoint("before-migration");
+```
+
+A checkpoint is a state that stays: the object
+`<prefix>checkpoint/<name>`, a manifest object whose tables hold the whole
+state, with no WAL to replay and no garbage
+([src/db/db_checkpoint.cc](../src/db/db_checkpoint.cc)). `CreateCheckpoint`
+flushes the MemTable first, so the tables hold every write that returned
+before the call. A name is 1 to 128 letters, digits, `.`, `_` and `-`, the
+first a letter or a digit; a name that is taken is `AlreadyExists`.
+
+- **The writer keeps the tables of every checkpoint it knows of**, also
+  once a compaction made them garbage: garbage collection skips them. When
+  the checkpoint is deleted, their delay starts again from the deletion,
+  since a replica of the checkpoint may still read them.
+- **It knows of the checkpoints by listing them**: at `Open`, when it
+  deletes one, and, while it knows of any, every `object_gc_delay_ms` (at
+  least a second, at most a minute). So it learns of a checkpoint deleted
+  through a replica, or by a clone (8.4). A checkpoint that cannot be read
+  stops `Open` with `Corruption`, naming it; a replica can delete it.
+- **A writer that was taken over** may write a checkpoint after the new
+  writer listed them, which then does not keep its tables. So after the
+  write, the writer checks that no newer manifest exists; if one does, it
+  deletes the checkpoint and returns `Fenced`.
+- A write whose answer was lost is read back. After a failed attempt the
+  writer keeps the tables until an attempt succeeds, or until it is opened
+  again.
+- A replica of a checkpoint reads a state that never changes: it has
+  nothing to catch up, and runs no thread.
+
+### 8.4. Clones
+
+```cpp
+lsm::Options clone = options;
+clone.object_prefix = "databases/orders-test/";
+s = lsm::StorageEngine::CloneCheckpoint(clone, "databases/orders/",
+                                        "before-migration");
+s = lsm::StorageEngine::Open("", clone, &db);  // a database of its own
+```
+
+A clone is a new database that starts with the state of a checkpoint of
+another one, its source, in the same store. It copies no table: it reads
+the source's tables where they are, and writes its own under its prefix
+([src/db/clone.cc](../src/db/clone.cc)).
+
+- **Its manifest** gives each table of the checkpoint a number of its own,
+  from 2 on, and records for each its **origin** and its number there (tags
+  13 and 14). Its own tables get later numbers. A clone of a clone has
+  tables of several origins: the source, and the databases that the
+  source's tables came from.
+- **An anchor in each origin** keeps the tables for the clone: the
+  checkpoint `clone-<id of the clone>`. In the source it is a copy of the
+  checkpoint; in an origin of the source, a copy of the source's anchor
+  there. Since an origin's writer learns of a deletion only by listing
+  (8.3), the clone then checks that each original is still there as it was;
+  otherwise it deletes its copies and fails with `InvalidArgument`. Last,
+  the clone's first manifest, written in `kIfAbsent` mode, makes the clone,
+  and fails if the prefix holds a database. A database made at the prefix
+  meanwhile may have deleted its first manifest already, so the clone then
+  reads the newest manifest after its own, if any: one of the clone (a
+  writer opened it already) is fine, one of another database fails the
+  clone, which deletes its manifest and its anchors.
+- **The clone lets go** of a table of an origin like any garbage, but only
+  forgets it. Once neither its state nor a checkpoint of its own uses a
+  table of an origin, it deletes its anchor there, and the origin's writer
+  deletes those tables after its own delay.
+- Checkpoints, replicas and clones of a clone work as for any database.
+
+### 8.5. Compaction that weighs requests
+
+In an object store, a rewrite of a table costs a read and a write of all of
+it. So there a compaction moves a Level-0 table into Level 1 as it is, with
+no request, when it overlaps no other Level-0 table, no Level-1 table, and
+not the range that the merge of the other inputs covers
+([src/compaction/compaction.cc](../src/compaction/compaction.cc)). The
+manifest records a move as a delete and an add of the same table, which is
+not garbage. `EngineStats::compaction_tables_moved` counts the moves, and
+`lsm_cli stats` prints them.
+
+### 8.6. A disk cache
+
+[include/lsm/cached_object_store.h](../include/lsm/cached_object_store.h)
+wraps any store in a cache of chunks of its objects on a local disk:
+
+```cpp
+lsm::DiskCacheOptions cache;
+cache.dir = "/var/cache/orders";
+cache.capacity = uint64_t{100} << 30;  // 100 GiB
+std::unique_ptr<lsm::CachedObjectStore> cached;
+s = lsm::NewCachedObjectStore(s3.get(), cache, &cached);
+options.object_store = cached.get();
+```
+
+- **Reads** are widened to whole chunks (`chunk_size`, 1 MiB by default).
+  The chunks on the disk are read there; each run of missing ones is one
+  range request, and its chunks are kept. A chunk is a file: its bytes and
+  their CRC-32. One that cannot be read back intact is requested again.
+  Once a read reached the end of an object, the cache knows its size and
+  answers `GetSize`.
+- **Writes** go to the store. One that succeeds keeps the new object
+  (`cache_writes`), so a compaction reads from the disk what a flush wrote.
+- **Room**: at most `capacity` bytes of chunks; the least recently used go
+  first. A file that a read still uses goes when the read ends.
+- **One version per read.** A write or a delete through the cache drops
+  the chunks of its key. A read that ran while a write or a delete of its
+  key was under way may hold bytes of two versions: it is dropped, and the
+  range is read from the store in one request. So the contract of 4.1 holds
+  for the cache, and the contract tests run against it.
+- **Only keys that nobody else changes.** A write or a delete that bypasses
+  the cache is not seen while the key's chunks are on the disk. By default
+  only tables are cached: a table is written once, under a number that is
+  never used again. Manifests, WAL objects and checkpoints are not.
+  Deleting a database and creating another at its prefix breaks the rule
+  while a cache of the old one is open.
+- **It starts empty**: a cache deletes the chunks left in its directory
+  when it opens, and its own when it is destroyed, because a cache kept
+  across restarts could not know whether another process replaced one of
+  its keys meanwhile. One cache at a time uses a directory (a lock file).
+- A disk that fails or is full only makes the cache keep less
+  (`DiskCacheStats::disk_errors`).
+
+### 8.7. What it costs
+
+| Operation | Requests |
+|---|---|
+| Garbage collection | a DELETE per table and per manifest; for a range of WAL objects, a listing and a DELETE per object with writes |
+| A replica catching up | two listings (`manifest/`, `wal/`) every `replica_refresh_ms`; a GET per new WAL object; for a new manifest, a GET and the opening of its new tables (5.3) |
+| `CreateCheckpoint` | a flush, a PUT, a listing of `manifest/` |
+| `DeleteCheckpoint` | a DELETE; through the writer, a listing of `checkpoint/` and a GET of each checkpoint it does not know |
+| `ListCheckpoints` | a listing of `checkpoint/` |
+| A writer that knows of checkpoints | a listing of `checkpoint/` every `object_gc_delay_ms` (1 to 60 s) |
+| `CloneCheckpoint` | a GET of the checkpoint; per origin, a PUT of the anchor and a GET to check the original, and a GET of the source's anchor in the origins beyond the source; a listing and a HEAD at the new prefix; a PUT of the manifest and a listing after it (a GET if there is a newer one) |
+| A table that a compaction moves | none |
+| A read of chunks on the disk | none |
+
+### 8.8. Limits of this phase
+
+- A replica learns of new writes by polling; a refresh interval of a
+  second costs two listings a second for each replica.
+- The delay of garbage collection counts on the clocks of the writers.
+- The disk cache starts empty after every restart (8.6).
+- A clone lives in the store of its source: a clone into another store
+  would have to copy the tables.
+- A compaction still merges all of Level 0 with the Level-1 tables that it
+  overlaps; it only moves the tables that overlap nothing.
+- Checkpoints, replicas and clones need a diskless database.
+
+### 8.9. Tests
+
+- [tests/engine_diskless_test.cc](../tests/engine_diskless_test.cc): the
+  delay, and that every manifest records the garbage; a later `Open`
+  deletes what an earlier writer left; a table that a read uses is kept
+  until the read ends; garbage of a manifest not checked yet waits for the
+  check; a failed delete is tried again; a list that names what the state
+  uses deletes nothing; a compaction moves the tables that overlap nothing.
+- [tests/engine_replica_test.cc](../tests/engine_replica_test.cc): a
+  replica reads what was uploaded and catches up on `Refresh` and in the
+  background, follows flushes, compactions and the next writer, writes
+  nothing, keeps its iterators, follows a newer manifest when it is late,
+  keeps its state when a WAL object is lost, and its readers see a prefix of
+  the writes while it catches up; each request of a catch-up fails in turn;
+  a damaged WAL object or manifest, a table gone and a WAL object of an
+  earlier epoch are `Corruption` naming the object (for a table, its
+  manifest); a manifest, a table or a WAL object deleted just before the
+  replica reads it means a newer manifest.
+- [tests/engine_checkpoint_test.cc](../tests/engine_checkpoint_test.cc):
+  a replica reads a checkpoint while the writer goes on; deleting one lets
+  its tables go, after the delay from the deletion, also through a replica;
+  a copy made before the deletion keeps them; a writer taken over deletes
+  the checkpoint it wrote; a failed attempt and a lost answer; a damaged
+  checkpoint, one that is no state and one whose tables are gone; a name
+  that another process took; a checkpoint deleted while the writer lists
+  them; checkpoints made while writes go on hold a prefix of them.
+- [tests/engine_clone_test.cc](../tests/engine_clone_test.cc): a clone
+  starts with the checkpoint and goes its own way; the source keeps the
+  tables for it; a clone of a clone keeps tables in each origin, with its
+  own anchors; replicas of a clone; a checkpoint deleted while it is cloned
+  fails the clone, and so does one replaced by another state; a failed
+  anchor leaves nothing; what is checked before anything is written; a
+  database made at the prefix meanwhile fails the clone, while a writer
+  that opens the clone at once does not.
+- [tests/compaction_test.cc](../tests/compaction_test.cc): which tables
+  move and which are merged.
+- [tests/cached_object_store_test.cc](../tests/cached_object_store_test.cc):
+  the requests that the cache saves, chunks and runs, the end of an object,
+  writes kept or not, writes and deletes that drop chunks, failed and
+  refused writes, eviction, a damaged and a failing disk, the directory,
+  reads while the object changes, three races held at the exact moment, and
+  the engine opened again on the cache reading no table from the store.
+  The object store contract tests run against the cache too.
+- [tests/version_test.cc](../tests/version_test.cc): tags 12, 13 and 14.
+- The engine properties delete garbage at once or after 1 or 20 ms;
+  `lsm_crashtest` keeps it for a second, so a later run deletes what an
+  earlier one left.
+- The crash test of 6.7 now counts a write as acknowledged only if it
+  returned before the crash. Before, the count stopped after the copy of
+  the objects, so a write that returned during the copy counted, while its
+  WAL object was not in the copy: under load the test failed, though the
+  engine was right.
+- Two defects that the tests of the races found: a replica that found a
+  WAL object deleted between its listing and its read returned `NotFound`
+  instead of following the newer manifest; and a clone succeeded while a
+  database made at its prefix meanwhile, with no delay, had deleted its
+  first manifest already (8.4).
+- The fault-injecting store calls its hook outside its lock, and the hook
+  may now be set while the engine's threads make requests: TSan found a
+  test that set it while the garbage collector deleted.
+
+## 9. Roadmap
 
 | Phase | Content | Status |
 |---|---|---|
@@ -644,9 +951,9 @@ than asked for, a listing out of order or that does not advance, a missing
 | 3 | Tables in the object store: uploaded when finished, read by range through the block cache; WAL and MANIFEST stay on the local disk | **Done** (5) |
 | 4 | Manifests and WAL in the object store with epochs and fencing (3.4); the local disk becomes optional | **Done** (6) |
 | 5 | S3 store: HTTP client, Signature V4, conditional and multipart uploads, retries with backoff; libcurl as an optional dependency; CI against a fake S3 service over TCP, and against a real one when configured | **Done** (7) |
-| 6 | Disk cache, delayed garbage collection, read-only replicas, checkpoints and clones, compaction that weighs request costs | Planned |
+| 6 | Disk cache, delayed garbage collection, read-only replicas, checkpoints and clones, compaction that weighs request costs | **Done** (8) |
 
-## 9. Open questions
+## 10. Open questions
 
 - Whether a WAL group should also be uploaded once it reaches a size, not
   only after `wal_upload_interval_ms`.
@@ -655,3 +962,8 @@ than asked for, a listing out of order or that does not advance, a missing
   one service; a list needs each of them tested.
 - How a reader learns about new manifests: by polling `List`, or by a
   notification the writer publishes.
+- How the disk cache could survive a restart (8.6). It would need keys that
+  no object ever reuses, e.g. tables named by the database's id and a
+  number, or a cheap way to tell that an object is still the one it cached.
+- Whether a compaction should take only part of Level 1, so that one table
+  written in a hot key range does not rewrite every table it overlaps.
