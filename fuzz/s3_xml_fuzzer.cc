@@ -233,7 +233,7 @@ void CheckDate(std::string_view input) {
   FUZZ_CHECK(day >= 1 && day <= 31 && hour <= 23 && minute <= 59 &&
              second <= 60);
   if (day <= DaysInMonth(year, month) && second <= 59) {
-    char expected[32];
+    char expected[80];
     std::snprintf(expected, sizeof(expected), "%04d%02d%02dT%02d%02d%02dZ",
                   year, month, day, hour, minute, second);
     FUZZ_CHECK(lsm::s3::AmzDate(seconds) == expected);

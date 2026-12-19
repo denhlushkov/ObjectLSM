@@ -473,7 +473,7 @@ HttpResponse FakeS3::HandleLocked(const HttpRequest& request, std::string* op,
         range->starts_with("bytes=")) {
       const std::string spec = range->substr(6);
       const size_t dash = spec.find('-');
-      int64_t first, last = -1;
+      int64_t first = 0, last = -1;
       if (dash != std::string::npos && ParseInt(spec.substr(0, dash), &first) &&
           (dash + 1 == spec.size() || ParseInt(spec.substr(dash + 1), &last)) &&
           (last < 0 || last >= first)) {

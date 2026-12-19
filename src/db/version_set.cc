@@ -895,10 +895,11 @@ Status VersionSet::WriteManifestObject(VersionEdit* edit,
   added.push_back(GarbageEntry{GarbageKind::kManifest, object_manifest_,
                                object_manifest_, now});
   for (const auto& [level, file] : edit->deleted_files) {
+    const FileNumber table = file;  // clang < 16 captures no binding
     const bool moved =
         std::any_of(edit->new_files.begin(), edit->new_files.end(),
-                    [file = file](const auto& added_file) {
-                      return added_file.second.number == file;
+                    [table](const auto& added_file) {
+                      return added_file.second.number == table;
                     });
     if (!moved) {
       added.push_back(

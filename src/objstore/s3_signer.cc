@@ -181,7 +181,7 @@ std::string AmzDate(int64_t seconds) {
   int64_t year;
   unsigned month, day;
   CivilFromDays(days, &year, &month, &day);
-  char buffer[32];
+  char buffer[64];  // for any value of the types: GCC checks
   std::snprintf(buffer, sizeof(buffer), "%04lld%02u%02uT%02d%02d%02dZ",
                 static_cast<long long>(year), month, day,
                 static_cast<int>(rest / 3600), static_cast<int>(rest / 60 % 60),
