@@ -45,6 +45,7 @@ set(LSM_UNIT_TESTS
   engine_concurrency_test.cc
   engine_object_test.cc
   engine_diskless_test.cc
+  engine_s3_test.cc
 )
 if(LSM_HAVE_CURL)
   list(APPEND LSM_UNIT_TESTS http_test_server.cc)

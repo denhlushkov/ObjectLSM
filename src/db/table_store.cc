@@ -239,7 +239,22 @@ class TableStoreEnv final : public Env {
       }
     }
     // Destroying a writer that was not closed abandons its object.
-    return s.ok() ? writer->Close() : s;
+    s = s.ok() ? writer->Close() : s;
+    if (s.is_already_exists()) {
+      // An earlier attempt of this upload may have written the object and
+      // lost its answer: a store that retries then finds the object. No
+      // other writer uses this number (each epoch has its own range, and
+      // Open marks every listed table as used), but compare the bytes.
+      std::string local, stored;
+      Status read = ReadFileToString(base_, src, &local);
+      if (read.ok()) {
+        read = store_->Get(key, &stored);
+      }
+      if (read.ok() && local == stored) {
+        s = Status::OK();
+      }
+    }
+    return s;
   }
 
   Env* const base_;
