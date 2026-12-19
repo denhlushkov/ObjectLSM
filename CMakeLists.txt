@@ -26,6 +26,9 @@ option(LSM_MULL "Mutation testing of the core library with Mull (clang)" OFF)
 set(LSM_MULL_PLUGIN "" CACHE FILEPATH
   "Mull IR frontend plugin, e.g. /usr/lib/mull-ir-frontend-17")
 option(LSM_WERROR "Treat compiler warnings as errors" OFF)
+set(LSM_WITH_CURL "AUTO" CACHE STRING
+  "HTTP client of the S3 store on libcurl: AUTO (if found), ON or OFF")
+set_property(CACHE LSM_WITH_CURL PROPERTY STRINGS AUTO ON OFF)
 set(LSM_SANITIZE "" CACHE STRING
   "Comma separated list of sanitizers (e.g. address,undefined or thread)")
 
@@ -131,6 +134,26 @@ target_include_directories(lsm
 target_link_libraries(lsm
   PUBLIC  Threads::Threads
   PRIVATE lsm_compile_options)
+
+# The libcurl client of the S3 store (lsm/http.h). Without it the S3 store
+# still builds, and takes an HttpClient of the application.
+set(LSM_HAVE_CURL OFF)
+if(NOT LSM_WITH_CURL STREQUAL "OFF")
+  if(LSM_WITH_CURL STREQUAL "ON")
+    find_package(CURL REQUIRED)
+  else()
+    find_package(CURL QUIET)
+  endif()
+  if(CURL_FOUND)
+    target_sources(lsm PRIVATE src/objstore/curl_http_client.cc)
+    target_link_libraries(lsm PRIVATE CURL::libcurl)
+    target_compile_definitions(lsm PRIVATE LSM_WITH_CURL)
+    set(LSM_HAVE_CURL ON)
+    message(STATUS "lsm-hdv: S3 over libcurl ${CURL_VERSION_STRING}")
+  else()
+    message(STATUS "lsm-hdv: no libcurl; the S3 store needs an HttpClient")
+  endif()
+endif()
 
 if(LSM_MULL)
   # Mutants are taken from the core sources only (mull.yml excludes tests,
