@@ -119,6 +119,16 @@ class ObjectStore {
 // Checks a key against the contract above: OK or InvalidArgument.
 Status CheckObjectKey(std::string_view key);
 
+// Whether the store keeps the rule of conditional writes, which a database
+// without a directory relies on to have one writer: some S3-compatible
+// services ignore "If-None-Match: *" and replace the object. Writes the
+// object `key` twice in kIfAbsent mode, checks that the second write fails
+// with AlreadyExists and changed nothing, and deletes it. OK if so;
+// NotSupported if the store broke the rule; InvalidArgument if the key
+// names another object already (the object of an earlier check that could
+// not delete it is reused); otherwise the error of a request.
+Status CheckConditionalWrites(ObjectStore& store, const std::string& key);
+
 // A store that keeps its objects in memory, for tests and for fault
 // injection. Its objects live as long as the store.
 std::unique_ptr<ObjectStore> NewMemObjectStore();

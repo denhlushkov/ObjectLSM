@@ -95,4 +95,36 @@ Status ObjectStore::Get(const std::string& key, std::string* data) {
   return GetRange(key, 0, std::numeric_limits<size_t>::max(), data);
 }
 
+Status CheckConditionalWrites(ObjectStore& store, const std::string& key) {
+  static constexpr std::string_view kFirst =
+      "lsm-hdv: a check of conditional writes";
+  Status s = store.Put(key, kFirst, WriteMode::kIfAbsent);
+  if (s.is_already_exists()) {
+    // This check's own object, if the answer was lost and the store retried
+    // the write, or if an earlier check could not delete it; else another.
+    std::string data;
+    s = store.Get(key, &data);
+    if (s.ok() && data != kFirst) {
+      return Status::InvalidArgument(key + " names an object already");
+    }
+  }
+  if (!s.ok()) {
+    return s;
+  }
+  s = store.Put(key, "lsm-hdv: a second write", WriteMode::kIfAbsent);
+  if (s.ok()) {
+    s = Status::NotSupported(
+        "the store ignores conditional writes: a second write of " + key +
+        " in kIfAbsent mode replaced the object");
+  } else if (s.is_already_exists()) {
+    std::string data;
+    s = store.Get(key, &data);
+    if (s.ok() && data != kFirst) {
+      s = Status::NotSupported("a refused conditional write changed " + key);
+    }
+  }
+  const Status deleted = store.Delete(key);
+  return s.ok() ? deleted : s;
+}
+
 }  // namespace lsm

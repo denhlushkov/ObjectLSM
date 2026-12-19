@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "fault_object_store.h"
+#include "s3_test_stores.h"
 #include "test_util.h"
 #include "util/random.h"
 
@@ -54,9 +55,13 @@ class ObjectStoreContractTest : public ::testing::TestWithParam<std::string> {
   void SetUp() override {
     if (GetParam() == "memory") {
       store_ = NewMemObjectStore();
-    } else {
+    } else if (GetParam() == "local") {
       dir_ = NewTempDir("contract");
       ASSERT_OK(NewLocalObjectStore(dir_.generic_string(), &store_));
+    } else {
+      // Parts of 1 MiB: the large objects below are multipart uploads.
+      ASSERT_OK(test::OpenS3TestStore(GetParam(), 1 << 20, &s3_));
+      store_ = std::move(s3_.store);
     }
   }
 
@@ -83,11 +88,24 @@ class ObjectStoreContractTest : public ::testing::TestWithParam<std::string> {
 
   std::unique_ptr<ObjectStore> store_;
   fs::path dir_;
+  test::S3TestStore s3_;
 };
 
+std::vector<std::string> ContractBackends() {
+  std::vector<std::string> backends = {"memory", "local"};
+  for (const std::string& kind : test::S3TestStoreKinds()) {
+    backends.push_back(kind);
+  }
+  return backends;
+}
+
 INSTANTIATE_TEST_SUITE_P(Backends, ObjectStoreContractTest,
-                         ::testing::Values("memory", "local"),
-                         [](const auto& param) { return param.param; });
+                         ::testing::ValuesIn(ContractBackends()),
+                         [](const auto& param) {
+                           std::string name = param.param;
+                           std::replace(name.begin(), name.end(), '-', '_');
+                           return name;
+                         });
 
 // ----------------------------------------------------- writing and reading
 
@@ -410,12 +428,20 @@ TEST_P(ObjectStoreContractTest, KeysDifferingOnlyInCaseAreDistinct) {
 
 TEST_P(ObjectStoreContractTest, UnusualKeysRoundTrip) {
   // Names Windows reserves or alters, path syntax, the escape character.
-  const std::vector<std::string> keys = {
+  std::vector<std::string> keys = {
       "con",   "nul.txt", "COM1", "a.",      "a ",
       " a",    ".",       "..",   "a/./b",   "a/../b",
       "/lead", "trail/",  "a//b", "%41",     "x%",
       "%",     "a\\b",    "c:d",  "*?<>|\"", "\xe6\x97\xa5/\xf0\x9f\x98\x80",
   };
+  if (GetParam() == "s3-remote") {
+    // Services other than Amazon S3 may refuse keys with path syntax.
+    std::erase_if(keys, [](const std::string& k) {
+      return k == "." || k == ".." || k.find("/.") != std::string::npos ||
+             k.find("//") != std::string::npos || k.front() == '/' ||
+             k.back() == '/';
+    });
+  }
   for (const std::string& key : keys) {
     ASSERT_OK(store_->Put(key, "value of " + key)) << key;
   }
@@ -439,6 +465,9 @@ TEST_P(ObjectStoreContractTest, AKeyAndKeysBelowItCoexist) {
 }
 
 TEST_P(ObjectStoreContractTest, LongestKeyIsAccepted) {
+  if (GetParam() == "s3-remote") {
+    GTEST_SKIP() << "the remote store puts a prefix in front of each key";
+  }
 #if defined(_WIN32)
   if (GetParam() == "local") {
     GTEST_SKIP() << "the local store refuses paths beyond MAX_PATH; see "

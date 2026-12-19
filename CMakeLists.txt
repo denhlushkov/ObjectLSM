@@ -86,12 +86,17 @@ add_library(lsm STATIC
   src/util/hash.cc
   src/util/iterator.cc
   src/util/status.cc
+  src/util/sha256.cc
   src/env/env.cc
   src/env/env_std.cc
   src/env/mem_env.cc
   src/objstore/object_store.cc
   src/objstore/mem_object_store.cc
   src/objstore/local_object_store.cc
+  src/objstore/http.cc
+  src/objstore/s3_signer.cc
+  src/objstore/s3_xml.cc
+  src/objstore/s3_object_store.cc
   src/format/dbformat.cc
   src/db/filename.cc
   src/db/object_log.cc
