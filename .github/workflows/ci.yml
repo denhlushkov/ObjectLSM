@@ -237,8 +237,10 @@ jobs:
             tests: "CompactionIteratorTest.*:CompactionTest.*:MergingIteratorTest.*:*IteratorErrorTest.*:IteratorMalformedKeyTest.*"
           - module: db
             score: 80
-            # The exhaustive crash and fault loops take seconds per run.
-            tests: "FileNameTest.*:BuilderTest.*:VerifyTableFileTest.*:WriteFileAtomicallyTest.*:Version*:LevelIteratorTest.*:*IteratorErrorTest.*:IteratorMalformedKeyTest.*:ChooseLogsTest.*:ReplayLogsTest.*:Engine*-*EngineCrashTest.*:EngineFaultTest.*:EngineModelTest.*:EngineStdEnvTest.*:EngineConcurrencyTest.*"
+            # Without the exhaustive crash and fault loops, which take seconds
+            # per run. A new suite of src/db has to be added here: its mutants
+            # survive otherwise.
+            tests: "FileNameTest.*:BuilderTest.*:VerifyTableFileTest.*:WriteFileAtomicallyTest.*:Version*:LevelIteratorTest.*:*IteratorErrorTest.*:IteratorMalformedKeyTest.*:ChooseLogsTest.*:ReplayLogsTest.*:WriteBatchTest.*:ObjectLogTest.*:CreateObjectTest.*:ObjectKeyTest.*:ObjectPrefixTest.*:DatabaseIdTest.*:ClaimTest.*:TableStoreEnvTest.*:Engine*:Diskless*:*DisklessSyncTest.*:ReplicaTest.*:CheckpointTest.*:CloneTest.*-*EngineCrashTest.*:EngineFaultTest.*:EngineModelTest.*:EngineStdEnvTest.*:EngineConcurrencyTest.*:DisklessCrashTest.*"
     steps:
       - uses: actions/checkout@v4
       - name: Install Mull 0.34.2 and clang 15
