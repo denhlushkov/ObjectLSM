@@ -67,9 +67,17 @@ class FaultInjectionObjectStore final : public ObjectStore {
     lose_answers_ = on;
   }
   // Called before every request with its kind and key (the prefix for
-  // kList), e.g. to let another writer in first. Set before use.
+  // kList), e.g. to let another writer in first; outside the lock, on the
+  // thread of the request. It may be set while requests run, on threads of
+  // an engine for instance: a request under way then may still call the
+  // hook it replaces.
   void SetHook(std::function<void(ObjectOp, const std::string&)> hook) {
-    hook_ = std::move(hook);
+    std::shared_ptr<const Hook> shared;
+    if (hook) {
+      shared = std::make_shared<const Hook>(std::move(hook));
+    }
+    std::lock_guard<std::mutex> l(mu_);
+    hook_ = std::move(shared);
   }
   void ClearFaults() {
     FailNthCall(0);
@@ -203,8 +211,13 @@ class FaultInjectionObjectStore final : public ObjectStore {
   };
 
   Fault Begin(ObjectOp op, const std::string& key) {
-    if (hook_) {
-      hook_(op, key);
+    std::shared_ptr<const Hook> hook;
+    {
+      std::lock_guard<std::mutex> l(mu_);
+      hook = hook_;
+    }
+    if (hook) {
+      (*hook)(op, key);
     }
     std::lock_guard<std::mutex> l(mu_);
     ++requests_[static_cast<size_t>(op)];
@@ -219,8 +232,10 @@ class FaultInjectionObjectStore final : public ObjectStore {
     return lose_answers_ && changes ? Fault::kLoseAnswer : Fault::kDrop;
   }
 
+  using Hook = std::function<void(ObjectOp, const std::string&)>;
+
   ObjectStore* const target_;
-  std::function<void(ObjectOp, const std::string&)> hook_;
+  std::shared_ptr<const Hook> hook_;  // guarded by mu_
 
   mutable std::mutex mu_;
   uint64_t calls_ = 0;

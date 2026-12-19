@@ -988,8 +988,11 @@ TEST(DisklessCrashTest, EveryCrashPointKeepsTheAcknowledgedWrites) {
     faults.SetHook([&](ObjectOp, const std::string&) {
       std::lock_guard<std::mutex> lock(mu);
       if (++requests == n) {
-        objects_at_crash = SaveObjects(store.get());
+        // First: a request already under way (an upload) may end during
+        // the copy, and the write that waits for it may return then. It
+        // returns after the crash, so it is not counted as acknowledged.
         crashed.store(true);
+        objects_at_crash = SaveObjects(store.get());
       }
     });
     Options options = DisklessOptions(nullptr, &faults);
