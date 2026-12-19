@@ -160,6 +160,14 @@ class VersionSet {
   // also if the database then fails to open.
   Status TakeOver(bool create_if_missing, bool error_if_exists);
 
+  // Of a read-only replica of a diskless database: makes snapshot (a
+  // manifest) the current state. Writes nothing and claims nothing; keeps
+  // open the tables that it shares with the current state.
+  // Corruption for a state that does not hold together or names a missing
+  // or damaged table, InvalidArgument for another comparator; nothing
+  // changes then.
+  Status Follow(const VersionEdit& snapshot);
+
   // Sets the counters in *edit, applies it to the current Version, writes
   // it to the manifest (starting a new manifest with a full snapshot first,
   // if none is open yet) and installs the result. On failure nothing changes
@@ -274,6 +282,10 @@ class VersionSet {
   // Diskless only.
   WriterTag writer_;
   uint64_t wal_start_ = 0;
+  // The last write below the WAL start, which every manifest records as its
+  // last sequence: a replay numbers the writes from the WAL start on after
+  // it, as the writer did.
+  SequenceNumber wal_start_sequence_ = 0;
   uint64_t object_manifest_ = 0;
   std::vector<GarbageEntry> garbage_;
   std::vector<GarbageEntry> unconfirmed_garbage_;

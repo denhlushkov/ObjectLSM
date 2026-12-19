@@ -123,6 +123,15 @@ class StorageEngine {
   // deletes the garbage that is due (Options::object_gc_delay_ms).
   virtual Status Close() = 0;
 
+  // Of a read-only replica (Options::read_only): catches up with the writer
+  // now, as it does every replica_refresh_ms: reads the newest manifest and
+  // the WAL objects after the ones it has. A read that starts after Refresh
+  // returned sees every write that the writer had uploaded when Refresh
+  // started. Errors of the object store, and Corruption for a damaged or
+  // missing object; the replica keeps what it read before. NotSupported on
+  // a writer.
+  virtual Status Refresh() = 0;
+
   // --- Maintenance and test hooks (extensions over the design doc) --------
   // Flushes the MemTable into a Level-0 table and waits for it.
   virtual Status FlushMemTable() = 0;

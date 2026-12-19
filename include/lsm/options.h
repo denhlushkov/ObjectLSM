@@ -34,6 +34,7 @@ inline constexpr int kMaxBloomBitsPerKey = 64;
 inline constexpr int kMaxCacheShardBits = 8;
 inline constexpr int kMaxWalUploadIntervalMs = 60000;             // one minute
 inline constexpr int kMaxObjectGcDelayMs = 7 * 24 * 3600 * 1000;  // a week
+inline constexpr int kMaxReplicaRefreshMs = 3600 * 1000;          // an hour
 
 struct Options {
   // MemTable size after which it becomes immutable and is flushed (4 MB).
@@ -142,14 +143,31 @@ struct Options {
   // Of a diskless database: how long, in milliseconds, the engine keeps an
   // object that no state needs any more before it deletes it: a table that
   // a compaction replaced, a manifest that a newer one replaced, a WAL
-  // object whose writes are in tables. A reader of an older state in another
-  // process may need them that long. The time counts from the moment the
-  // object became garbage, which the manifest records, so a later Open
-  // deletes what an earlier writer left. A table that a read of this process
-  // still uses is kept until that read ends. 0: as soon as nothing in this
-  // process reads it.
+  // object whose writes are in tables. Readers of an older state need them:
+  // a read-only replica that has not caught up yet, and its reads that run
+  // meanwhile. So the delay must cover a replica's refresh interval and its
+  // longest read. The time counts from the moment the object became garbage,
+  // which the manifest records, so a later Open deletes what an earlier
+  // writer left. A table that a read of this process still uses is kept
+  // until that read ends. 0: as soon as nothing in this process reads it.
   // [0, kMaxObjectGcDelayMs]
   int object_gc_delay_ms = 60000;
+
+  // --- Read-only replicas (docs/OBJECT_STORE.md 8.2) ----------------------
+  // Opens a diskless database read-only, as a replica: Open takes nothing
+  // over and writes nothing, and the writer goes on. The replica reads the
+  // newest manifest and the WAL objects after it, and catches up with the
+  // writer every replica_refresh_ms, and on Refresh. It sees the writes
+  // that the writer has uploaded: with sync_wal on the writer, every write
+  // that returned. Put, Delete, Write, FlushMemTable and CompactAll return
+  // NotSupported. Needs a diskless database: InvalidArgument otherwise, and
+  // with error_if_exists.
+  bool read_only = false;
+  // Of a replica: how often it catches up, in milliseconds. 0: only on
+  // Refresh. The writer's object_gc_delay_ms must be longer than this and
+  // than the longest read of the replica, or a read may find a table gone.
+  // [0, kMaxReplicaRefreshMs]
+  int replica_refresh_ms = 1000;
 };
 
 }  // namespace lsm

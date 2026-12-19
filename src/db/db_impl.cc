@@ -29,6 +29,9 @@ Options ResolveEnv(const Options& options) {
 }
 
 Status ClosedError() { return Status::InvalidArgument("engine is closed"); }
+Status ReadOnlyError() {
+  return Status::NotSupported("a read-only replica takes no writes");
+}
 
 // Appends to a string: the log of a WAL group of a diskless database.
 class StringWritableFile final : public WritableFile {
@@ -103,6 +106,14 @@ Status ValidateOptions(const Options& o) {
     return Status::InvalidArgument(
         "object_gc_delay_ms must be in [0, 604800000]");
   }
+  if (o.replica_refresh_ms < 0 || o.replica_refresh_ms > kMaxReplicaRefreshMs) {
+    return Status::InvalidArgument(
+        "replica_refresh_ms must be in [0, 3600000]");
+  }
+  if (o.read_only && o.error_if_exists) {
+    return Status::InvalidArgument(
+        "read_only opens a database that exists: error_if_exists is off");
+  }
   return Status::OK();
 }
 
@@ -112,6 +123,10 @@ Status StorageEngine::Open(const std::string& db_path, const Options& options,
   if (db_path.empty() && options.object_store == nullptr) {
     return Status::InvalidArgument(
         "the database path must not be empty without an object store");
+  }
+  if (options.read_only && !db_path.empty()) {
+    return Status::InvalidArgument(
+        "read_only needs a diskless database: an empty path");
   }
   Status s = ValidateOptions(options);
   if (!s.ok()) {
@@ -134,7 +149,8 @@ DBImpl::DBImpl(const Options& options, std::string dbname)
                                                        dbname_, diskless_)),
       env_(resources_->env),
       versions_(std::make_unique<VersionSet>(dbname_, env_, options_,
-                                             resources_, diskless_)) {}
+                                             resources_, diskless_)),
+      read_only_(options.read_only) {}
 
 DBImpl::~DBImpl() { Close().IgnoreError(); }
 
@@ -208,6 +224,9 @@ Status DBImpl::PrepareDirectory() {
 }
 
 Status DBImpl::Recover() {
+  if (read_only_) {
+    return RecoverReplica();
+  }
   std::unique_lock<std::mutex> lock(mutex_);
   if (diskless_) {
     Status s = RecoverDiskless(lock);
@@ -341,6 +360,7 @@ Status DBImpl::RecoverDiskless(std::unique_lock<std::mutex>& lock) {
   // are recorded as tables.
   VersionEdit edit;
   edit.wal_start = wal.fence + 1;
+  edit.last_sequence = replayed.last_sequence;
   for (const FileMetaData& meta : replayed.tables) {
     edit.AddFile(0, meta);
   }
@@ -643,6 +663,9 @@ Status DBImpl::Delete(std::string_view key) {
 
 Status DBImpl::WriteOne(ValueType type, std::string_view key,
                         std::string_view value) {
+  if (read_only_) {
+    return ReadOnlyError();
+  }
   if (key.size() > kMaxKeySize) {
     return Status::InvalidArgument("key is larger than kMaxKeySize");
   }
@@ -660,6 +683,9 @@ Status DBImpl::WriteOne(ValueType type, std::string_view key,
 }
 
 Status DBImpl::Write(const WriteBatch& batch) {
+  if (read_only_) {
+    return ReadOnlyError();
+  }
   if (batch.Empty()) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (closed_.load(std::memory_order_relaxed)) {
@@ -861,6 +887,9 @@ Status DBImpl::Sync() {
   std::unique_lock<std::mutex> lock(mutex_);
   if (closed_.load(std::memory_order_relaxed)) {
     return ClosedError();
+  }
+  if (read_only_) {
+    return Status::OK();  // it writes nothing
   }
   if (!bg_error_.ok()) {
     return bg_error_;
@@ -1131,6 +1160,7 @@ void DBImpl::BackgroundFlush(std::unique_lock<std::mutex>& lock) {
     }
     if (diskless_) {
       edit.wal_start = wal_start;
+      edit.last_sequence = imm_last_sequence_;  // the last write of imm
     } else {
       edit.log_number = log_number;
     }
@@ -1225,6 +1255,9 @@ void DBImpl::CompactLevel0(std::unique_lock<std::mutex>& lock, bool force) {
 // ---------------------------------------------------------------------------
 
 Status DBImpl::FlushMemTable() {
+  if (read_only_) {
+    return ReadOnlyError();
+  }
   std::unique_lock<std::mutex> lock(mutex_);
   if (closed_.load(std::memory_order_relaxed)) {
     return ClosedError();
@@ -1243,6 +1276,9 @@ Status DBImpl::FlushMemTable() {
 }
 
 Status DBImpl::CompactAll() {
+  if (read_only_) {
+    return ReadOnlyError();
+  }
   Status s = FlushMemTable();
   if (!s.ok()) {
     return s;
@@ -1265,7 +1301,11 @@ EngineStats DBImpl::GetStats() {
   const auto version = versions_->current();
   stats.level0_files = version->NumFiles(0);
   stats.level1_files = version->NumFiles(1);
-  stats.last_sequence = versions_->last_sequence();
+  // A replica has published the writes of the WAL objects after its
+  // manifest too.
+  stats.last_sequence = read_only_
+                            ? visible_sequence_.load(std::memory_order_acquire)
+                            : versions_->last_sequence();
   return stats;
 }
 
@@ -1297,6 +1337,9 @@ Status DBImpl::CheckInvariants() {
       return Status::Corruption(fname + ": is live, but missing");
     }
   }
+  if (read_only_) {
+    return Status::OK();  // it publishes what it reads (db_replica.cc)
+  }
   // With sync_wal, a diskless write is published once it is uploaded.
   const SequenceNumber published = diskless_ && options_.sync_wal
                                        ? wal_durable_
@@ -1314,8 +1357,13 @@ Status DBImpl::Close() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     shutting_down_ = true;
+    replica_stop_ = true;
   }
   bg_cv_.notify_all();
+  replica_cv_.notify_all();
+  if (replica_thread_.joinable()) {
+    replica_thread_.join();
+  }
   if (bg_thread_.joinable()) {
     bg_thread_.join();
   }

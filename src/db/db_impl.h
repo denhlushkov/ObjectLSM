@@ -81,6 +81,7 @@ class DBImpl final : public StorageEngine {
   std::unique_ptr<Iterator> NewIterator() override;
   Status Sync() override;
   Status Close() override;
+  Status Refresh() override;
   Status FlushMemTable() override;
   Status CompactAll() override;
   EngineStats GetStats() override;
@@ -201,6 +202,18 @@ class DBImpl final : public StorageEngine {
                      const GarbageEntry& entry);
   void GarbageThread();
 
+  // --- A read-only replica (db_replica.cc) ----------------------------------
+  // Open of a replica: catches up for the first time.
+  Status RecoverReplica();
+  // REQUIRES: mutex_ held, also while it reads objects (only readers run
+  // meanwhile, and they take no lock). Follows the newest manifest, then
+  // reads the WAL objects after it.
+  Status CatchUp();
+  // Both REQUIRE mutex_ held. *retry: the writer moved on meanwhile (a
+  // newer manifest replaced what the replica was reading).
+  Status FollowNewestManifest(bool* retry);
+  Status FollowWal(bool* retry);
+  void ReplicaThread();
   // REQUIRES: mutex_ held; released while it lists. OK if no manifest is
   // newer than the last one of this writer, Fenced if one is: another writer
   // has taken the database over. Or the error of the listing.
@@ -294,6 +307,20 @@ class DBImpl final : public StorageEngine {
   bool gc_stop_ = false;
   std::condition_variable gc_cv_;  // new garbage, or Close
   std::thread gc_thread_;
+
+  // --- A read-only replica (under mutex_) -----------------------------------
+  const bool read_only_;
+  uint64_t replica_manifest_ = 0;  // the manifest that it follows
+  // The WAL objects that it has read from the WAL start of that manifest
+  // on, whole, by id; and the id of the next one.
+  std::map<uint64_t, std::string> replica_wal_;
+  uint64_t replica_wal_next_ = 0;
+  uint64_t replica_wal_epoch_ = 0;  // of the last WAL object read
+  // The MemTable holds part of a WAL object: build it again.
+  bool replica_rebuild_ = false;
+  bool replica_stop_ = false;
+  std::condition_variable replica_cv_;  // Close
+  std::thread replica_thread_;
 };
 
 }  // namespace lsm

@@ -11,7 +11,10 @@
 //
 // A manifest object is a log (wal/log_format.h) of one record: a PUT with
 // an empty key whose value is a VersionEdit with the whole state, among it
-// its writer (epoch and id) and its WAL start.
+// its writer (epoch and id) and its WAL start. Its last sequence is the
+// one of the last write below the WAL start: a replay numbers the writes
+// from there on after it, exactly as the writer did, which a read-only
+// replica relies on.
 //
 // A WAL object is a header and a log:
 //

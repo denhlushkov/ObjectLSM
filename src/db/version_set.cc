@@ -530,6 +530,50 @@ Status VersionSet::TakeOver(bool create_if_missing, bool error_if_exists) {
                          ": other writers keep taking the database over");
 }
 
+Status VersionSet::Follow(const VersionEdit& snapshot) {
+  ManifestState state;
+  Status s = ApplyEdit(snapshot, &state);
+  if (s.ok()) {
+    s = CheckComplete(state);
+  }
+  if (!s.ok()) {
+    return s;
+  }
+  std::map<FileNumber, std::shared_ptr<TableFile>> open;
+  if (current_) {
+    for (const auto& files : current_->files) {
+      for (const auto& f : files) {
+        open.emplace(f->meta().number, f);
+      }
+    }
+  }
+  auto version = std::make_shared<Version>();
+  for (int level = 0; level < kNumLevels; ++level) {
+    for (const auto& [number, meta] : state.files[level]) {
+      const auto it = open.find(number);
+      if (it != open.end() && it->second->meta().file_size == meta.file_size) {
+        version->files[level].push_back(it->second);
+        continue;
+      }
+      s = AddTable(meta, level, version.get());
+      if (!s.ok()) {
+        return s;
+      }
+    }
+  }
+  s = FinishVersion(version.get());
+  if (!s.ok()) {
+    return s;
+  }
+  current_ = std::move(version);
+  table_store_id_ = state.table_store_id;
+  writer_ = *state.writer;
+  wal_start_ = *state.wal_start;
+  last_sequence_ = *state.last_sequence;
+  wal_start_sequence_ = *state.last_sequence;
+  return Status::OK();
+}
+
 Status VersionSet::CheckPrefixIsFree() const {
   std::string contents;
   const std::string key = IdentityObjectKey(object_prefix_);
@@ -569,6 +613,7 @@ Status VersionSet::Install(ManifestState* state_ptr) {
   log_number_ = *state.log_number;
   live_logs_ = std::move(state.logs);
   last_sequence_ = *state.last_sequence;
+  wal_start_sequence_ = *state.last_sequence;
   next_file_number_ =
       std::max(next_file_number_, state.next_file_number->value);
   MarkFileNumberUsed(log_number_);
@@ -773,9 +818,16 @@ VersionEdit VersionSet::Snapshot(const Version& v, FileNumber log_number,
 // has taken the database over since this one wrote the last.
 Status VersionSet::WriteManifestObject(VersionEdit* edit,
                                        std::shared_ptr<Version> v) {
+  if (edit->wal_start && !edit->last_sequence) {
+    return Status::InvalidArgument(
+        "an edit that moves the WAL start names the last write below it");
+  }
+  const uint64_t wal_start = edit->wal_start.value_or(wal_start_);
+  // What a replay of the WAL from its start numbers its writes after.
+  const SequenceNumber wal_start_sequence =
+      edit->wal_start ? *edit->last_sequence : wal_start_sequence_;
   edit->next_file_number = FileNumber(next_file_number_);
   edit->last_sequence = last_sequence_;
-  const uint64_t wal_start = edit->wal_start.value_or(wal_start_);
   const uint64_t number = object_manifest_ + 1;
   const std::string key = ManifestObjectKey(object_prefix_, number);
   // What this manifest makes garbage.
@@ -791,10 +843,10 @@ Status VersionSet::WriteManifestObject(VersionEdit* edit,
     added.push_back(
         GarbageEntry{GarbageKind::kWal, wal_start_, wal_start - 1, now});
   }
-  Status s = CreateObject(
-      *object_store_, key,
-      EncodeManifestObject(Snapshot(*v, log_number_, wal_start, added)),
-      nullptr);
+  VersionEdit snapshot = Snapshot(*v, log_number_, wal_start, added);
+  snapshot.last_sequence = wal_start_sequence;
+  Status s = CreateObject(*object_store_, key, EncodeManifestObject(snapshot),
+                          nullptr);
   if (s.is_already_exists()) {
     return Status::Fenced(key +
                           ": written by another writer, which has taken the "
@@ -808,6 +860,7 @@ Status VersionSet::WriteManifestObject(VersionEdit* edit,
   object_manifest_ = number;
   current_ = std::move(v);
   wal_start_ = wal_start;
+  wal_start_sequence_ = wal_start_sequence;
   return Status::OK();
 }
 
