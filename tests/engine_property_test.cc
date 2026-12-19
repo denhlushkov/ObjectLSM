@@ -131,6 +131,8 @@ Options AnyOptions(Env* env, const Storage& storage) {
     // With sync_wal every write waits for the interval: none keeps runs short.
     options.wal_upload_interval_ms =
         options.sync_wal ? 0 : *rc::gen::element(0, 1, 5);
+    // Garbage goes at once, or after the next flushes and compactions.
+    options.object_gc_delay_ms = *rc::gen::element(0, 1, 20);
   }
   options.write_buffer_size = *Full(rc::gen::inRange<size_t>(1024, 8192));
   options.block_size = *Full(rc::gen::inRange<size_t>(16, 512));

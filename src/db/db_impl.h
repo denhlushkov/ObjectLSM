@@ -28,16 +28,24 @@
 // seals the group: it gets its id and waits for its upload in a queue, and
 // the writes of the next MemTable go to a new group. So the flush of a
 // MemTable makes the WAL objects before the next one's first obsolete,
-// whether they are uploaded by then or not. Objects that become obsolete are
-// deleted by the background thread, outside the mutex.
+// whether they are uploaded by then or not.
+//
+// Garbage (VersionSet::garbage): what no state needs any more is deleted by
+// the garbage thread, object_gc_delay_ms after it became garbage, outside
+// the mutex. A table that a read of this process still uses waits for it
+// (held_tables_), and WAL objects wait for the uploads below them; a fenced
+// writer deletes nothing.
 #pragma once
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -164,13 +172,35 @@ class DBImpl final : public StorageEngine {
   // that stopped the writes if one did first.
   Status WaitForWal(std::unique_lock<std::mutex>& lock, SequenceNumber seq,
                     bool urgent);
-  // REQUIRES: mutex_ held. Adds the objects that are obsolete to
-  // obsolete_objects_: the WAL objects with writes below the WAL start, the
-  // manifests before the last one, and with table_names (at Open, the names
-  // of the tables in the store) the tables that no writer can use.
-  void CollectObsoleteObjects(const std::vector<std::string>* table_names);
-  // REQUIRES: mutex_ held; released while it deletes obsolete_objects_.
-  void DeleteObsoleteObjects(std::unique_lock<std::mutex>& lock);
+  // REQUIRES: mutex_ held; released while it lists. After a manifest of this
+  // writer: confirms its garbage (VersionSet::ConfirmGarbage) if no other
+  // writer has taken the database over. Fenced if one has; OK otherwise,
+  // also when the check failed: the garbage waits for a later one then.
+  Status ConfirmGarbage(std::unique_lock<std::mutex>& lock);
+  // REQUIRES: mutex_ held. At Open: adds to the garbage the tables among
+  // table_names (the names of the tables in the store) that the state does
+  // not use, and the garbage does not have yet: uploads that no manifest
+  // named before a crash.
+  void CollectLeftoverTables(const std::vector<std::string>& table_names);
+  // REQUIRES: mutex_ held; released while it deletes. Deletes the garbage
+  // that is due (object_gc_delay_ms after it became garbage, and no longer
+  // used: GarbageEntryUsed). Returns how long until more of it is due, or
+  // nothing if no entry waits for time.
+  std::optional<std::chrono::milliseconds> CollectGarbage(
+      std::unique_lock<std::mutex>& lock);
+  // REQUIRES: mutex_ held. False for an entry that names what the state
+  // uses: a live table, the last manifest, WAL objects from the WAL start on.
+  bool GarbageEntryValid(const GarbageEntry& entry) const;
+  // REQUIRES: mutex_ held. Whether this process may still need the objects
+  // of the entry: a table that a read uses, WAL objects whose upload may be
+  // running.
+  bool GarbageEntryUsed(const GarbageEntry& entry);
+  // REQUIRES: mutex_ held; released while it deletes. False if an error
+  // left an object behind.
+  bool DeleteGarbage(std::unique_lock<std::mutex>& lock,
+                     const GarbageEntry& entry);
+  void GarbageThread();
+
   // REQUIRES: mutex_ held; released while it lists. OK if no manifest is
   // newer than the last one of this writer, Fenced if one is: another writer
   // has taken the database over. Or the error of the listing.
@@ -250,15 +280,20 @@ class DBImpl final : public StorageEngine {
   // The first WAL object that may hold writes of mem_.
   uint64_t mem_wal_start_ = 0;
   SequenceNumber imm_last_sequence_ = 0;  // the last write of imm_
-  // The WAL objects with writes that may exist, in increasing order. Fences
-  // are not among them: they stay, so that a writer that took the database
-  // over before this one fails to write their numbers.
-  std::vector<uint64_t> wal_data_objects_;
+  // Every group below it is uploaded, or failed for good.
+  uint64_t wal_uploaded_end_ = 0;
   std::chrono::steady_clock::time_point wal_last_upload_;
-  std::vector<std::string> obsolete_objects_;  // to delete
-  std::condition_variable wal_work_cv_;        // wakes the WAL thread
-  std::condition_variable wal_done_cv_;        // a group uploaded, or an error
+  std::condition_variable wal_work_cv_;  // wakes the WAL thread
+  std::condition_variable wal_done_cv_;  // a group uploaded, or an error
   std::thread wal_thread_;
+
+  // --- Diskless: garbage (under mutex_) -------------------------------------
+  // The tables that compactions of this process dropped, while a read may
+  // still use them.
+  std::map<FileNumber, std::weak_ptr<TableFile>> held_tables_;
+  bool gc_stop_ = false;
+  std::condition_variable gc_cv_;  // new garbage, or Close
+  std::thread gc_thread_;
 };
 
 }  // namespace lsm

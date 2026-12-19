@@ -35,6 +35,7 @@ Options EngineOptions(ObjectStore* store) {
   options.object_prefix = "db/";
   options.sync_wal = true;
   options.wal_upload_interval_ms = 0;
+  options.object_gc_delay_ms = 0;
   return options;
 }
 

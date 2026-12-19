@@ -18,6 +18,7 @@ enum Tag : uint32_t {
   kTableStoreId = 9,
   kWriter = 10,
   kWalStart = 11,
+  kGarbage = 12,
 };
 
 bool GetLevel(std::string_view* input, int* level) {
@@ -92,6 +93,13 @@ void VersionEdit::EncodeTo(std::string* dst) const {
     PutVarint32(dst, kClosedLog);
     PutVarint64(dst, number.value);
     PutVarint64(dst, size);
+  }
+  for (const GarbageEntry& entry : garbage) {
+    PutVarint32(dst, kGarbage);
+    PutVarint32(dst, static_cast<uint32_t>(entry.kind));
+    PutVarint64(dst, entry.first);
+    PutVarint64(dst, entry.last);
+    PutVarint64(dst, entry.since_ms);
   }
 }
 
@@ -190,6 +198,23 @@ Status VersionEdit::DecodeFrom(std::string_view input) {
         uint64_t size = 0;
         ok = GetFileNumber(&input, &n) && GetVarint64(&input, &size);
         closed_logs.emplace_back(n, size);
+        break;
+      }
+      case kGarbage: {
+        uint32_t kind = 0;
+        GarbageEntry entry;
+        ok = GetVarint32(&input, &kind) && kind >= 1 &&
+             kind <= kMaxGarbageKind && GetVarint64(&input, &entry.first) &&
+             GetVarint64(&input, &entry.last) &&
+             GetVarint64(&input, &entry.since_ms) && entry.first <= entry.last;
+        entry.kind = static_cast<GarbageKind>(kind);
+        if (ok && entry.kind != GarbageKind::kWal) {
+          ok = entry.first == entry.last;  // one table or one manifest
+        }
+        if (ok && entry.kind == GarbageKind::kTable) {
+          ok = entry.first <= kMaxFileNumber;
+        }
+        garbage.push_back(entry);
         break;
       }
       default:

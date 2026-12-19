@@ -136,6 +136,8 @@ lsm::Status OpenDb(const Config& cfg, bool sync,
   }
   if (cfg.diskless) {
     options.wal_upload_interval_ms = 0;  // a write waits for its upload
+    // Garbage outlives a run, and a later one deletes it.
+    options.object_gc_delay_ms = 1000;
     return lsm::StorageEngine::Open("", options, db);
   }
   return lsm::StorageEngine::Open(DbPath(cfg.dir), options, db);

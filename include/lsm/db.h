@@ -120,7 +120,7 @@ class StorageEngine {
   // after Close, a second Close among them, return InvalidArgument; only
   // GetStats goes on to work.
   // A diskless database uploads the writes that are not uploaded yet, and
-  // deletes the objects that became obsolete.
+  // deletes the garbage that is due (Options::object_gc_delay_ms).
   virtual Status Close() = 0;
 
   // --- Maintenance and test hooks (extensions over the design doc) --------

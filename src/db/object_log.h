@@ -61,6 +61,9 @@ Status DecodeManifestObject(std::string_view data, VersionEdit* snapshot);
 // REQUIRES: writer.id has kWriterIdSize bytes.
 std::string EncodeWalObject(const WriterTag& writer, std::string_view log);
 std::string EmptyLog();
+// The size of a fence: a WAL object that holds no writes. Every other WAL
+// object is larger.
+uint64_t FenceSize();
 struct WalObject {
   WriterTag writer;
   std::string_view log;  // points into the data decoded
@@ -86,12 +89,18 @@ Status CreateObject(ObjectStore& store, const std::string& key,
 
 // The numbers above `after` of the objects in dir (ManifestObjectDir or
 // WalObjectDir), in increasing order. Other keys in dir are skipped.
+// sizes, if not null, receives the size of each.
 Status ListLogObjects(ObjectStore& store, const std::string& dir,
-                      uint64_t after, std::vector<uint64_t>* numbers);
+                      uint64_t after, std::vector<uint64_t>* numbers,
+                      std::vector<uint64_t>* sizes = nullptr);
 
 // OK if no manifest of prefix is numbered above `number`; Fenced if one is:
 // another writer has taken the database over.
 Status CheckNoNewerManifest(ObjectStore& store, const std::string& prefix,
                             uint64_t number);
+
+// Milliseconds since the Unix epoch by the wall clock: the time that
+// garbage entries record (GarbageEntry::since_ms).
+uint64_t WallClockMs();
 
 }  // namespace lsm

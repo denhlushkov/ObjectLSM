@@ -194,9 +194,27 @@ class VersionSet {
   uint64_t wal_start() const { return wal_start_; }
   // The number of the last manifest that this writer wrote.
   uint64_t object_manifest() const { return object_manifest_; }
-  // Appends the keys of the manifests before the last one, which are
-  // obsolete, and forgets them.
-  void TakeObsoleteManifests(std::vector<std::string>* keys);
+
+  // The garbage of the database (GarbageEntry), which every manifest
+  // records. A manifest that this writer writes adds what it makes garbage:
+  // the manifest before it, the tables that the edit deletes, and the WAL
+  // objects below a new WAL start. TakeOver adds the manifests it lists.
+  //
+  // Those entries stay unconfirmed until ConfirmGarbage: a writer that has
+  // taken the database over may have deleted the manifest that this one
+  // replaced, which let this one's next manifest in where no writer reads
+  // it. Then the state that it records is not the database's, and neither is
+  // its garbage. garbage() holds the confirmed entries only, the ones that
+  // the engine may delete.
+  const std::vector<GarbageEntry>& garbage() const { return garbage_; }
+  void SetGarbage(std::vector<GarbageEntry> garbage) {
+    garbage_ = std::move(garbage);
+  }
+  void AddGarbage(const GarbageEntry& entry) { garbage_.push_back(entry); }
+  // Call once CheckNoNewerManifest found no manifest after the last one
+  // that this writer wrote: every manifest that it wrote is part of the
+  // database's history.
+  void ConfirmGarbage();
 
  private:
   // What the records of a manifest add up to.
@@ -209,6 +227,7 @@ class VersionSet {
     std::optional<std::string> table_store_id;
     std::optional<WriterTag> writer;
     std::optional<uint64_t> wal_start;
+    bool has_garbage = false;  // only a diskless database has garbage
   };
   Status ReadCurrentFile(FileNumber* manifest_number) const;
   // Messages of Corruption do not name the file; the caller does.
@@ -234,9 +253,11 @@ class VersionSet {
                std::shared_ptr<Version>* result) const;
   Status StartNewManifest();
   Status WriteCurrentFile(FileNumber manifest_number);
-  // The whole state with v as its Version.
+  // The whole state with v as its Version, and, of a diskless database, the
+  // garbage, with `added` after the entries known so far.
   VersionEdit Snapshot(const Version& v, FileNumber log_number,
-                       uint64_t wal_start) const;
+                       uint64_t wal_start,
+                       const std::vector<GarbageEntry>& added = {}) const;
   // LogAndApply of a diskless database.
   Status WriteManifestObject(VersionEdit* edit, std::shared_ptr<Version> v);
 
@@ -254,7 +275,8 @@ class VersionSet {
   WriterTag writer_;
   uint64_t wal_start_ = 0;
   uint64_t object_manifest_ = 0;
-  std::vector<uint64_t> obsolete_manifests_;  // may exist still
+  std::vector<GarbageEntry> garbage_;
+  std::vector<GarbageEntry> unconfirmed_garbage_;
 
   std::shared_ptr<const Version> current_;
   uint64_t next_file_number_ = 2;

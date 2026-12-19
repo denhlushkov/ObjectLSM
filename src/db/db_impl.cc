@@ -99,6 +99,10 @@ Status ValidateOptions(const Options& o) {
     return Status::InvalidArgument(
         "wal_upload_interval_ms must be in [0, 60000]");
   }
+  if (o.object_gc_delay_ms < 0 || o.object_gc_delay_ms > kMaxObjectGcDelayMs) {
+    return Status::InvalidArgument(
+        "object_gc_delay_ms must be in [0, 604800000]");
+  }
   return Status::OK();
 }
 
@@ -212,6 +216,7 @@ Status DBImpl::Recover() {
     }
     bg_thread_ = std::thread([this] { BackgroundThread(); });
     wal_thread_ = std::thread([this] { WalThread(); });
+    gc_thread_ = std::thread([this] { GarbageThread(); });
     return Status::OK();
   }
   Status s = PrepareDirectory();
@@ -347,7 +352,7 @@ Status DBImpl::RecoverDiskless(std::unique_lock<std::mutex>& lock) {
   }
   next_wal_id_ = wal.fence + 1;
   mem_wal_start_ = next_wal_id_;
-  wal_data_objects_ = std::move(wal.data_objects);
+  wal_uploaded_end_ = next_wal_id_;
   mem_ = MemTable::Create(resources_->icmp);
   InstallSuperVersion();
   // The listed tables that this state does not use are garbage, unless a
@@ -359,41 +364,50 @@ Status DBImpl::RecoverDiskless(std::unique_lock<std::mutex>& lock) {
   if (s.is_fenced()) {
     return s;
   }
-  CollectObsoleteObjects(s.ok() ? &names : nullptr);  // unknown: they stay
-  DeleteObsoleteObjects(lock);
+  if (s.ok()) {
+    versions_->ConfirmGarbage();
+    CollectLeftoverTables(names);
+  }  // unknown: the leftovers stay, and the garbage of the manifest waits
+  // What is due already, before Open returns; the garbage thread takes the
+  // rest.
+  CollectGarbage(lock);
   return Status::OK();
 }
 
-void DBImpl::CollectObsoleteObjects(
-    const std::vector<std::string>* table_names) {
-  const std::string& prefix = options_.object_prefix;
-  const uint64_t wal_start = versions_->wal_start();
-  size_t n = 0;
-  while (n < wal_data_objects_.size() && wal_data_objects_[n] < wal_start) {
-    obsolete_objects_.push_back(WalObjectKey(prefix, wal_data_objects_[n]));
-    ++n;
-  }
-  wal_data_objects_.erase(wal_data_objects_.begin(),
-                          wal_data_objects_.begin() + static_cast<long>(n));
-  versions_->TakeObsoleteManifests(&obsolete_objects_);
-  if (table_names == nullptr) {
-    return;  // tables are deleted by TableFile, once nothing reads them
-  }
-  std::set<FileNumber> live;
+void DBImpl::CollectLeftoverTables(
+    const std::vector<std::string>& table_names) {
+  std::set<FileNumber> known;
   const auto version = versions_->current();
   for (int level = 0; level < kNumLevels; ++level) {
     for (const auto& f : version->files[level]) {
-      live.insert(f->meta().number);
+      known.insert(f->meta().number);
     }
   }
-  for (const std::string& name : *table_names) {
+  for (const GarbageEntry& entry : versions_->garbage()) {
+    if (entry.kind == GarbageKind::kTable) {
+      known.insert(FileNumber(entry.first));
+    }
+  }
+  const uint64_t now = WallClockMs();
+  for (const std::string& name : table_names) {
     FileNumber number;
     FileType type;
     if (ParseFileName(name, &number, &type) && type == FileType::kTableFile &&
-        live.count(number) == 0) {
-      obsolete_objects_.push_back(TableObjectKey(prefix, number));
+        known.count(number) == 0) {
+      versions_->AddGarbage(
+          GarbageEntry{GarbageKind::kTable, number.value, number.value, now});
     }
   }
+}
+
+Status DBImpl::ConfirmGarbage(std::unique_lock<std::mutex>& lock) {
+  Status s = CheckNoNewerWriter(lock);
+  if (s.ok()) {
+    versions_->ConfirmGarbage();
+    gc_cv_.notify_one();
+  }
+  // Unknown: the garbage waits for a later check.
+  return s.is_fenced() ? s : Status::OK();
 }
 
 Status DBImpl::CheckNoNewerWriter(std::unique_lock<std::mutex>& lock) {
@@ -408,23 +422,167 @@ Status DBImpl::CheckNoNewerWriter(std::unique_lock<std::mutex>& lock) {
   return s;
 }
 
-void DBImpl::DeleteObsoleteObjects(std::unique_lock<std::mutex>& lock) {
-  if (obsolete_objects_.empty()) {
-    return;
+// ---------------------------------------------------------------------------
+// Garbage of a diskless database
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// How soon the garbage thread looks again at garbage that is due but used,
+// and at garbage whose deletion failed; and the longest it sleeps, so that
+// a step of the wall clock does not keep it asleep.
+constexpr std::chrono::milliseconds kGarbageUsedRecheck{100};
+constexpr std::chrono::milliseconds kGarbageRetry{1000};
+constexpr std::chrono::milliseconds kGarbageMaxSleep{60000};
+
+uint64_t DueMs(const GarbageEntry& entry, uint64_t delay_ms) {
+  return entry.since_ms > UINT64_MAX - delay_ms ? UINT64_MAX
+                                                : entry.since_ms + delay_ms;
+}
+
+}  // namespace
+
+void DBImpl::GarbageThread() {
+  std::unique_lock<std::mutex> lock(mutex_);
+  while (!gc_stop_) {
+    const auto sleep = CollectGarbage(lock);
+    if (gc_stop_) {
+      break;
+    }
+    if (sleep) {
+      gc_cv_.wait_for(lock, *sleep);
+    } else {
+      gc_cv_.wait(lock);
+    }
   }
-  std::vector<std::string> keys;
-  keys.swap(obsolete_objects_);
+}
+
+std::optional<std::chrono::milliseconds> DBImpl::CollectGarbage(
+    std::unique_lock<std::mutex>& lock) {
+  if (bg_error_.is_fenced()) {
+    return std::nullopt;  // the database is another writer's now
+  }
+  const auto delay = static_cast<uint64_t>(options_.object_gc_delay_ms);
+  std::vector<GarbageEntry> due;
+  std::vector<GarbageEntry> keep;
+  const uint64_t now = WallClockMs();
+  for (const GarbageEntry& entry : versions_->garbage()) {
+    if (!GarbageEntryValid(entry)) {
+      continue;  // never deleted, and dropped
+    }
+    if (DueMs(entry, delay) <= now && !GarbageEntryUsed(entry)) {
+      due.push_back(entry);
+    } else {
+      keep.push_back(entry);
+    }
+  }
+  versions_->SetGarbage(std::move(keep));
+  bool failed = false;
+  for (const GarbageEntry& entry : due) {
+    if (!DeleteGarbage(lock, entry)) {
+      versions_->AddGarbage(entry);  // tried again later
+      failed = true;
+    }
+  }
+
+  std::optional<std::chrono::milliseconds> sleep;
+  const uint64_t later = WallClockMs();
+  for (const GarbageEntry& entry : versions_->garbage()) {
+    const uint64_t due_ms = DueMs(entry, delay);
+    std::chrono::milliseconds wait = kGarbageUsedRecheck;
+    if (due_ms > later) {
+      wait = std::chrono::milliseconds(
+          std::min<uint64_t>(due_ms - later, kGarbageMaxSleep.count()));
+    }
+    if (failed) {
+      wait = std::max(wait, kGarbageRetry);
+    }
+    sleep = sleep ? std::min(*sleep, wait) : wait;
+  }
+  return sleep;
+}
+
+bool DBImpl::GarbageEntryValid(const GarbageEntry& entry) const {
+  // Guards against a list that names what the state still uses.
+  switch (entry.kind) {
+    case GarbageKind::kTable: {
+      const auto version = versions_->current();
+      for (int level = 0; level < kNumLevels; ++level) {
+        for (const auto& f : version->files[level]) {
+          if (f->meta().number.value == entry.first) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    case GarbageKind::kManifest:
+      return entry.first < versions_->object_manifest();
+    case GarbageKind::kWal:
+      return entry.last < versions_->wal_start();
+  }
+  return false;
+}
+
+bool DBImpl::GarbageEntryUsed(const GarbageEntry& entry) {
+  switch (entry.kind) {
+    case GarbageKind::kTable: {
+      const auto it = held_tables_.find(FileNumber(entry.first));
+      if (it == held_tables_.end()) {
+        return false;
+      }
+      if (!it->second.expired()) {
+        return true;
+      }
+      held_tables_.erase(it);
+      return false;
+    }
+    case GarbageKind::kWal:
+      // Uploads go in order: a later one may still create one of them.
+      return entry.last >= wal_uploaded_end_ && bg_error_.ok();
+    case GarbageKind::kManifest:
+      return false;
+  }
+  return false;
+}
+
+bool DBImpl::DeleteGarbage(std::unique_lock<std::mutex>& lock,
+                           const GarbageEntry& entry) {
+  ObjectStore& store = *options_.object_store;
+  const std::string& prefix = options_.object_prefix;
   lock.unlock();
-  for (const std::string& key : keys) {
-    // A failure leaves garbage, which no writer reads.
-    options_.object_store->Delete(key).IgnoreError();
+  Status s;
+  switch (entry.kind) {
+    case GarbageKind::kTable:
+      s = store.Delete(TableObjectKey(prefix, FileNumber(entry.first)));
+      break;
+    case GarbageKind::kManifest:
+      s = store.Delete(ManifestObjectKey(prefix, entry.first));
+      break;
+    case GarbageKind::kWal: {
+      // The objects with writes: fences stay, so that a writer that took
+      // the database over before this one fails to write their numbers.
+      std::vector<uint64_t> ids;
+      std::vector<uint64_t> sizes;
+      s = ListLogObjects(store, WalObjectDir(prefix),
+                         entry.first == 0 ? 0 : entry.first - 1, &ids, &sizes);
+      const uint64_t fence = FenceSize();
+      for (size_t i = 0; s.ok() && i < ids.size() && ids[i] <= entry.last;
+           ++i) {
+        if (sizes[i] != fence) {
+          s = store.Delete(WalObjectKey(prefix, ids[i]));
+        }
+      }
+      break;
+    }
   }
   lock.lock();
+  return s.ok();
 }
 
 void DBImpl::RemoveObsoleteFiles(bool at_open) {
   if (diskless_) {
-    CollectObsoleteObjects(nullptr);  // Open collects the rest itself
+    gc_cv_.notify_one();  // the garbage thread deletes what is due
     return;
   }
   std::vector<std::string> children;
@@ -780,7 +938,7 @@ void DBImpl::WalThread() {
     }
     // Groups are uploaded in order, so every write up to group.last is.
     wal_durable_ = group.last;
-    wal_data_objects_.push_back(group.id);
+    wal_uploaded_end_ = group.id + 1;
     if (options_.sync_wal) {
       visible_sequence_.store(group.last, std::memory_order_release);
     }
@@ -937,9 +1095,6 @@ void DBImpl::BackgroundThread() {
       BackgroundCompaction(lock);
     }
     bg_cv_.notify_all();
-    if (diskless_) {
-      DeleteObsoleteObjects(lock);  // after the waiters are woken
-    }
   }
 }
 
@@ -984,12 +1139,9 @@ void DBImpl::BackgroundFlush(std::unique_lock<std::mutex>& lock) {
     s = versions_->LogAndApply(&edit);
   }
   if (s.ok() && diskless_) {
-    // Only to learn early that another writer has taken the database over:
-    // the flush deletes nothing that writer may use.
-    s = CheckNoNewerWriter(lock);
-    if (!s.is_fenced()) {
-      s = Status::OK();
-    }
+    // The flush makes garbage of a manifest and of WAL objects, which a
+    // writer that has taken the database over may still use.
+    s = ConfirmGarbage(lock);
   }
   if (!s.ok()) {
     SetBackgroundError(s);
@@ -1045,24 +1197,22 @@ void DBImpl::CompactLevel0(std::unique_lock<std::mutex>& lock, bool force) {
   if (s.ok() && diskless_) {
     // If another writer has taken the database over, its tables may still
     // use the inputs.
-    s = CheckNoNewerWriter(lock);
-    if (!s.ok() && !s.is_fenced()) {
-      // Unknown: the inputs stay. They become garbage, which no writer reads.
-      s = Status::OK();
-      inputs->level0.clear();
-      inputs->level1.clear();
-    }
+    s = ConfirmGarbage(lock);
   }
   if (!s.ok()) {
     SetBackgroundError(s);
     return;
   }
-  // The inputs are deleted once the last reader drops them.
-  for (const auto& f : inputs->level0) {
-    f->MarkObsolete();
-  }
-  for (const auto& f : inputs->level1) {
-    f->MarkObsolete();
+  // The inputs are deleted once the last reader drops them; in an object
+  // store, also not before they are garbage for object_gc_delay_ms.
+  for (const auto* level : {&inputs->level0, &inputs->level1}) {
+    for (const auto& f : *level) {
+      if (diskless_) {
+        held_tables_[f->meta().number] = f;
+      } else {
+        f->MarkObsolete();
+      }
+    }
   }
   ++stats_.compactions;
   stats_.compaction_entries_dropped += result.stats.entries_dropped;
@@ -1178,10 +1328,16 @@ Status DBImpl::Close() {
     wal_thread_.join();
     lock.lock();
   }
-  if (diskless_) {
-    // Also the groups uploaded after the flush that made them obsolete.
-    CollectObsoleteObjects(nullptr);
-    DeleteObsoleteObjects(lock);
+  if (gc_thread_.joinable()) {
+    gc_stop_ = true;
+    gc_cv_.notify_all();
+    lock.unlock();
+    gc_thread_.join();
+    lock.lock();
+    // What is due now, also the WAL objects whose uploads Close waited for.
+    // The rest stays in the manifest, for a later Open. An Open that failed
+    // started no thread, and deletes nothing.
+    CollectGarbage(lock);
   }
   Status s = bg_error_;
   if (log_) {

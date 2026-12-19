@@ -19,9 +19,12 @@
 //                        (db/object_log.h)
 //  11 WAL start          varint64 (>= 1): the first WAL object of a database
 //                        in an object store whose writes are not in tables
+//  12 garbage            varint32 kind | varint64 first | varint64 last |
+//                        varint64 since: objects of a database in an object
+//                        store that no state needs any more (GarbageEntry)
 // Corruption: an unknown tag, a truncated field, a level outside
 // [0, kNumLevels), a file number above kMaxFileNumber, a smallest or largest
-// key that is not an internal key, or a value of 10 or 11 out of its range.
+// key that is not an internal key, or a value of 10 to 12 out of its range.
 #pragma once
 
 #include <cstdint>
@@ -58,6 +61,27 @@ struct WriterTag {
   }
 };
 
+// Objects of a diskless database that no state needs any more, since a
+// moment: the engine deletes them Options::object_gc_delay_ms later
+// (docs/OBJECT_STORE.md 8.1). Every manifest records the whole list, so a
+// writer that takes the database over deletes what the one before it could
+// not.
+enum class GarbageKind : uint32_t {
+  kTable = 1,     // table `first` (== last)
+  kManifest = 2,  // manifest `first` (== last)
+  kWal = 3,       // the WAL objects in [first, last] that hold writes
+};
+inline constexpr uint32_t kMaxGarbageKind = 3;
+
+struct GarbageEntry {
+  GarbageKind kind = GarbageKind::kTable;
+  uint64_t first = 0;
+  uint64_t last = 0;
+  uint64_t since_ms = 0;  // milliseconds since the Unix epoch (UTC)
+
+  friend bool operator==(const GarbageEntry&, const GarbageEntry&) = default;
+};
+
 class VersionEdit {
  public:
   std::optional<std::string> comparator_name;
@@ -77,6 +101,8 @@ class VersionEdit {
   // and again, with its final size, when the next log takes over.
   std::vector<FileNumber> new_logs;
   std::vector<std::pair<FileNumber, uint64_t>> closed_logs;
+  // In the manifests of a diskless database: its whole list of garbage.
+  std::vector<GarbageEntry> garbage;
 
   void AddFile(int level, FileMetaData meta) {
     new_files.emplace_back(level, std::move(meta));

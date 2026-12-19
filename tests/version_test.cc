@@ -114,6 +114,49 @@ TEST(VersionEditTest, WriterNeedsAnEpochAndAnIdAndTheWalStartIsPositive) {
   EXPECT_CORRUPTION(decoded.DecodeFrom(std::string("\x0b", 1)));
 }
 
+// Tag 12, an entry of the garbage of a diskless database: varint32 kind,
+// then varint64 first, last and since.
+TEST(VersionEditTest, KnownAnswerForGarbage) {
+  VersionEdit edit;
+  edit.garbage = {GarbageEntry{GarbageKind::kTable, 7, 7, 300},
+                  GarbageEntry{GarbageKind::kManifest, 4, 4, 0},
+                  GarbageEntry{GarbageKind::kWal, 2, 9, 1}};
+  EXPECT_EQ(Encode(edit), std::string("\x0c\x01\x07\x07\xac\x02"
+                                      "\x0c\x02\x04\x04\x00"
+                                      "\x0c\x03\x02\x09\x01",
+                                      16));
+  VersionEdit decoded;
+  ASSERT_OK(decoded.DecodeFrom(Encode(edit)));
+  EXPECT_EQ(decoded.garbage, edit.garbage);
+}
+
+// A table or a manifest is one number; a range of WAL objects may hold one.
+TEST(VersionEditTest, GarbageOfAnUnknownKindOrABadRangeIsCorruption) {
+  VersionEdit decoded;
+  EXPECT_OK(decoded.DecodeFrom(std::string("\x0c\x03\x05\x05\x00", 5)));
+  std::string max_table("\x0c\x01", 2);
+  PutVarint64(&max_table, kMaxFileNumber);
+  PutVarint64(&max_table, kMaxFileNumber);
+  max_table.push_back('\x00');
+  EXPECT_OK(decoded.DecodeFrom(max_table));
+  std::string above_max("\x0c\x01", 2);
+  PutVarint64(&above_max, kMaxFileNumber + 1);
+  PutVarint64(&above_max, kMaxFileNumber + 1);
+  above_max.push_back('\x00');
+  int n = 0;
+  for (const std::string& input : {
+           std::string("\x0c\x00\x01\x01\x00", 5),  // kind 0
+           std::string("\x0c\x09\x01\x01\x00", 5),  // an unknown kind
+           std::string("\x0c\x03\x02\x01\x00", 5),  // first after last
+           std::string("\x0c\x01\x01\x02\x00", 5),  // two tables
+           std::string("\x0c\x02\x01\x02\x00", 5),  // two manifests
+           std::string("\x0c\x01\x01\x01", 4),      // no time
+           above_max,
+       }) {
+    EXPECT_CORRUPTION(decoded.DecodeFrom(input)) << "input " << n++;
+  }
+}
+
 TEST(VersionEditTest, RoundTripsEveryField) {
   VersionEdit edit;
   edit.comparator_name = "lsm.BytewiseComparator";

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 
@@ -125,6 +126,14 @@ Status DecodeManifestObject(std::string_view data, VersionEdit* snapshot) {
   return snapshot->DecodeFrom(record.value);
 }
 
+uint64_t FenceSize() { return kWalObjectHeaderSize + EmptyLog().size(); }
+
+uint64_t WallClockMs() {
+  const auto now = std::chrono::system_clock::now().time_since_epoch();
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now);
+  return ms.count() > 0 ? static_cast<uint64_t>(ms.count()) : 0;
+}
+
 std::string EmptyLog() {
   std::string log;
   wal::EncodeFileHeader(&log);
@@ -201,8 +210,12 @@ Status CreateObject(ObjectStore& store, const std::string& key,
 }
 
 Status ListLogObjects(ObjectStore& store, const std::string& dir,
-                      uint64_t after, std::vector<uint64_t>* numbers) {
+                      uint64_t after, std::vector<uint64_t>* numbers,
+                      std::vector<uint64_t>* sizes) {
   numbers->clear();
+  if (sizes != nullptr) {
+    sizes->clear();
+  }
   std::vector<ObjectInfo> objects;
   Status s = store.List(
       dir, after == 0 ? std::string() : NumberedKey(dir, after), &objects);
@@ -213,6 +226,9 @@ Status ListLogObjects(ObjectStore& store, const std::string& dir,
     uint64_t number = 0;
     if (ParseLogObjectKey(object.key, dir, &number) && number > after) {
       numbers->push_back(number);
+      if (sizes != nullptr) {
+        sizes->push_back(object.size);
+      }
     }
   }
   return Status::OK();

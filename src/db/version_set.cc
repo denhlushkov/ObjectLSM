@@ -328,6 +328,7 @@ Status VersionSet::ApplyEdit(const VersionEdit& edit,
   // A field that an edit lacks keeps the value of the earlier edits.
   if (edit.writer) state->writer = edit.writer;
   if (edit.wal_start) state->wal_start = edit.wal_start;
+  if (!edit.garbage.empty()) state->has_garbage = true;
   if (edit.log_number) state->log_number = edit.log_number;
   if (edit.next_file_number) state->next_file_number = edit.next_file_number;
   if (edit.last_sequence) state->last_sequence = edit.last_sequence;
@@ -358,17 +359,18 @@ Status VersionSet::CheckComplete(const ManifestState& state) const {
         "lacks the log number, the next file number or "
         "the last sequence number");
   }
-  // A manifest in an object store names its writer and WAL; one in a
-  // directory names neither.
-  const bool in_store = state.writer.has_value() || state.wal_start.has_value();
+  // A manifest in an object store names its writer and WAL, and maybe
+  // garbage; one in a directory names none of them.
+  const bool in_store = state.writer.has_value() ||
+                        state.wal_start.has_value() || state.has_garbage;
   if (in_store != diskless_ ||
       (diskless_ && (!state.writer || !state.wal_start ||
                      !state.table_store_id || !state.logs.empty()))) {
     return Status::Corruption(
         diskless_ ? "lacks the writer, the WAL start or the id of the "
                     "database, or names a log file"
-                  : "names a writer or a WAL object: it belongs in an "
-                    "object store");
+                  : "names a writer, a WAL object or garbage: it belongs "
+                    "in an object store");
   }
   return Status::OK();
 }
@@ -454,6 +456,20 @@ Status VersionSet::TakeOver(bool create_if_missing, bool error_if_exists) {
       }
       if (s.ok()) {
         snapshot.writer = WriterTag{snapshot.writer->epoch + 1, id};
+        // Every manifest listed is garbage once the claim is in, also a
+        // claim that lost its race: since then, unless the garbage has it.
+        const uint64_t now = WallClockMs();
+        for (const uint64_t number : manifests) {
+          const bool known = std::any_of(
+              snapshot.garbage.begin(), snapshot.garbage.end(),
+              [number](const GarbageEntry& e) {
+                return e.kind == GarbageKind::kManifest && e.first == number;
+              });
+          if (!known) {
+            snapshot.garbage.push_back(
+                GarbageEntry{GarbageKind::kManifest, number, number, now});
+          }
+        }
       }
     }
     if (s.ok()) {
@@ -505,7 +521,9 @@ Status VersionSet::TakeOver(bool create_if_missing, bool error_if_exists) {
     writer_ = *state.writer;
     wal_start_ = *state.wal_start;
     object_manifest_ = number;
-    obsolete_manifests_ = std::move(manifests);
+    // Confirmed: the claim is the newest manifest.
+    garbage_ = std::move(snapshot.garbage);
+    unconfirmed_garbage_.clear();
     return Install(&state);
   }
   return Status::IOError(ManifestObjectDir(prefix) +
@@ -719,7 +737,8 @@ Status VersionSet::LogAndApply(VersionEdit* edit) {
 }
 
 VersionEdit VersionSet::Snapshot(const Version& v, FileNumber log_number,
-                                 uint64_t wal_start) const {
+                                 uint64_t wal_start,
+                                 const std::vector<GarbageEntry>& added) const {
   VersionEdit snapshot;
   snapshot.comparator_name = icmp_.user_comparator()->Name();
   snapshot.table_store_id = table_store_id_;
@@ -740,6 +759,11 @@ VersionEdit VersionSet::Snapshot(const Version& v, FileNumber log_number,
   if (diskless_) {
     snapshot.writer = writer_;
     snapshot.wal_start = wal_start;
+    snapshot.garbage = garbage_;
+    snapshot.garbage.insert(snapshot.garbage.end(),
+                            unconfirmed_garbage_.begin(),
+                            unconfirmed_garbage_.end());
+    snapshot.garbage.insert(snapshot.garbage.end(), added.begin(), added.end());
   }
   return snapshot;
 }
@@ -754,9 +778,23 @@ Status VersionSet::WriteManifestObject(VersionEdit* edit,
   const uint64_t wal_start = edit->wal_start.value_or(wal_start_);
   const uint64_t number = object_manifest_ + 1;
   const std::string key = ManifestObjectKey(object_prefix_, number);
+  // What this manifest makes garbage.
+  const uint64_t now = WallClockMs();
+  std::vector<GarbageEntry> added;
+  added.push_back(GarbageEntry{GarbageKind::kManifest, object_manifest_,
+                               object_manifest_, now});
+  for (const auto& [level, file] : edit->deleted_files) {
+    added.push_back(
+        GarbageEntry{GarbageKind::kTable, file.value, file.value, now});
+  }
+  if (wal_start > wal_start_) {
+    added.push_back(
+        GarbageEntry{GarbageKind::kWal, wal_start_, wal_start - 1, now});
+  }
   Status s = CreateObject(
       *object_store_, key,
-      EncodeManifestObject(Snapshot(*v, log_number_, wal_start)), nullptr);
+      EncodeManifestObject(Snapshot(*v, log_number_, wal_start, added)),
+      nullptr);
   if (s.is_already_exists()) {
     return Status::Fenced(key +
                           ": written by another writer, which has taken the "
@@ -765,18 +803,18 @@ Status VersionSet::WriteManifestObject(VersionEdit* edit,
   if (!s.ok()) {
     return s;
   }
-  obsolete_manifests_.push_back(object_manifest_);
+  unconfirmed_garbage_.insert(unconfirmed_garbage_.end(), added.begin(),
+                              added.end());
   object_manifest_ = number;
   current_ = std::move(v);
   wal_start_ = wal_start;
   return Status::OK();
 }
 
-void VersionSet::TakeObsoleteManifests(std::vector<std::string>* keys) {
-  for (const uint64_t number : obsolete_manifests_) {
-    keys->push_back(ManifestObjectKey(object_prefix_, number));
-  }
-  obsolete_manifests_.clear();
+void VersionSet::ConfirmGarbage() {
+  garbage_.insert(garbage_.end(), unconfirmed_garbage_.begin(),
+                  unconfirmed_garbage_.end());
+  unconfirmed_garbage_.clear();
 }
 
 }  // namespace lsm

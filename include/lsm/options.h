@@ -32,7 +32,8 @@ inline constexpr size_t kMinWriteBufferSize = 1024;
 inline constexpr size_t kMaxBlockSize = size_t{1} << 30;  // 1 GiB
 inline constexpr int kMaxBloomBitsPerKey = 64;
 inline constexpr int kMaxCacheShardBits = 8;
-inline constexpr int kMaxWalUploadIntervalMs = 60000;  // one minute
+inline constexpr int kMaxWalUploadIntervalMs = 60000;             // one minute
+inline constexpr int kMaxObjectGcDelayMs = 7 * 24 * 3600 * 1000;  // a week
 
 struct Options {
   // MemTable size after which it becomes immutable and is flushed (4 MB).
@@ -138,6 +139,17 @@ struct Options {
   // uploaded: up to one interval and one request later.
   // [0, kMaxWalUploadIntervalMs]
   int wal_upload_interval_ms = 100;
+  // Of a diskless database: how long, in milliseconds, the engine keeps an
+  // object that no state needs any more before it deletes it: a table that
+  // a compaction replaced, a manifest that a newer one replaced, a WAL
+  // object whose writes are in tables. A reader of an older state in another
+  // process may need them that long. The time counts from the moment the
+  // object became garbage, which the manifest records, so a later Open
+  // deletes what an earlier writer left. A table that a read of this process
+  // still uses is kept until that read ends. 0: as soon as nothing in this
+  // process reads it.
+  // [0, kMaxObjectGcDelayMs]
+  int object_gc_delay_ms = 60000;
 };
 
 }  // namespace lsm

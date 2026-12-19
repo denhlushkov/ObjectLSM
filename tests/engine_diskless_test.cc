@@ -6,6 +6,7 @@
 // process.
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -55,6 +56,7 @@ Options DisklessOptions(Env* env, ObjectStore* store) {
   options.object_store = store;
   options.object_prefix = kPrefix;
   options.wal_upload_interval_ms = 0;
+  options.object_gc_delay_ms = 0;  // garbage goes at once (8.1 tests delays)
   return options;
 }
 
@@ -137,7 +139,17 @@ class DisklessTest : public ::testing::Test {
     Open();
   }
   std::string Get(std::string_view key) { return GetString(db_.get(), key); }
+  // A flush writes one table, and a compaction too.
+  void OneTablePerFlush() {
+    options_.write_buffer_size = 1 << 20;
+    options_.target_file_size = 1 << 20;
+  }
 
+  // A write into the key range of what Fill wrote.
+  void Overlap() {
+    ASSERT_OK(db_->Put(test::NumberKey(200), "overlap"));
+    model_[test::NumberKey(200)] = "overlap";
+  }
   // n writes of values of value_size bytes, recorded in model_.
   void Fill(int n, size_t value_size, uint64_t seed = 1) {
     Random rnd(seed);
@@ -195,6 +207,11 @@ TEST_F(DisklessTest, OptionsAreChecked) {
   for (const int bad : {-1, kMaxWalUploadIntervalMs + 1}) {
     options = options_;
     options.wal_upload_interval_ms = bad;
+    EXPECT_INVALID_ARGUMENT(OpenDiskless(options, &db)) << bad;
+  }
+  for (const int bad : {-1, kMaxObjectGcDelayMs + 1}) {
+    options = options_;
+    options.object_gc_delay_ms = bad;
     EXPECT_INVALID_ARGUMENT(OpenDiskless(options, &db)) << bad;
   }
   options = options_;
@@ -286,6 +303,212 @@ TEST_F(DisklessTest, ObsoleteObjectsAreDeletedButFencesStay) {
   EXPECT_EQ(TableObjects(store_.get()).size(), LiveTables(db_.get()));
 }
 
+// ------------------------------------------------------------ Garbage
+
+// Waits up to ten seconds for what the garbage thread does.
+bool Eventually(const std::function<bool()>& done) {
+  for (int i = 0; i < 1000 && !done(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return done();
+}
+
+TEST_F(DisklessTest, GarbageWaitsForTheDelayAndEveryManifestRecordsIt) {
+  test::TurnOffAutomaticCompaction(&options_);
+  OneTablePerFlush();
+  options_.object_gc_delay_ms = kMaxObjectGcDelayMs;
+  Open();
+  Fill(200, 40);
+  ASSERT_OK(db_->FlushMemTable());
+  Fill(200, 40, 2);
+  const uint64_t before = WallClockMs();
+  ASSERT_OK(db_->CompactAll());
+  const uint64_t after = WallClockMs();
+  const std::set<uint64_t> tables = TableObjects(store_.get());
+  EXPECT_EQ(tables.size(), LiveTables(db_.get()) + 2);  // the two inputs
+  const auto manifests = LogObjects(store_.get(), ManifestObjectDir(kPrefix));
+  EXPECT_GE(manifests.size(), 4u);  // claim, replay, flushes, compaction
+
+  // The newest manifest names all of it, each with the time it became
+  // garbage.
+  const VersionEdit state = NewestManifest(store_.get());
+  std::set<uint64_t> live;
+  for (const auto& [level, meta] : state.new_files) {
+    live.insert(meta.number.value);
+  }
+  std::set<uint64_t> garbage_tables;
+  std::set<uint64_t> garbage_manifests;
+  std::vector<GarbageEntry> wal_ranges;
+  for (const GarbageEntry& entry : state.garbage) {
+    EXPECT_LE(entry.since_ms, after);
+    switch (entry.kind) {
+      case GarbageKind::kTable:
+        garbage_tables.insert(entry.first);
+        EXPECT_GE(entry.since_ms, before);  // dropped by the compaction
+        break;
+      case GarbageKind::kManifest:
+        garbage_manifests.insert(entry.first);
+        break;
+      case GarbageKind::kWal:
+        wal_ranges.push_back(entry);
+        EXPECT_LT(entry.last, *state.wal_start);
+        break;
+    }
+  }
+  for (const uint64_t table : tables) {
+    EXPECT_EQ(live.count(table) + garbage_tables.count(table), 1u) << table;
+  }
+  EXPECT_EQ(garbage_manifests,
+            std::set<uint64_t>(manifests.begin(), manifests.end() - 1));
+  for (const uint64_t id : LogObjects(store_.get(), WalObjectDir(kPrefix))) {
+    if (id < *state.wal_start && !IsFence(store_.get(), id)) {
+      EXPECT_TRUE(std::any_of(
+          wal_ranges.begin(), wal_ranges.end(),
+          [id](const auto& e) { return e.first <= id && id <= e.last; }))
+          << "WAL object " << id;
+    }
+  }
+
+  ASSERT_OK(db_->Close());  // none is due: Close deletes nothing
+  EXPECT_EQ(TableObjects(store_.get()), tables);
+  options_.object_gc_delay_ms = 0;
+  Open();  // a later writer deletes what is due
+  EXPECT_EQ(TableObjects(store_.get()).size(), LiveTables(db_.get()));
+  EXPECT_EQ(LogObjects(store_.get(), ManifestObjectDir(kPrefix)).size(), 1u);
+  EXPECT_EQ(ScanAll(db_.get()), model_);
+}
+
+// The delay counts from the time that the manifest records, not from the
+// next Open.
+TEST_F(DisklessTest, LaterOpenDeletesGarbageWhoseDelayHasPassed) {
+  test::TurnOffAutomaticCompaction(&options_);
+  OneTablePerFlush();
+  options_.object_gc_delay_ms = 1000;
+  Open();
+  Fill(200, 40);
+  ASSERT_OK(db_->FlushMemTable());
+  Overlap();
+  ASSERT_OK(db_->CompactAll());  // the two tables of the flushes are garbage
+  ASSERT_OK(db_->Close());       // before it is due
+  ASSERT_EQ(TableObjects(store_.get()).size(), 3u);
+
+  uint64_t due = 0;
+  for (const GarbageEntry& entry : NewestManifest(store_.get()).garbage) {
+    due = std::max(due, entry.since_ms + 1000);
+  }
+  while (WallClockMs() <= due) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  Open();
+  EXPECT_EQ(TableObjects(store_.get()).size(), 1u);
+  // The last of the first session, which this Open made garbage, and the
+  // two of this Open.
+  EXPECT_EQ(LogObjects(store_.get(), ManifestObjectDir(kPrefix)).size(), 3u);
+  EXPECT_EQ(ScanAll(db_.get()), model_);
+}
+
+TEST_F(DisklessTest, TableThatAReadUsesIsKeptUntilTheReadEnds) {
+  test::TurnOffAutomaticCompaction(&options_);
+  OneTablePerFlush();
+  Open();
+  Fill(200, 40);
+  ASSERT_OK(db_->FlushMemTable());
+  const std::set<uint64_t> flushed = TableObjects(store_.get());
+  ASSERT_EQ(flushed.size(), 1u);
+  const uint64_t table = *flushed.begin();
+  Overlap();
+  auto it = db_->NewIterator();  // pins the table of the flush
+  ASSERT_OK(db_->CompactAll());  // which a new one replaces
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_EQ(TableObjects(store_.get()).count(table), 1u);
+  KVMap seen;
+  for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    seen[std::string(it->key())] = std::string(it->value());
+  }
+  ASSERT_OK(it->status());
+  EXPECT_EQ(seen, model_);
+  it.reset();
+  EXPECT_TRUE(
+      Eventually([&] { return TableObjects(store_.get()).count(table) == 0; }));
+  EXPECT_EQ(TableObjects(store_.get()).size(), LiveTables(db_.get()));
+}
+
+// After a manifest whose check for a newer writer failed, its garbage waits:
+// had another writer taken the database over, that one could use it. A
+// later check that passes vouches for every manifest before it.
+TEST_F(DisklessTest, GarbageOfAManifestNotCheckedYetWaitsForACheck) {
+  test::TurnOffAutomaticCompaction(&options_);
+  OneTablePerFlush();
+  Open();
+  Fill(200, 40);
+  ASSERT_OK(db_->FlushMemTable());
+  const uint64_t table = *TableObjects(store_.get()).begin();
+  Overlap();
+  faults_.SetFailing(ObjectOp::kList, true);
+  ASSERT_OK(db_->CompactAll());  // its check fails, the compaction does not
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_EQ(TableObjects(store_.get()).count(table), 1u);
+  faults_.SetFailing(ObjectOp::kList, false);
+  ASSERT_OK(db_->Put("a", "1"));
+  ASSERT_OK(db_->FlushMemTable());  // its check passes
+  EXPECT_TRUE(
+      Eventually([&] { return TableObjects(store_.get()).count(table) == 0; }));
+}
+
+TEST_F(DisklessTest, FailedDeletionIsTriedAgain) {
+  test::TurnOffAutomaticCompaction(&options_);
+  OneTablePerFlush();
+  Open();
+  Fill(200, 40);
+  ASSERT_OK(db_->FlushMemTable());
+  const uint64_t table = *TableObjects(store_.get()).begin();
+  Overlap();
+  faults_.SetFailing(ObjectOp::kDelete, true);
+  ASSERT_OK(db_->CompactAll());
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_EQ(TableObjects(store_.get()).count(table), 1u);
+  faults_.SetFailing(ObjectOp::kDelete, false);
+  EXPECT_TRUE(
+      Eventually([&] { return TableObjects(store_.get()).count(table) == 0; }));
+  EXPECT_EQ(ScanAll(db_.get()), model_);
+}
+
+// A list of garbage that names what the state uses (damaged, or written by
+// a faulty writer) deletes none of it.
+TEST_F(DisklessTest, GarbageThatNamesWhatTheStateUsesIsNeverDeleted) {
+  test::TurnOffAutomaticCompaction(&options_);
+  OneTablePerFlush();
+  Open();
+  Fill(200, 40);
+  ASSERT_OK(db_->FlushMemTable());
+  ASSERT_OK(db_->Close());
+  db_.reset();
+
+  const auto manifests = LogObjects(store_.get(), ManifestObjectDir(kPrefix));
+  VersionEdit state = NewestManifest(store_.get());
+  ASSERT_EQ(state.new_files.size(), 1u);
+  const uint64_t table = state.new_files[0].second.number.value;
+  const uint64_t claim = manifests.back() + 2;  // the one Open will write
+  state.garbage.push_back(GarbageEntry{GarbageKind::kTable, table, table, 0});
+  state.garbage.push_back(
+      GarbageEntry{GarbageKind::kManifest, claim, claim, 0});
+  state.garbage.push_back(GarbageEntry{GarbageKind::kWal, *state.wal_start,
+                                       *state.wal_start + 1000, 0});
+  ASSERT_OK(CreateObject(*store_,
+                         ManifestObjectKey(kPrefix, manifests.back() + 1),
+                         EncodeManifestObject(state), nullptr));
+
+  Open();
+  EXPECT_EQ(TableObjects(store_.get()).count(table), 1u);
+  EXPECT_EQ(ScanAll(db_.get()), model_);
+  ASSERT_OK(db_->Put("new", "1"));
+  model_["new"] = "1";
+  ASSERT_OK(db_->Sync());
+  Reopen();  // replays the WAL object of the write
+  EXPECT_EQ(ScanAll(db_.get()), model_);
+  ASSERT_OK(db_->CheckInvariants());
+}
+
 // ------------------------------------------------------------ The WAL
 
 TEST_F(DisklessTest, CrashLosesOnlyTheWritesNotUploaded) {
@@ -313,6 +536,7 @@ TEST_F(DisklessTest, CrashLosesOnlyTheWritesNotUploaded) {
   ASSERT_OK(db->Close());
   ASSERT_OK(OpenDiskless(options, &db));
   EXPECT_EQ(GetString(db.get(), "c"), "3");
+  db.reset();  // before the store it uses
 }
 
 TEST_F(DisklessTest, GroupIsUploadedOnceTheIntervalHasPassed) {
