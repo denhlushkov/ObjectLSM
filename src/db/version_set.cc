@@ -870,4 +870,22 @@ void VersionSet::ConfirmGarbage() {
   unconfirmed_garbage_.clear();
 }
 
+void VersionSet::RenewTableGarbage(const std::set<uint64_t>& tables,
+                                   uint64_t now_ms) {
+  for (auto* list : {&garbage_, &unconfirmed_garbage_}) {
+    for (GarbageEntry& entry : *list) {
+      if (entry.kind == GarbageKind::kTable && tables.count(entry.first) > 0) {
+        entry.since_ms = std::max(entry.since_ms, now_ms);
+      }
+    }
+  }
+}
+
+VersionEdit VersionSet::CheckpointState() const {
+  VersionEdit state = Snapshot(*current_, log_number_, wal_start_);
+  state.garbage.clear();
+  state.last_sequence = wal_start_sequence_;
+  return state;
+}
+
 }  // namespace lsm

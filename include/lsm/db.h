@@ -128,9 +128,35 @@ class StorageEngine {
   // the WAL objects after the ones it has. A read that starts after Refresh
   // returned sees every write that the writer had uploaded when Refresh
   // started. Errors of the object store, and Corruption for a damaged or
-  // missing object; the replica keeps what it read before. NotSupported on
-  // a writer.
+  // missing object; the replica keeps what it read before. A replica of a
+  // checkpoint has nothing to catch up: OK. NotSupported on a writer.
   virtual Status Refresh() = 0;
+
+  // --- Checkpoints of a diskless database (docs/OBJECT_STORE.md 8.3) ------
+  // Flushes the MemTable, then records the state as checkpoint `name`: the
+  // object <object_prefix>checkpoint/<name>, whose tables hold every write
+  // that returned before the call. The writer keeps those tables while the
+  // checkpoint exists, also once compactions replaced them: a replica can
+  // open the checkpoint (Options::checkpoint).
+  //  * InvalidArgument: a name that is not 1 to 128 letters, digits, '.',
+  //    '_' and '-', the first a letter or a digit;
+  //  * AlreadyExists: the name is taken;
+  //  * NotSupported: a replica, or a database with a directory;
+  //  * Fenced: another writer has taken the database over;
+  //  * errors of the store. The checkpoint may exist then; the writer keeps
+  //    its tables until the next Open all the same.
+  virtual Status CreateCheckpoint(const std::string& name) = 0;
+  // Deletes checkpoint `name`; OK if it does not exist. Through the writer,
+  // the tables that only the checkpoint used become garbage at once, and
+  // are deleted object_gc_delay_ms later: a replica that reads the
+  // checkpoint has that long. Through a replica, the writer learns of it
+  // when it lists the checkpoints again: at Open, and while it knows of a
+  // checkpoint, every object_gc_delay_ms (at least a second, at most a
+  // minute). NotSupported on a database with a directory.
+  virtual Status DeleteCheckpoint(const std::string& name) = 0;
+  // The names of the checkpoints, in byte order. NotSupported on a database
+  // with a directory.
+  virtual Status ListCheckpoints(std::vector<std::string>* names) = 0;
 
   // --- Maintenance and test hooks (extensions over the design doc) --------
   // Flushes the MemTable into a Level-0 table and waits for it.

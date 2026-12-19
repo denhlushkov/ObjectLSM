@@ -168,6 +168,11 @@ struct Options {
   // than the longest read of the replica, or a read may find a table gone.
   // [0, kMaxReplicaRefreshMs]
   int replica_refresh_ms = 1000;
+  // Of a replica: opens this checkpoint (StorageEngine::CreateCheckpoint)
+  // instead of the newest state: a state that never changes, whose tables
+  // the writer keeps; Refresh does nothing. Empty: the newest state. Needs
+  // read_only; InvalidArgument if the checkpoint does not exist.
+  std::string checkpoint;
 };
 
 }  // namespace lsm

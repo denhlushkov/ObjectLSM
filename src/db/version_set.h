@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -161,8 +162,8 @@ class VersionSet {
   Status TakeOver(bool create_if_missing, bool error_if_exists);
 
   // Of a read-only replica of a diskless database: makes snapshot (a
-  // manifest) the current state. Writes nothing and claims nothing; keeps
-  // open the tables that it shares with the current state.
+  // manifest, or a checkpoint) the current state. Writes nothing and claims
+  // nothing; keeps open the tables that it shares with the current state.
   // Corruption for a state that does not hold together or names a missing
   // or damaged table, InvalidArgument for another comparator; nothing
   // changes then.
@@ -223,6 +224,15 @@ class VersionSet {
   // that this writer wrote: every manifest that it wrote is part of the
   // database's history.
   void ConfirmGarbage();
+  // The garbage entries of these tables start their delay again at now_ms,
+  // confirmed or not: a checkpoint kept them, and a replica may read them
+  // until the delay passes.
+  void RenewTableGarbage(const std::set<uint64_t>& tables, uint64_t now_ms);
+
+  // The state of a checkpoint (db/checkpoint.h): the current one, without
+  // garbage, whose last sequence is the last write below the WAL start, so
+  // that its tables hold every write up to it.
+  VersionEdit CheckpointState() const;
 
  private:
   // What the records of a manifest add up to.

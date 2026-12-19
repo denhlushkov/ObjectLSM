@@ -111,6 +111,8 @@ add_library(lsm STATIC
   src/db/db_iter.cc
   src/db/db_impl.cc
   src/db/db_replica.cc
+  src/db/db_checkpoint.cc
+  src/db/checkpoint.cc
   src/db/write_batch.cc
   src/db/table_store.cc
   src/compaction/merging_iterator.cc

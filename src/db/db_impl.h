@@ -33,8 +33,9 @@
 // Garbage (VersionSet::garbage): what no state needs any more is deleted by
 // the garbage thread, object_gc_delay_ms after it became garbage, outside
 // the mutex. A table that a read of this process still uses waits for it
-// (held_tables_), and WAL objects wait for the uploads below them; a fenced
-// writer deletes nothing.
+// (held_tables_), and one that a checkpoint names waits for the checkpoint's
+// deletion (checkpoints_); WAL objects wait for the uploads below them; a
+// fenced writer deletes nothing.
 #pragma once
 
 #include <atomic>
@@ -64,6 +65,10 @@ namespace lsm {
 // Checks the options alone (InvalidArgument names the first bad one).
 Status ValidateOptions(const Options& options);
 
+// How often a diskless writer that keeps tables for checkpoints lists them,
+// to find the ones deleted elsewhere: object_gc_delay_ms, from 1 to 60 s.
+std::chrono::milliseconds CheckpointRelistInterval(const Options& options);
+
 class DBImpl final : public StorageEngine {
  public:
   DBImpl(const Options& options, std::string dbname);
@@ -82,6 +87,9 @@ class DBImpl final : public StorageEngine {
   Status Sync() override;
   Status Close() override;
   Status Refresh() override;
+  Status CreateCheckpoint(const std::string& name) override;
+  Status DeleteCheckpoint(const std::string& name) override;
+  Status ListCheckpoints(std::vector<std::string>* names) override;
   Status FlushMemTable() override;
   Status CompactAll() override;
   EngineStats GetStats() override;
@@ -202,6 +210,36 @@ class DBImpl final : public StorageEngine {
                      const GarbageEntry& entry);
   void GarbageThread();
 
+  // --- Checkpoints (db_checkpoint.cc) ---------------------------------------
+  // What a writer knows of a checkpoint: the tables that it keeps for it.
+  struct KnownCheckpoint {
+    std::vector<FileNumber> tables;
+    // Its object names exactly these tables. Otherwise attempts to create
+    // it failed without a clear answer, and the tables of each one stay.
+    bool confirmed = false;
+  };
+  // REQUIRES: mutex_ held; released while it reads. Brings checkpoints_ in
+  // line with the checkpoint objects: keeps the tables of the ones that it
+  // did not know (a writer before this one made them, or somebody copied
+  // one), then lets the ones that are gone go (deleted through a replica).
+  // On error nothing changes.
+  Status LoadCheckpoints(std::unique_lock<std::mutex>& lock);
+  // REQUIRES: mutex_ held. Makes checkpoint what this writer knows of
+  // checkpoint `name`; nullopt: it is gone. A table that no checkpoint keeps
+  // any more waits object_gc_delay_ms again from now on, if it is garbage.
+  void SetCheckpoint(const std::string& name,
+                     std::optional<KnownCheckpoint> checkpoint);
+  // REQUIRES: mutex_ held. A checkpoint keeps the table.
+  bool TableProtected(uint64_t number) const {
+    return protected_tables_.count(FileNumber(number)) > 0;
+  }
+  // Open of a replica of a checkpoint (Options::checkpoint).
+  Status OpenCheckpoint();
+  // REQUIRES: mutex_ held; released while it lists. Of the garbage thread:
+  // once in a while, LoadCheckpoints, to let go of the checkpoints that
+  // were deleted elsewhere: through a replica.
+  void RelistCheckpoints(std::unique_lock<std::mutex>& lock);
+
   // --- A read-only replica (db_replica.cc) ----------------------------------
   // Open of a replica: catches up for the first time.
   Status RecoverReplica();
@@ -307,6 +345,16 @@ class DBImpl final : public StorageEngine {
   bool gc_stop_ = false;
   std::condition_variable gc_cv_;  // new garbage, or Close
   std::thread gc_thread_;
+
+  // --- Diskless: checkpoints ------------------------------------------------
+  // Serializes CreateCheckpoint and DeleteCheckpoint; taken before mutex_.
+  std::mutex checkpoint_mutex_;
+  // Under mutex_: the checkpoints that this writer knows of, and how many of
+  // them keep each table.
+  std::map<std::string, KnownCheckpoint> checkpoints_;
+  std::map<FileNumber, int> protected_tables_;
+  // Of the garbage thread: when it listed the checkpoints last.
+  std::chrono::steady_clock::time_point checkpoints_listed_;
 
   // --- A read-only replica (under mutex_) -----------------------------------
   const bool read_only_;

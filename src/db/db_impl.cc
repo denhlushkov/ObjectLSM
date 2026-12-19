@@ -7,6 +7,7 @@
 #include "compaction/compaction.h"
 #include "compaction/merging_iterator.h"
 #include "db/builder.h"
+#include "db/checkpoint.h"
 #include "db/db_iter.h"
 #include "db/filename.h"
 #include "db/level_iterator.h"
@@ -113,6 +114,12 @@ Status ValidateOptions(const Options& o) {
   if (o.read_only && o.error_if_exists) {
     return Status::InvalidArgument(
         "read_only opens a database that exists: error_if_exists is off");
+  }
+  if (!o.checkpoint.empty()) {
+    if (!o.read_only) {
+      return Status::InvalidArgument("checkpoint needs read_only");
+    }
+    return CheckCheckpointName(o.checkpoint);
   }
   return Status::OK();
 }
@@ -388,6 +395,13 @@ Status DBImpl::RecoverDiskless(std::unique_lock<std::mutex>& lock) {
     versions_->ConfirmGarbage();
     CollectLeftoverTables(names);
   }  // unknown: the leftovers stay, and the garbage of the manifest waits
+  // The tables of the checkpoints stay, before anything is deleted. A
+  // writer before this one that makes a checkpoint after this listing finds
+  // this one's manifest, and deletes the checkpoint.
+  s = LoadCheckpoints(lock);
+  if (!s.ok()) {
+    return s;
+  }
   // What is due already, before Open returns; the garbage thread takes the
   // rest.
   CollectGarbage(lock);
@@ -464,10 +478,21 @@ uint64_t DueMs(const GarbageEntry& entry, uint64_t delay_ms) {
 
 void DBImpl::GarbageThread() {
   std::unique_lock<std::mutex> lock(mutex_);
+  checkpoints_listed_ = std::chrono::steady_clock::now();
   while (!gc_stop_) {
-    const auto sleep = CollectGarbage(lock);
+    RelistCheckpoints(lock);
+    auto sleep = CollectGarbage(lock);
     if (gc_stop_) {
       break;
+    }
+    if (!checkpoints_.empty()) {
+      // Until the next listing.
+      const auto next = std::max(
+          std::chrono::milliseconds(0),
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              checkpoints_listed_ + CheckpointRelistInterval(options_) -
+              std::chrono::steady_clock::now()));
+      sleep = sleep ? std::min(*sleep, next) : next;
     }
     if (sleep) {
       gc_cv_.wait_for(lock, *sleep);
@@ -508,6 +533,9 @@ std::optional<std::chrono::milliseconds> DBImpl::CollectGarbage(
   std::optional<std::chrono::milliseconds> sleep;
   const uint64_t later = WallClockMs();
   for (const GarbageEntry& entry : versions_->garbage()) {
+    if (entry.kind == GarbageKind::kTable && TableProtected(entry.first)) {
+      continue;  // waits for the deletion of a checkpoint, which wakes it
+    }
     const uint64_t due_ms = DueMs(entry, delay);
     std::chrono::milliseconds wait = kGarbageUsedRecheck;
     if (due_ms > later) {
@@ -547,6 +575,9 @@ bool DBImpl::GarbageEntryValid(const GarbageEntry& entry) const {
 bool DBImpl::GarbageEntryUsed(const GarbageEntry& entry) {
   switch (entry.kind) {
     case GarbageKind::kTable: {
+      if (TableProtected(entry.first)) {
+        return true;
+      }
       const auto it = held_tables_.find(FileNumber(entry.first));
       if (it == held_tables_.end()) {
         return false;

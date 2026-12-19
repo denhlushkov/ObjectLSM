@@ -98,6 +98,9 @@ Status ApplyObject(const std::string& data, const std::string& name,
 }  // namespace
 
 Status DBImpl::RecoverReplica() {
+  if (!options_.checkpoint.empty()) {
+    return OpenCheckpoint();  // a state that never changes: no thread
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   Status s = CatchUp();
   if (!s.ok()) {
@@ -116,6 +119,9 @@ Status DBImpl::Refresh() {
   std::lock_guard<std::mutex> lock(mutex_);
   if (closed_.load(std::memory_order_relaxed)) {
     return Status::InvalidArgument("engine is closed");
+  }
+  if (!options_.checkpoint.empty()) {
+    return Status::OK();
   }
   return CatchUp();
 }
