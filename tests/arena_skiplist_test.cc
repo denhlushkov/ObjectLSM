@@ -290,7 +290,7 @@ TEST(SkipListTest, ConcurrentReadersWithSingleWriter) {
   for (int r = 0; r < kReaders; ++r) {
     readers.emplace_back([&] {
       start.arrive_and_wait();
-      while (!done.load(std::memory_order_acquire)) {
+      do {  // once at least: under load, the writer may be done by now
         IntSkipList::Iterator iter(&list);
         Key prev = 0;
         bool first = true;
@@ -302,7 +302,7 @@ TEST(SkipListTest, ConcurrentReadersWithSingleWriter) {
           first = false;
         }
         scans.fetch_add(1);
-      }
+      } while (!done.load(std::memory_order_acquire));
     });
   }
 

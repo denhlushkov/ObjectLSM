@@ -501,6 +501,12 @@ class PowerCutEnv final : public Env {
     crash_point_ = n;
     crash_image_.reset();
   }
+  // Called when the crash image is taken, in the thread of the call that
+  // takes it, e.g. to copy an object store at the same moment. Set before
+  // use.
+  void SetCrashHook(std::function<void()> hook) {
+    crash_hook_ = std::move(hook);
+  }
   std::optional<Image> crash_image() const {
     std::lock_guard<std::mutex> l(mu_);
     return crash_image_;
@@ -612,6 +618,9 @@ class PowerCutEnv final : public Env {
     ++ops_;
     if (ops_ == crash_point_) {
       crash_image_ = DurableImageLocked();
+      if (crash_hook_) {
+        crash_hook_();
+      }
     }
   }
   Image DurableImageLocked() {
@@ -671,6 +680,7 @@ class PowerCutEnv final : public Env {
   uint64_t next_inode_ = 1;
   uint64_t ops_ = 0;
   uint64_t crash_point_ = 0;
+  std::function<void()> crash_hook_;
   std::optional<Image> crash_image_;
 };
 

@@ -78,8 +78,11 @@ inline UnpackedTag UnpackTag(uint64_t tag) {
 struct EntryLimits {
   size_t max_key_size;
   size_t max_value_size;
+  // Of the encoded writes of a WAL batch record; 0 allows no batch record.
+  size_t max_batch_size;
 };
-inline constexpr EntryLimits kDefaultEntryLimits{kMaxKeySize, kMaxValueSize};
+inline constexpr EntryLimits kDefaultEntryLimits{kMaxKeySize, kMaxValueSize,
+                                                 kMaxBatchSize};
 
 // Outcome of a point lookup in one source (MemTable or table): DBImpl::Get
 // stops at kFound and kDeleted and goes on to older data otherwise.

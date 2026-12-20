@@ -13,6 +13,9 @@
 
 namespace lsm {
 
+// Readahead of the engine's tables in an object store.
+inline constexpr size_t kObjectReadahead = size_t{1} << 20;  // 1 MiB
+
 struct TableOptions {
   TableOptions(const Comparator* key_comparator, bool filter_over_user_keys)
       : comparator(key_comparator), filter_on_user_key(filter_over_user_keys) {}
@@ -30,6 +33,11 @@ struct TableOptions {
   int bloom_bits_per_key = 10;
   // Verify the CRC of data blocks (meta blocks are always verified).
   bool verify_checksums = true;
+  // Iterators read the data blocks that follow one another in reads of up to
+  // this many bytes (sstable/buffered_file.h); 0: one read per block. Worth
+  // it where every read has a high fixed cost, as a request to an object
+  // store has.
+  size_t readahead_size = 0;
   // Test builds: compare every block cache hit with a fresh read of the
   // block from the file and report Corruption on a difference.
   bool paranoid_cache_checks = false;
@@ -42,6 +50,9 @@ struct TableOptions {
     t.block_restart_interval = options.block_restart_interval;
     t.bloom_bits_per_key = options.bloom_bits_per_key;
     t.verify_checksums = options.verify_checksums;
+    // The OS reads ahead in local files; in an object store a read is a
+    // request, which costs about as much for 1 MiB as for 4 KiB.
+    t.readahead_size = options.object_store != nullptr ? kObjectReadahead : 0;
     return t;
   }
 };

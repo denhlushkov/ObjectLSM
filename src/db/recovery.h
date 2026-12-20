@@ -18,6 +18,7 @@
 #include "db/version_set.h"
 #include "format/dbformat.h"
 #include "lsm/env.h"
+#include "lsm/object_store.h"
 #include "lsm/options.h"
 #include "lsm/status.h"
 
@@ -64,5 +65,34 @@ Status ReplayLogs(Env& env, const std::string& dbname, const Options& options,
                   SequenceNumber last_sequence,
                   const std::function<FileNumber()>& new_file_number,
                   ReplayResult* result);
+
+// What ReplayWalObjects found besides the writes.
+struct WalObjectsReplayed {
+  // This writer's fence: the WAL object after the last one replayed.
+  uint64_t fence = 0;
+  // The replayed objects that hold writes; they are obsolete once the tables
+  // are recorded. Fences hold none.
+  std::vector<uint64_t> data_objects;
+};
+
+// The same for a database in an object store (db/object_log.h): replays the
+// WAL objects of prefix from wal_start on, then fences them. The objects
+// must be numbered wal_start, wal_start + 1, ... without a gap, and their
+// epochs must not decrease. The fence is an object without writes, written
+// by `writer` in kIfAbsent mode after the last one: a writer that took the
+// database over earlier fails to write that number, and learns that it is
+// fenced. If such a writer wrote the number first, its object is replayed
+// too, and the fence goes after it. Returns
+//  * Corruption: a missing or damaged object, or epochs that decrease;
+//  * Fenced: an object of a later epoch than writer's: another writer has
+//    taken the database over since.
+// On failure the tables that were written are removed again.
+Status ReplayWalObjects(ObjectStore& store, const std::string& prefix,
+                        uint64_t wal_start, const WriterTag& writer, Env& env,
+                        const std::string& dbname, const Options& options,
+                        const InternalKeyComparator& icmp,
+                        SequenceNumber last_sequence,
+                        const std::function<FileNumber()>& new_file_number,
+                        ReplayResult* result, WalObjectsReplayed* replayed);
 
 }  // namespace lsm

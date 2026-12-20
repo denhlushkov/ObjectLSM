@@ -1,6 +1,9 @@
 #include "compaction/compaction.h"
 
+#include <algorithm>
 #include <cassert>
+#include <string_view>
+#include <utility>
 
 #include "compaction/merging_iterator.h"
 #include "db/filename.h"
@@ -18,10 +21,21 @@ std::optional<CompactionInputs> PickCompaction(const Version& version,
   }
   CompactionInputs inputs;
   inputs.level0 = l0;
-  // User key range covered by Level 0.
-  std::string_view smallest = l0.front()->smallest_user_key();
-  std::string_view largest = l0.front()->largest_user_key();
-  for (const auto& f : l0) {
+  inputs.level1 = OverlappingLevel1(version, ucmp, l0);
+  return inputs;
+}
+
+namespace {
+
+using TablePtr = std::shared_ptr<TableFile>;
+
+// The user key range [smallest, largest] that tables cover; tables is not
+// empty.
+std::pair<std::string_view, std::string_view> RangeOf(
+    const std::vector<TablePtr>& tables, const Comparator* ucmp) {
+  std::string_view smallest = tables.front()->smallest_user_key();
+  std::string_view largest = tables.front()->largest_user_key();
+  for (const auto& f : tables) {
     if (ucmp->Compare(f->smallest_user_key(), smallest) < 0) {
       smallest = f->smallest_user_key();
     }
@@ -29,14 +43,75 @@ std::optional<CompactionInputs> PickCompaction(const Version& version,
       largest = f->largest_user_key();
     }
   }
+  return {smallest, largest};
+}
+
+bool Disjoint(const TableFile& f, std::string_view smallest,
+              std::string_view largest, const Comparator* ucmp) {
+  return ucmp->Compare(f.largest_user_key(), smallest) < 0 ||
+         ucmp->Compare(f.smallest_user_key(), largest) > 0;
+}
+
+}  // namespace
+
+std::vector<std::shared_ptr<TableFile>> OverlappingLevel1(
+    const Version& version, const Comparator* ucmp,
+    const std::vector<std::shared_ptr<TableFile>>& level0) {
+  std::vector<TablePtr> result;
+  if (level0.empty()) {
+    return result;
+  }
+  const auto [smallest, largest] = RangeOf(level0, ucmp);
   for (const auto& f : version.files[1]) {
-    const bool disjoint = ucmp->Compare(f->largest_user_key(), smallest) < 0 ||
-                          ucmp->Compare(f->smallest_user_key(), largest) > 0;
-    if (!disjoint) {
-      inputs.level1.push_back(f);
+    if (!Disjoint(*f, smallest, largest, ucmp)) {
+      result.push_back(f);
     }
   }
-  return inputs;
+  return result;
+}
+
+std::vector<std::shared_ptr<TableFile>> TakeTrivialMoves(
+    const Version& version, const Comparator* ucmp, CompactionInputs* inputs) {
+  // First the tables that no other Level-0 table and no Level-1 table
+  // overlaps.
+  std::vector<TablePtr> candidates;
+  std::vector<TablePtr> merged;
+  for (const auto& f : inputs->level0) {
+    bool alone = true;
+    for (const auto& other : inputs->level0) {
+      alone =
+          alone && (other == f || Disjoint(*f, other->smallest_user_key(),
+                                           other->largest_user_key(), ucmp));
+    }
+    for (const auto& other : version.files[1]) {
+      alone = alone && Disjoint(*f, other->smallest_user_key(),
+                                other->largest_user_key(), ucmp);
+    }
+    (alone ? candidates : merged).push_back(f);
+  }
+  // Of those, the ones outside the range of the merge, which its outputs
+  // may span: Level 1 stays disjoint. One that is inside joins the merge,
+  // which that does not widen, as it overlaps no Level-1 table.
+  std::vector<TablePtr> moved;
+  if (merged.empty()) {
+    moved = std::move(candidates);
+  } else {
+    std::vector<TablePtr> span = merged;
+    for (const auto& f : OverlappingLevel1(version, ucmp, merged)) {
+      span.push_back(f);
+    }
+    const auto [smallest, largest] = RangeOf(span, ucmp);
+    for (const auto& f : candidates) {
+      if (Disjoint(*f, smallest, largest, ucmp)) {
+        moved.push_back(f);
+      }
+    }
+  }
+  std::erase_if(inputs->level0, [&](const TablePtr& f) {
+    return std::find(moved.begin(), moved.end(), f) != moved.end();
+  });
+  inputs->level1 = OverlappingLevel1(version, ucmp, inputs->level0);
+  return moved;
 }
 
 namespace {

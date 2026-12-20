@@ -2,22 +2,23 @@
 // file system, and checks that recovery keeps every acknowledged write.
 //
 //   lsm_crashtest loop  [--dir=PATH] [--rounds=N] [--min-ms=A] [--max-ms=B]
-//                       [--seed=S] [--sync] [--keep]
-//   lsm_crashtest write --dir=PATH --start=N [--sync]
-//   lsm_crashtest check --dir=PATH [--acked=N]
+//                       [--seed=S] [--sync] [--objects | --diskless] [--keep]
+//   lsm_crashtest write --dir=PATH --start=N [--sync] [--objects | --diskless]
+//   lsm_crashtest check --dir=PATH [--acked=N] [--objects | --diskless]
 //
-// write: runs a deterministic workload from operation N on (puts and
-//   deletes over 2,000 keys, values that name their operation) with small
-//   MemTables, so flushes and compactions run all the time. It writes
-//   "start N" to PATH/acks.txt and, after each operation returns OK, the
-//   operation's number, handed to the OS (and with --sync, synced to disk);
-//   the database is PATH/db.
+// write: runs a deterministic workload from operation N on (puts, deletes
+//   and batches of them over 2,000 keys, values that name their operation)
+//   with small MemTables, so flushes and compactions run all the time. It
+//   writes "start N" to PATH/acks.txt and, after each operation returns OK,
+//   the operation's number, handed to the OS (and with --sync, synced to
+//   disk); the database is PATH/db.
 // loop: starts this program as a "write" child, kills it hard after a random
 //   delay (TerminateProcess on Windows, SIGKILL elsewhere), reopens the
 //   database and checks it, then starts the next round from the recovered
 //   state. A round passes when
 //     * the recovered keys and values equal the model after the acknowledged
-//       operations, or after one more (the operation that was in flight);
+//       operations, or after one more (the operation that was in flight; a
+//       batch recovered in part matches neither);
 //     * Get agrees with that model for every key, and CheckInvariants passes.
 //   Kills land anywhere: in Open and recovery, in a write, a flush, a
 //   compaction, a manifest update. The directory is removed after a
@@ -25,6 +26,11 @@
 // check: the same check for a directory left by --keep, by a failure, or by
 //   a writer that lost power; the count comes from PATH/acks.txt unless
 //   --acked is given.
+// --objects: the tables are objects of a local object store in PATH/objects
+//   (NewLocalObjectStore), so a kill can also land in an upload or a delete.
+// --diskless: all of the database is objects in PATH/objects, its WAL and
+//   its manifests too, and there is no PATH/db (an empty path). It implies
+//   --sync: a write returns once its WAL object exists.
 //
 // A killed process keeps everything it handed to the OS, so every
 // acknowledged write must survive, with or without --sync. Losing data the
@@ -62,6 +68,7 @@
 #endif
 
 #include "lsm/db.h"
+#include "lsm/object_store.h"
 
 namespace {
 
@@ -86,6 +93,8 @@ struct Config {
   int max_ms = 1000;
   uint64_t seed = 1;
   bool sync = false;
+  bool objects = false;
+  bool diskless = false;
   bool keep = false;
 };
 
@@ -94,6 +103,9 @@ std::string DbPath(const std::string& dir) {
 }
 std::string AckPath(const std::string& dir) {
   return (fs::path(dir) / "acks.txt").generic_string();
+}
+std::string ObjectsPath(const std::string& dir) {
+  return (fs::path(dir) / "objects").generic_string();
 }
 
 lsm::Options EngineOptions(bool sync) {
@@ -106,6 +118,29 @@ lsm::Options EngineOptions(bool sync) {
   o.target_file_size = 128 * 1024;
   o.sync_wal = sync;
   return o;
+}
+
+// Opens PATH/db; with --objects its tables are in PATH/objects, with
+// --diskless all of it. *store must outlive *db.
+lsm::Status OpenDb(const Config& cfg, bool sync,
+                   std::unique_ptr<lsm::ObjectStore>* store,
+                   std::unique_ptr<lsm::StorageEngine>* db) {
+  lsm::Options options = EngineOptions(sync);
+  if (cfg.objects || cfg.diskless) {
+    lsm::Status s = lsm::NewLocalObjectStore(ObjectsPath(cfg.dir), store);
+    if (!s.ok()) {
+      return s;
+    }
+    options.object_store = store->get();
+    options.object_prefix = "db/";
+  }
+  if (cfg.diskless) {
+    options.wal_upload_interval_ms = 0;  // a write waits for its upload
+    // Garbage outlives a run, and a later one deletes it.
+    options.object_gc_delay_ms = 1000;
+    return lsm::StorageEngine::Open("", options, db);
+  }
+  return lsm::StorageEngine::Open(DbPath(cfg.dir), options, db);
 }
 
 // ------------------------------------------------------------- workload
@@ -123,33 +158,58 @@ std::string KeyName(uint64_t k) {
   return buf;
 }
 
-struct Op {
+struct Write {
   bool del = false;
   std::string key;
   std::string value;
 };
 
-// Operation i of the workload: one delete in eight, otherwise a put whose
-// value names the operation, so an older version is never mistaken for it.
-Op OpAt(uint64_t i) {
+// Operation i of the workload: one in eight is a batch of 2 to 9 writes, the
+// others are one write. One write in eight is a delete, the others put a
+// value that names the operation and the place in it, so an older version is
+// never mistaken for it.
+std::vector<Write> OpAt(uint64_t i) {
   const uint64_t h = Mix(i);
-  Op op;
-  op.key = KeyName(h % kKeys);
-  op.del = (h >> 32) % 8 == 0;
-  if (!op.del) {
-    op.value = "v" + std::to_string(i) + ":";
-    op.value.append(20 + (h >> 40) % 300, static_cast<char>('a' + i % 26));
+  const uint64_t n = (h >> 56) % 8 == 0 ? 2 + (h >> 59) % 8 : 1;
+  std::vector<Write> op;
+  for (uint64_t j = 0; j < n; ++j) {
+    const uint64_t hj = Mix(h + j);
+    Write w;
+    w.key = KeyName(hj % kKeys);
+    w.del = (hj >> 32) % 8 == 0;
+    if (!w.del) {
+      w.value = "v" + std::to_string(i) + "." + std::to_string(j) + ":";
+      w.value.append(20 + (hj >> 40) % 300, static_cast<char>('a' + i % 26));
+    }
+    op.push_back(std::move(w));
   }
   return op;
 }
 
 void Apply(Model* model, uint64_t i) {
-  Op op = OpAt(i);
-  if (op.del) {
-    model->erase(op.key);
-  } else {
-    (*model)[op.key] = std::move(op.value);
+  for (Write& w : OpAt(i)) {
+    if (w.del) {
+      model->erase(w.key);
+    } else {
+      (*model)[w.key] = std::move(w.value);
+    }
   }
+}
+
+// Runs operation i: one write, or a batch.
+lsm::Status Execute(lsm::StorageEngine* db, uint64_t i) {
+  const std::vector<Write> op = OpAt(i);
+  if (op.size() == 1) {
+    return op[0].del ? db->Delete(op[0].key) : db->Put(op[0].key, op[0].value);
+  }
+  lsm::WriteBatch batch;
+  for (const Write& w : op) {
+    lsm::Status s = w.del ? batch.Delete(w.key) : batch.Put(w.key, w.value);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  return db->Write(batch);
 }
 
 // --------------------------------------------------------------- writer
@@ -175,9 +235,9 @@ void WriteAck(std::FILE* acks, const std::string& line, bool sync) {
 int RunWriter(const Config& cfg) {
   std::error_code ec;
   fs::create_directories(cfg.dir, ec);
+  std::unique_ptr<lsm::ObjectStore> store;
   std::unique_ptr<lsm::StorageEngine> db;
-  lsm::Status s =
-      lsm::StorageEngine::Open(DbPath(cfg.dir), EngineOptions(cfg.sync), &db);
+  lsm::Status s = OpenDb(cfg, cfg.sync, &store, &db);
   if (!s.ok()) {
     std::fprintf(stderr, "writer: open: %s\n", s.to_string().c_str());
     return 1;
@@ -189,8 +249,7 @@ int RunWriter(const Config& cfg) {
   }
   WriteAck(acks, "start " + std::to_string(cfg.start) + "\n", cfg.sync);
   for (uint64_t i = cfg.start; i < cfg.start + kWriterLimit; ++i) {
-    const Op op = OpAt(i);
-    s = op.del ? db->Delete(op.key) : db->Put(op.key, op.value);
+    s = Execute(db.get(), i);
     if (!s.ok()) {
       std::fprintf(stderr, "writer: operation %llu: %s\n", static_cast<ull>(i),
                    s.to_string().c_str());
@@ -287,9 +346,9 @@ bool CheckRecovery(const Config& cfg, uint64_t acked, Model* model,
   Model plus = *model;
   Apply(&plus, acked);
 
+  std::unique_ptr<lsm::ObjectStore> store;
   std::unique_ptr<lsm::StorageEngine> db;
-  lsm::Status s =
-      lsm::StorageEngine::Open(DbPath(cfg.dir), EngineOptions(false), &db);
+  lsm::Status s = OpenDb(cfg, false, &store, &db);
   if (!s.ok()) {
     std::fprintf(stderr, "check: open: %s\n", s.to_string().c_str());
     return false;
@@ -483,7 +542,7 @@ int RunLoop(Config cfg) {
             .generic_string();
   }
   std::error_code ec;
-  if (fs::exists(DbPath(cfg.dir), ec)) {
+  if (fs::exists(DbPath(cfg.dir), ec) || fs::exists(ObjectsPath(cfg.dir), ec)) {
     std::fprintf(stderr, "%s already holds a database; use a new --dir\n",
                  cfg.dir.c_str());
     return 2;
@@ -495,9 +554,13 @@ int RunLoop(Config cfg) {
     return 2;
   }
   std::printf(
-      "crash loop in %s: %llu rounds, kill after %d-%d ms, sync_wal %s\n",
+      "crash loop in %s: %llu rounds, kill after %d-%d ms, sync_wal %s, "
+      "%s\n",
       cfg.dir.c_str(), static_cast<ull>(cfg.rounds), cfg.min_ms, cfg.max_ms,
-      cfg.sync ? "on" : "off");
+      cfg.sync ? "on" : "off",
+      cfg.diskless  ? "everything in an object store"
+      : cfg.objects ? "tables in an object store"
+                    : "tables on the disk");
   std::fflush(stdout);
 
   std::mt19937_64 rnd(cfg.seed);
@@ -513,6 +576,12 @@ int RunLoop(Config cfg) {
                                      "--start=" + std::to_string(next)};
     if (cfg.sync) {
       args.push_back("--sync");
+    }
+    if (cfg.objects) {
+      args.push_back("--objects");
+    }
+    if (cfg.diskless) {
+      args.push_back("--diskless");
     }
     Child child;
     if (!child.Start(args)) {
@@ -573,14 +642,15 @@ int RunLoop(Config cfg) {
 // ----------------------------------------------------------------- main
 
 int Usage() {
-  std::fprintf(stderr,
-               "usage:\n"
-               "  %s loop  [--dir=PATH] [--rounds=N] [--min-ms=A] [--max-ms=B] "
-               "[--seed=S]"
-               " [--sync] [--keep]\n"
-               "  %s write --dir=PATH --start=N [--sync]\n"
-               "  %s check --dir=PATH [--acked=N]\n",
-               g_argv0, g_argv0, g_argv0);
+  std::fprintf(
+      stderr,
+      "usage:\n"
+      "  %s loop  [--dir=PATH] [--rounds=N] [--min-ms=A] [--max-ms=B] "
+      "[--seed=S]"
+      " [--sync] [--objects | --diskless] [--keep]\n"
+      "  %s write --dir=PATH --start=N [--sync] [--objects | --diskless]\n"
+      "  %s check --dir=PATH [--acked=N] [--objects | --diskless]\n",
+      g_argv0, g_argv0, g_argv0);
   return 2;
 }
 
@@ -601,6 +671,11 @@ bool ParseFlag(std::string_view arg, Config* cfg) {
   std::string v;
   uint64_t n = 0;
   if (arg == "--sync") {
+    cfg->sync = true;
+  } else if (arg == "--objects") {
+    cfg->objects = true;
+  } else if (arg == "--diskless") {
+    cfg->diskless = true;
     cfg->sync = true;
   } else if (arg == "--keep") {
     cfg->keep = true;

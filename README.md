@@ -1,12 +1,21 @@
 # lsm-hdv
 
 An embedded LSM-tree key-value storage engine written in C++20, with no
-runtime dependencies.
+runtime dependencies (libcurl is optional, for the S3 store).
 
 The design document, in Ukrainian, is [docs/DESIGN.md](docs/DESIGN.md).
 Section 9 of it records what is implemented, the decisions and format
 details fixed during implementation, the mapping of tests to the
 verification catalogue, and the results of the quality gates.
+
+The engine is moving its storage to object stores such as Amazon S3: see
+[docs/OBJECT_STORE.md](docs/OBJECT_STORE.md) for the design and the roadmap.
+Its six phases are implemented: the object store interface, atomic write
+batches, tables kept in an object store, a database that lives only in an
+object store, with a single writer that fences the one before, the store on
+Amazon S3 and S3-compatible services, and then read-only replicas,
+checkpoints, clones, delayed garbage collection, cheaper compactions and a
+disk cache.
 
 ## Status
 
@@ -16,14 +25,15 @@ All milestones **M0–M5** of the design are implemented:
 |---|---|
 | `src/util/` | Status, varint/fixed coding, CRC32 (IEEE 802.3), MurmurHash3, arena, a `shared_ptr` with lock-free loads (hazard pointers) |
 | `src/env/` | File system abstraction with a documented contract: real files (`Env::Default()`) and in-memory (`NewMemEnv()`) |
+| `src/objstore/` | Object store abstraction ([include/lsm/object_store.h](include/lsm/object_store.h)) with atomic and conditional writes: in memory (`NewMemObjectStore()`), in a local directory (`NewLocalObjectStore()`) and in an S3 bucket (`NewS3ObjectStore()`, [include/lsm/s3_object_store.h](include/lsm/s3_object_store.h)): Signature V4, multipart uploads, retries; HTTP through [include/lsm/http.h](include/lsm/http.h), with a libcurl client; a disk cache in front of any of them (`NewCachedObjectStore()`, [include/lsm/cached_object_store.h](include/lsm/cached_object_store.h)) |
 | `src/format/` | Internal keys (user key, sequence number, type) and their order |
 | `src/memtable/` | Concurrent SkipList (p = 1/4, max height 16, bidirectional iterators); MemTable with tombstones and a flush threshold |
-| `src/wal/` | Write-ahead log writer and reader: versioned file header, header and record CRCs, torn-tail detection |
+| `src/wal/` | Write-ahead log writer and reader: versioned file header, header and record CRCs, torn-tail detection, batch records |
 | `src/filter/` | Bloom filter: 10 bits/key and 7 probes using Kirsch–Mitzenmacher double hashing |
 | `src/cache/` | Sharded LRU block cache (hash table + intrusive doubly linked list); cache of open table files (`max_open_files`) |
-| `src/sstable/` | Prefix-compressed data blocks with restart points; index, filter and a versioned footer; table builder and reader |
-| `src/compaction/` | K-way merging iterator, compaction iterator, Level 0 → Level 1 compaction |
-| `src/db/` | File names, flush, MANIFEST/CURRENT (`VersionSet`), WAL replay (`recovery`), the `StorageEngine` (`DBImpl`) with one background thread, snapshot iterators |
+| `src/sstable/` | Prefix-compressed data blocks with restart points; index, filter and a versioned footer; table builder and reader; buffered reads with readahead |
+| `src/compaction/` | K-way merging iterator, compaction iterator, Level 0 → Level 1 compaction; with an object store, tables that overlap nothing move instead of being rewritten |
+| `src/db/` | File names, flush, MANIFEST/CURRENT (`VersionSet`), WAL replay (`recovery`), the `StorageEngine` (`DBImpl`) with one background thread, snapshot iterators, `WriteBatch`, tables in an object store (`table_store`), the manifests and WAL objects of a diskless database (`object_log`), its garbage collection, read-only replicas (`db_replica`), checkpoints (`checkpoint`, `db_checkpoint`) and clones (`clone`) |
 
 The public API is in [include/lsm/db.h](include/lsm/db.h):
 
@@ -35,6 +45,10 @@ s = db->Put("key", "value");
 std::string value;
 s = db->Get("key", &value);           // OK, or NotFound
 s = db->Delete("key");
+lsm::WriteBatch batch;                // atomic: all of it or none, also after a crash
+s = batch.Put("a", "1");
+s = batch.Delete("b");
+s = db->Write(batch);
 for (auto it = db->Scan("a", "m"); it->Valid(); it->Next()) {  // [a, m)
   // it->key(), it->value(); check it->status() at the end
 }
@@ -52,6 +66,146 @@ together, with `Corruption` and the name of the file, and changes nothing.
 The end of the newest log may be cut off: that is what a crash leaves. Files
 in the directory that the engine did not write are ignored and kept.
 
+Logs and manifests are written in WAL format version 2, which added the
+records of write batches. This version reads databases of the version before
+it; that one refuses a database once this version has opened it, with
+`NotSupported`.
+
+## Tables in an object store
+
+With `Options::object_store` set, every table is an object of that store,
+under `Options::object_prefix`. The WAL and the manifest stay in the
+directory:
+
+```cpp
+std::unique_ptr<lsm::ObjectStore> store;
+s = lsm::NewLocalObjectStore("/mnt/shared/objects", &store);  // or S3: below
+lsm::Options options;
+options.object_store = store.get();
+options.object_prefix = "databases/orders/";  // empty, or ending in "/"
+s = lsm::StorageEngine::Open("/var/lib/orders", options, &db);
+```
+
+A table is written to the directory first, checked, then uploaded whole as
+`<prefix>sst/000123.sst`, and the local copy is removed. Reads are range
+reads through the block cache. The index and filter of every table stay in
+memory, so a lookup costs at most one request, and a key that is absent
+usually none. Scans and compactions read ahead, up to 1 MiB at a time.
+
+`<prefix>IDENTITY` names the database that owns the prefix. A second
+database given the same prefix is refused with `InvalidArgument`; it cannot
+delete the first one's tables. A database keeps its tables where it was
+created: opening it with the other setting fails with `InvalidArgument`.
+An engine of the version before this one refuses such a database too: its
+manifest has a field that the older engine does not know (`Corruption`).
+
+## A database without a directory
+
+With an empty path, all of the database is objects of the store: the
+tables, the manifests and the WAL. Nothing is written to a local disk:
+
+```cpp
+options.object_store = store.get();
+options.object_prefix = "databases/orders/";
+options.wal_upload_interval_ms = 100;  // the default
+s = lsm::StorageEngine::Open("", options, &db);
+```
+
+Writes are collected in memory and uploaded as one WAL object per group: at
+most once per `wal_upload_interval_ms`, or at once when `Sync` or `Close`
+waits for them. Without `sync_wal` a write returns at once, and a crash of
+the process loses the writes not uploaded yet; with `sync_wal` it returns
+once its group is uploaded, and concurrent writes share one upload.
+
+`Open` takes the database over: it writes the next manifest with the next
+epoch, replays the WAL objects, and fences them with an empty one. A process
+that had the database open before fails from then on with `Fenced`, and
+none of its later writes reaches the database. Conditional writes
+(`If-None-Match: *` in S3) are all it needs: no lock service and no lease.
+The formats and the rules are in
+[docs/OBJECT_STORE.md](docs/OBJECT_STORE.md), section 6.
+
+## Objects in S3
+
+`NewS3ObjectStore` keeps the objects in a bucket of Amazon S3 or of an
+S3-compatible service. Both setups above work on it:
+
+```cpp
+lsm::S3Options s3;
+s3.endpoint = "https://s3.eu-central-1.amazonaws.com";  // or "http://127.0.0.1:9000"
+s3.region = "eu-central-1";
+s3.bucket = "my-bucket";
+s3.credentials = {access_key_id, secret_access_key, ""};
+std::unique_ptr<lsm::ObjectStore> store;
+s = lsm::NewS3ObjectStore(s3, &store);
+s = lsm::CheckConditionalWrites(*store, "databases/orders/.check");
+options.object_store = store.get();
+```
+
+The store signs its requests with Signature V4, uploads large objects in
+parts, and retries what S3 asks it to retry, after random, growing waits.
+It sends them through libcurl when the build has it (`LSM_WITH_CURL`), or
+through any `lsm::HttpClient` passed in `S3Options::http`. A diskless
+database needs conditional writes (`If-None-Match: *`), which some
+S3-compatible services ignore: `CheckConditionalWrites` tells. Give the
+bucket a lifecycle rule that aborts incomplete multipart uploads. The
+details are in [docs/OBJECT_STORE.md](docs/OBJECT_STORE.md), section 7.
+
+The object store contract and the engine tests also run against a real
+service when these variables name it: `LSM_TEST_S3_ENDPOINT`,
+`LSM_TEST_S3_BUCKET`, `LSM_TEST_S3_ACCESS_KEY`, `LSM_TEST_S3_SECRET_KEY`,
+and optionally `LSM_TEST_S3_REGION` and `LSM_TEST_S3_VIRTUAL_HOSTED=1`.
+They write under `lsm-test/` in the bucket and delete what they wrote:
+
+```sh
+build/tests/lsm_tests --gtest_filter='*s3_remote*'
+```
+
+`build/tests/lsm_fake_s3_server` serves the fake S3 of the tests on a local
+port and prints those variables, for a run without a real service.
+
+## Replicas, checkpoints, clones and a disk cache
+
+A diskless database can be shared: other processes read it while its writer
+goes on, and objects that no state needs any more are deleted only
+`object_gc_delay_ms` (60 s by default) after that, so those readers find
+them.
+
+```cpp
+// A read-only replica: it follows the writer every replica_refresh_ms.
+lsm::Options replica = options;
+replica.read_only = true;
+s = lsm::StorageEngine::Open("", replica, &reader);
+
+// A checkpoint: a state whose tables the writer keeps.
+s = db->CreateCheckpoint("before-migration");
+replica.checkpoint = "before-migration";  // a replica of that state
+
+// A clone: a new database that starts from the checkpoint and reads its
+// tables where they are, without copying one.
+lsm::Options clone = options;
+clone.object_prefix = "databases/orders-test/";
+s = lsm::StorageEngine::CloneCheckpoint(clone, "databases/orders/",
+                                        "before-migration");
+```
+
+With an object store, a compaction moves a table that overlaps nothing into
+Level 1 instead of rewriting it. A disk cache in front of any store
+(`NewCachedObjectStore`, [include/lsm/cached_object_store.h](include/lsm/cached_object_store.h))
+keeps chunks of the tables on a local disk, so a range is requested once:
+
+```cpp
+lsm::DiskCacheOptions cache;
+cache.dir = "/var/cache/orders";
+cache.capacity = uint64_t{100} << 30;
+std::unique_ptr<lsm::CachedObjectStore> cached;
+s = lsm::NewCachedObjectStore(store.get(), cache, &cached);
+options.object_store = cached.get();
+```
+
+The rules, the costs and the limits are in
+[docs/OBJECT_STORE.md](docs/OBJECT_STORE.md), section 8.
+
 ## Building and testing
 
 You need CMake ≥ 3.20 and a C++20 compiler (tested with GCC 16 / MinGW-w64
@@ -66,7 +220,7 @@ ctest --test-dir build --output-on-failure
 ```
 
 ctest runs the GoogleTest cases (`lsm_tests`), the RapidCheck properties
-(`lsm_property_tests`), a smoke run of each of the 5 fuzz targets, and short
+(`lsm_property_tests`), a smoke run of each of the 6 fuzz targets, and short
 runs of the three tools on the real file system (see below). On Linux it also
 runs `lsm_syscall_tests`: the engine on the real file system while each system
 call in turn fails, or is the last one before the process dies. A few other
@@ -92,6 +246,7 @@ Options:
 | `LSM_MULL` | `OFF` | Mutation testing of the core library with Mull (clang); set `LSM_MULL_PLUGIN` to the Mull IR frontend |
 | `LSM_SANITIZE` | empty | Sanitizers to enable, e.g. `address,undefined` or `thread` (GCC/Clang) |
 | `LSM_WERROR` | `OFF` | Treat warnings as errors |
+| `LSM_WITH_CURL` | `AUTO` | The libcurl client of the S3 store: `AUTO` builds it if CMake finds libcurl (e.g. `apt install libcurl4-openssl-dev`), `ON` requires it, `OFF` leaves it out |
 
 On Linux, sanitizer runs may need address-space randomization turned off:
 `setarch "$(uname -m)" -R ctest --test-dir build`. `scripts/valgrind.sh build`
@@ -126,6 +281,8 @@ the argument, or type `put KEY` and one space in the interactive shell;
 ```sh
 lsm_crashtest loop --rounds=200             # kill after 20-1000 ms, 200 times
 lsm_crashtest loop --rounds=50 --sync       # with fsync after every write
+lsm_crashtest loop --rounds=50 --objects    # tables in a local object store
+lsm_crashtest loop --rounds=50 --diskless   # all of it in a local object store
 ```
 
 Each round starts a writer process. The writer runs puts and deletes with
@@ -166,8 +323,8 @@ only a power cut can. To test one, use a virtual machine:
 ## Fuzzing
 
 Each target in [fuzz/](fuzz/) (`wal_reader`, `block`, `table`,
-`version_edit`, `recovery`) checks a status oracle, not only the absence of
-crashes. With clang:
+`version_edit`, `recovery`, `s3_xml`) checks a status oracle, not only the
+absence of crashes. With clang:
 
 ```sh
 cmake -S . -B build-fuzz -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER=clang++ \

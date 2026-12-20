@@ -212,8 +212,7 @@ TEST(EngineFaultTest, EveryFailedCallKeepsTheAcknowledgedWrites) {
         in_flight.reset();
       } else {
         ASSERT_IO_ERROR(s) << "call " << k << ": " << s.to_string();
-        if (!in_flight &&
-            (op.kind == WorkOp::kPut || op.kind == WorkOp::kDelete)) {
+        if (!in_flight && test::IsWrite(op)) {
           in_flight = op;
         }
       }

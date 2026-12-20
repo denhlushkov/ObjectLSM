@@ -7,12 +7,14 @@
 #pragma once
 
 #include <cstddef>
+#include <string>
 
 #include "lsm/comparator.h"
 
 namespace lsm {
 
 class Env;
+class ObjectStore;
 
 // Size limits of a key and of a value: constants of the file formats, not
 // settings (design doc 9.2). The WAL writer and reader, the MemTable, the
@@ -21,12 +23,18 @@ class Env;
 // key + value (design doc 4.1).
 inline constexpr size_t kMaxKeySize = size_t{64} << 10;  // 64 KiB
 inline constexpr size_t kMaxValueSize = (size_t{64} << 20) - kMaxKeySize;
+// Size limit of an encoded WriteBatch (WriteBatch::ByteSize()). A batch is
+// one WAL record, which recovery reads into memory whole.
+inline constexpr size_t kMaxBatchSize = size_t{256} << 20;  // 256 MiB
 
 // Bounds of the options below.
 inline constexpr size_t kMinWriteBufferSize = 1024;
 inline constexpr size_t kMaxBlockSize = size_t{1} << 30;  // 1 GiB
 inline constexpr int kMaxBloomBitsPerKey = 64;
 inline constexpr int kMaxCacheShardBits = 8;
+inline constexpr int kMaxWalUploadIntervalMs = 60000;             // one minute
+inline constexpr int kMaxObjectGcDelayMs = 7 * 24 * 3600 * 1000;  // a week
+inline constexpr int kMaxReplicaRefreshMs = 3600 * 1000;          // an hour
 
 struct Options {
   // MemTable size after which it becomes immutable and is flushed (4 MB).
@@ -45,7 +53,8 @@ struct Options {
   // have equal bytes (Comparator::EqualKeysHaveEqualBytes).
   // [0, kMaxBloomBitsPerKey]
   int bloom_bits_per_key = 10;
-  // fsync the WAL after every Put/Delete.
+  // fsync the WAL after every write. Of a diskless database: a write returns
+  // once its WAL object is uploaded (wal_upload_interval_ms).
   bool sync_wal = false;
 
   // --- Extensions over the design document --------------------------------
@@ -89,6 +98,81 @@ struct Options {
   // half of that limit open, also when this option allows more.
   // [1, INT_MAX]
   int max_open_files = 256;
+
+  // --- Object storage (docs/OBJECT_STORE.md) ----------------------------
+  // Where the tables live. nullptr: as files in the database directory.
+  // Otherwise every table is an object of this store, under object_prefix:
+  // written whole once it is finished and checked, and read by ranges through
+  // the block cache. A database keeps its tables where it was created: Open
+  // fails with InvalidArgument if this option does not match the database.
+  // The same lifetime rule as for the comparator.
+  //
+  // With a directory (a non-empty path), the WAL, the MANIFEST, CURRENT and
+  // LOCK stay in the directory, as does each table while it is written.
+  //
+  // With an empty path the database is diskless: everything is an object of
+  // the store, and the engine writes no file. The WAL is a series of
+  // objects, each holding the writes of a group (wal_upload_interval_ms), and
+  // the manifest is a series of numbered snapshots. Open takes the database
+  // over: a writer that had it open before fails from then on with Fenced,
+  // and none of its later writes is lost or applied (docs/OBJECT_STORE.md,
+  // section 6). A diskless database stays diskless, and one with a directory
+  // keeps its directory: Open fails with InvalidArgument otherwise.
+  ObjectStore* object_store = nullptr;
+  // The beginning of the keys of the database's objects: empty, or ending in
+  // "/", e.g. "databases/orders/". Table 123 is the object
+  // <object_prefix>sst/000123.sst, and <object_prefix>IDENTITY names the
+  // database that owns the prefix, so two databases never share one: Open
+  // fails with InvalidArgument if the prefix belongs to another database.
+  // Must be empty without object_store.
+  std::string object_prefix;
+  // Of a diskless database: the longest a write waits in memory for the
+  // upload of its group, in milliseconds. A group is uploaded once this much
+  // time has passed since the previous upload started, and at once when
+  // Sync, Close or a writer with sync_wal waits for it. Each upload is one
+  // request; one is in flight at a time, and the writes that arrive
+  // meanwhile form the next group. 0: upload as soon as the previous upload
+  // ends.
+  //
+  // Without sync_wal a write returns, and is visible, at once, and a crash
+  // of the process loses the writes of the groups not uploaded yet. With
+  // sync_wal a write returns, and becomes visible, once its group is
+  // uploaded: up to one interval and one request later.
+  // [0, kMaxWalUploadIntervalMs]
+  int wal_upload_interval_ms = 100;
+  // Of a diskless database: how long, in milliseconds, the engine keeps an
+  // object that no state needs any more before it deletes it: a table that
+  // a compaction replaced, a manifest that a newer one replaced, a WAL
+  // object whose writes are in tables. Readers of an older state need them:
+  // a read-only replica that has not caught up yet, and its reads that run
+  // meanwhile. So the delay must cover a replica's refresh interval and its
+  // longest read. The time counts from the moment the object became garbage,
+  // which the manifest records, so a later Open deletes what an earlier
+  // writer left. A table that a read of this process still uses is kept
+  // until that read ends. 0: as soon as nothing in this process reads it.
+  // [0, kMaxObjectGcDelayMs]
+  int object_gc_delay_ms = 60000;
+
+  // --- Read-only replicas (docs/OBJECT_STORE.md 8.2) ----------------------
+  // Opens a diskless database read-only, as a replica: Open takes nothing
+  // over and writes nothing, and the writer goes on. The replica reads the
+  // newest manifest and the WAL objects after it, and catches up with the
+  // writer every replica_refresh_ms, and on Refresh. It sees the writes
+  // that the writer has uploaded: with sync_wal on the writer, every write
+  // that returned. Put, Delete, Write, FlushMemTable and CompactAll return
+  // NotSupported. Needs a diskless database: InvalidArgument otherwise, and
+  // with error_if_exists.
+  bool read_only = false;
+  // Of a replica: how often it catches up, in milliseconds. 0: only on
+  // Refresh. The writer's object_gc_delay_ms must be longer than this and
+  // than the longest read of the replica, or a read may find a table gone.
+  // [0, kMaxReplicaRefreshMs]
+  int replica_refresh_ms = 1000;
+  // Of a replica: opens this checkpoint (StorageEngine::CreateCheckpoint)
+  // instead of the newest state: a state that never changes, whose tables
+  // the writer keeps; Refresh does nothing. Empty: the newest state. Needs
+  // read_only; InvalidArgument if the checkpoint does not exist.
+  std::string checkpoint;
 };
 
 }  // namespace lsm

@@ -552,6 +552,40 @@ bool SameRecords(const std::vector<Op>& got, const std::vector<Op>& want,
   return true;
 }
 
+// The writes of a batch, arbitrary binary keys and values, come back from the
+// value of the record in their order.
+RC_GTEST_PROP(WalProperty, BatchRoundTrip, ()) {
+  const auto ops =
+      *rc::gen::nonEmpty(rc::gen::container<std::vector<Op>>(BinaryOp()));
+  std::string batch = wal::EmptyBatch();
+  for (const Op& op : ops) {
+    wal::AppendBatchEntry(
+        op.is_delete ? wal::RecordType::kDelete : wal::RecordType::kPut, op.key,
+        op.is_delete ? "" : op.value, &batch);
+  }
+  RC_ASSERT(wal::BatchCount(batch) == ops.size());
+  auto env = NewMemEnv();
+  std::unique_ptr<WritableFile> file;
+  RC_ASSERT(env->NewWritableFile("/w.log", &file).ok());
+  wal::Writer writer(file.get());
+  RC_ASSERT(writer.AddBatch(batch).ok());
+  RC_ASSERT(file->Close().ok());
+  std::string contents;
+  RC_ASSERT(ReadFileToString(env.get(), "/w.log", &contents).ok());
+  const LogRead read = ReadLog(contents);
+  RC_ASSERT(read.status.ok());
+  RC_ASSERT(read.records.size() == 1u);
+  std::vector<wal::BatchEntry> entries;
+  RC_ASSERT(wal::ParseBatch(read.records[0].value, kDefaultEntryLimits,
+                            &entries) == nullptr);
+  std::vector<Op> got;
+  for (const auto& e : entries) {
+    got.push_back(Op{e.type == wal::RecordType::kDelete, std::string(e.key),
+                     std::string(e.value)});
+  }
+  RC_ASSERT(SameRecords(got, ops, ops.size()));
+}
+
 // Round trip for arbitrary binary keys and values, ending cleanly.
 RC_GTEST_PROP(WalProperty, WriteReadRoundTrip, ()) {
   const auto ops = *rc::gen::container<std::vector<Op>>(BinaryOp());
@@ -573,6 +607,10 @@ RC_GTEST_PROP(WalProperty, ChangedByteGivesPrefixAndCorruption, ()) {
   std::string contents = WriteLog(ops, &ends);
   const size_t pos = *Full(rc::gen::inRange<size_t>(0, contents.size()));
   contents[pos] = static_cast<char>(contents[pos] ^ *rc::gen::inRange(1, 256));
+  // Not a damage: the version of another format that is read, the older 1.
+  const uint32_t version = DecodeFixed32(contents.data() + 4);
+  RC_PRE(version == wal::kFormatVersion ||
+         version < wal::kOldestFormatVersion || version > wal::kFormatVersion);
 
   size_t damaged = 0;  // index of the record that holds pos
   while (damaged < ends.size() && ends[damaged] <= pos) {

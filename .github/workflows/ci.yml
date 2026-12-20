@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       fuzz_seconds:
-        description: "libFuzzer time per target in seconds (G-04: 5 targets x 720 = 1 hour)"
+        description: "libFuzzer time per target in seconds (G-04: 6 targets x 600 = 1 hour)"
         default: "120"
 
 env:
@@ -53,7 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
-        run: $APT update && $APT install -y ninja-build ${{ matrix.packages }}
+        run: $APT update && $APT install -y ninja-build libcurl4-openssl-dev ${{ matrix.packages }}
       - name: Reduce mmap entropy for sanitizers
         if: matrix.sanitize != ''
         run: sudo sysctl vm.mmap_rnd_bits=28
@@ -64,6 +64,7 @@ jobs:
           -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
           -DLSM_SANITIZE=${{ matrix.sanitize }}
           -DLSM_WERROR=ON
+          -DLSM_WITH_CURL=ON
           ${{ matrix.options }}
       - name: Build
         run: cmake --build build --parallel
@@ -76,9 +77,49 @@ jobs:
           else
             ctest --test-dir build --output-on-failure --parallel 4
           fi
+      - name: S3 store against a service on a TCP port (the fake of tests/fake_s3.h)
+        run: |
+          setarch "$(uname -m)" -R build/tests/lsm_fake_s3_server > s3.env &
+          for i in $(seq 100); do [ -s s3.env ] && break; sleep 0.1; done
+          set -a; . ./s3.env; set +a
+          setarch "$(uname -m)" -R build/tests/lsm_tests --gtest_filter="*s3_remote*"
       - name: Benchmarks (B-01..B-03)
         if: matrix.name == 'gcc-release'
         run: build/bench/lsm_bench --num=200000 --reads=100000
+
+  # The S3 store and the engine against a real S3-compatible service, when the
+  # repository names one: the variables LSM_TEST_S3_ENDPOINT,
+  # LSM_TEST_S3_BUCKET, and optionally LSM_TEST_S3_REGION and
+  # LSM_TEST_S3_VIRTUAL_HOSTED ("1"); the secrets LSM_TEST_S3_ACCESS_KEY and
+  # LSM_TEST_S3_SECRET_KEY. The tests write under lsm-test/ in the bucket and
+  # delete what they wrote. Pull requests from forks get no secrets: skipped.
+  s3-service:
+    if: >
+      vars.LSM_TEST_S3_ENDPOINT != '' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      LSM_TEST_S3_ENDPOINT: ${{ vars.LSM_TEST_S3_ENDPOINT }}
+      LSM_TEST_S3_BUCKET: ${{ vars.LSM_TEST_S3_BUCKET }}
+      LSM_TEST_S3_REGION: ${{ vars.LSM_TEST_S3_REGION }}
+      LSM_TEST_S3_VIRTUAL_HOSTED: ${{ vars.LSM_TEST_S3_VIRTUAL_HOSTED }}
+      LSM_TEST_S3_ACCESS_KEY: ${{ secrets.LSM_TEST_S3_ACCESS_KEY }}
+      LSM_TEST_S3_SECRET_KEY: ${{ secrets.LSM_TEST_S3_SECRET_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: $APT update && $APT install -y ninja-build libcurl4-openssl-dev
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DLSM_WITH_CURL=ON -DLSM_WITH_RAPIDCHECK=OFF -DLSM_BUILD_FUZZERS=OFF
+          -DLSM_BUILD_BENCHMARKS=OFF -DLSM_BUILD_TOOLS=OFF
+      - name: Build
+        run: cmake --build build --parallel --target lsm_tests
+      - name: Test
+        run: build/tests/lsm_tests --gtest_filter="*s3_remote*"
 
   # G-01: source-based line and branch coverage of the core library (src/)
   # with llvm-cov; fails below 92 % of lines or 90 % of branches.
@@ -88,11 +129,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
-        run: $APT update && $APT install -y ninja-build clang-18 llvm-18
+        run: $APT update && $APT install -y ninja-build clang-18 llvm-18 libcurl4-openssl-dev
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
           -DCMAKE_CXX_COMPILER=clang++-18 -DLSM_COVERAGE=ON -DLSM_BUILD_BENCHMARKS=OFF
+          -DLSM_WITH_CURL=ON
       - name: Build
         run: cmake --build build --parallel
       - name: Test, coverage report and gate
@@ -143,7 +185,7 @@ jobs:
         run: cmake --build build --parallel
       - name: Fuzz
         run: |
-          for t in wal_reader block table version_edit recovery; do
+          for t in wal_reader block table version_edit recovery s3_xml; do
             setarch "$(uname -m)" -R build/fuzz/fuzz_${t}_standalone --write-seeds=corpus/$t
             setarch "$(uname -m)" -R build/fuzz/fuzz_$t \
               -max_total_time=$FUZZ_SECONDS -print_final_stats=1 corpus/$t
@@ -168,7 +210,7 @@ jobs:
         include:
           - module: util
             score: 80
-            tests: "ArenaTest.*:CodingTest.*:ComparatorTest.*:Crc32Test.*:LockFreeSharedPtrTest.*:MurmurHashTest.*:RandomTest.*:StatusTest.*"
+            tests: "ArenaTest.*:CodingTest.*:ComparatorTest.*:Crc32Test.*:HexEncodeTest.*:HmacSha256Test.*:LockFreeSharedPtrTest.*:MurmurHashTest.*:RandomTest.*:Sha256Test.*:StatusTest.*"
           - module: env
             score: 80
             tests: "DirNameTest.*:*EnvContractTest.*:MemEnvTest.*:StdEnvTest.*:WriteStringToFileTest.*"
@@ -195,8 +237,10 @@ jobs:
             tests: "CompactionIteratorTest.*:CompactionTest.*:MergingIteratorTest.*:*IteratorErrorTest.*:IteratorMalformedKeyTest.*"
           - module: db
             score: 80
-            # The exhaustive crash and fault loops take seconds per run.
-            tests: "FileNameTest.*:BuilderTest.*:VerifyTableFileTest.*:WriteFileAtomicallyTest.*:Version*:LevelIteratorTest.*:*IteratorErrorTest.*:IteratorMalformedKeyTest.*:ChooseLogsTest.*:ReplayLogsTest.*:Engine*-*EngineCrashTest.*:EngineFaultTest.*:EngineModelTest.*:EngineStdEnvTest.*:EngineConcurrencyTest.*"
+            # Without the exhaustive crash and fault loops, which take seconds
+            # per run. A new suite of src/db has to be added here: its mutants
+            # survive otherwise.
+            tests: "FileNameTest.*:BuilderTest.*:VerifyTableFileTest.*:WriteFileAtomicallyTest.*:Version*:LevelIteratorTest.*:*IteratorErrorTest.*:IteratorMalformedKeyTest.*:ChooseLogsTest.*:ReplayLogsTest.*:WriteBatchTest.*:ObjectLogTest.*:CreateObjectTest.*:ObjectKeyTest.*:ObjectPrefixTest.*:DatabaseIdTest.*:ClaimTest.*:TableStoreEnvTest.*:Engine*:Diskless*:*DisklessSyncTest.*:ReplicaTest.*:CheckpointTest.*:CloneTest.*-*EngineCrashTest.*:EngineFaultTest.*:EngineModelTest.*:EngineStdEnvTest.*:EngineConcurrencyTest.*:DisklessCrashTest.*"
     steps:
       - uses: actions/checkout@v4
       - name: Install Mull 0.34.2 and clang 15

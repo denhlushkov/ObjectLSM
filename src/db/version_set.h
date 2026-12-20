@@ -18,12 +18,14 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "cache/file_cache.h"
 #include "cache/lru_cache.h"
 #include "db/builder.h"
+#include "db/table_store.h"
 #include "db/version_edit.h"
 #include "format/dbformat.h"
 #include "lsm/env.h"
@@ -38,10 +40,25 @@ namespace lsm {
 // together with every iterator that reads those tables, so an iterator keeps
 // working after the engine is gone.
 struct ReadResources {
-  // env is the resolved environment of the options.
-  ReadResources(const Options& options, Env* env);
+  // env is the resolved environment of the options. dbname, the directory of
+  // the database, is needed with an object store only. A diskless database
+  // (db/object_log.h) writes its tables into memory instead of env.
+  ReadResources(const Options& options, Env* env,
+                const std::string& dbname = {}, bool diskless = false);
 
   const InternalKeyComparator icmp;
+  // Of a diskless database: the in-memory Env that holds each table while it
+  // is written and checked, before it is uploaded. Null otherwise.
+  const std::unique_ptr<Env> scratch_env;
+  // Of a clone: where its tables of other databases are. Set by VersionSet
+  // before it opens them.
+  const std::unique_ptr<ExternalTableKeys> external_keys;
+  // With an object store, the Env that keeps the tables in it
+  // (db/table_store.h); null otherwise. Owned here because the tables, and
+  // the iterators reading them, use it as long as they live.
+  const std::unique_ptr<Env> table_store_env;
+  // The Env of every file of the database: table_store_env, or the env given.
+  Env* const env;
   const std::unique_ptr<LRUCache> block_cache;  // null: blocks are not cached
   const std::shared_ptr<FileCache> file_cache;
 };
@@ -114,24 +131,57 @@ using LiveLogs = std::map<FileNumber, std::optional<uint64_t>>;
 
 class VersionSet {
  public:
+  // diskless: the manifests are objects of options.object_store
+  // (db/object_log.h), and dbname names no directory.
   VersionSet(std::string dbname, Env* env, const Options& options,
-             std::shared_ptr<const ReadResources> resources);
+             std::shared_ptr<const ReadResources> resources,
+             bool diskless = false);
   VersionSet(const VersionSet&) = delete;
   VersionSet& operator=(const VersionSet&) = delete;
 
-  // Initializes an empty database: writes MANIFEST-000001 and CURRENT.
+  // Initializes an empty database: writes MANIFEST-000001 and CURRENT. With
+  // an object store the manifest records a new id for it; Recover then
+  // claims the prefix (db/table_store.h).
   Status CreateNew();
   // Reads CURRENT and the manifest it names, and opens every live table.
   // Corruption for a damaged manifest or a missing table; InvalidArgument if
-  // the database was created with another comparator. The caller checks the
-  // logs against live_logs().
+  // the database was created with another comparator, keeps its tables
+  // elsewhere than the options say (on the disk or in an object store), or
+  // if the prefix belongs to another database. The prefix is checked, and
+  // claimed by a new database, before any table is opened. The caller checks
+  // the logs against live_logs().
   Status Recover();
+
+  // The same for a diskless database: takes it over. Reads its newest
+  // manifest, or creates the database (as the two options allow), and writes
+  // the next manifest, with the same state and the next epoch, in kIfAbsent
+  // mode; written first, it makes this writer the owner. Then claims the
+  // prefix and opens every table, as Recover does. A writer that loses the
+  // race for a number reads the newer manifest and tries again; of writers
+  // that open the database at once, each succeeds in turn, and the last one
+  // owns it. Errors as for Recover, and InvalidArgument for a database that
+  // exists, or does not, against the two options, or a prefix that belongs to
+  // a database whose manifest is in a directory. The manifest written stays
+  // also if the database then fails to open.
+  Status TakeOver(bool create_if_missing, bool error_if_exists);
+
+  // Of a read-only replica of a diskless database: makes snapshot (a
+  // manifest, or a checkpoint) the current state. Writes nothing and claims
+  // nothing; keeps open the tables that it shares with the current state.
+  // Corruption for a state that does not hold together or names a missing
+  // or damaged table, InvalidArgument for another comparator; nothing
+  // changes then.
+  Status Follow(const VersionEdit& snapshot);
 
   // Sets the counters in *edit, applies it to the current Version, writes
   // it to the manifest (starting a new manifest with a full snapshot first,
   // if none is open yet) and installs the result. On failure nothing changes
   // in memory, but the edit may have reached the disk. InvalidArgument for an
   // edit that does not fit the current state.
+  //
+  // A diskless database writes the whole new state as the next manifest
+  // object instead. Fenced if another writer has written that number: it
+  // has taken the database over.
   Status LogAndApply(VersionEdit* edit);
 
   std::shared_ptr<const Version> current() const { return current_; }
@@ -150,6 +200,58 @@ class VersionSet {
   const LiveLogs& live_logs() const { return live_logs_; }
   FileNumber manifest_number() const { return manifest_number_; }
 
+  // --- A diskless database, once taken over -------------------------------
+  // This writer: its epoch and id.
+  const WriterTag& writer() const { return writer_; }
+  // The first WAL object whose writes are not in tables.
+  uint64_t wal_start() const { return wal_start_; }
+  // The number of the last manifest that this writer wrote.
+  uint64_t object_manifest() const { return object_manifest_; }
+
+  // The garbage of the database (GarbageEntry), which every manifest
+  // records. A manifest that this writer writes adds what it makes garbage:
+  // the manifest before it, the tables that the edit deletes, and the WAL
+  // objects below a new WAL start. TakeOver adds the manifests it lists.
+  //
+  // Those entries stay unconfirmed until ConfirmGarbage: a writer that has
+  // taken the database over may have deleted the manifest that this one
+  // replaced, which let this one's next manifest in where no writer reads
+  // it. Then the state that it records is not the database's, and neither is
+  // its garbage. garbage() holds the confirmed entries only, the ones that
+  // the engine may delete.
+  const std::vector<GarbageEntry>& garbage() const { return garbage_; }
+  void SetGarbage(std::vector<GarbageEntry> garbage) {
+    garbage_ = std::move(garbage);
+  }
+  void AddGarbage(const GarbageEntry& entry) { garbage_.push_back(entry); }
+  // Call once CheckNoNewerManifest found no manifest after the last one
+  // that this writer wrote: every manifest that it wrote is part of the
+  // database's history.
+  void ConfirmGarbage();
+  // The garbage entries of these tables start their delay again at now_ms,
+  // confirmed or not: a checkpoint kept them, and a replica may read them
+  // until the delay passes.
+  void RenewTableGarbage(const std::set<uint64_t>& tables, uint64_t now_ms);
+
+  // The state of a checkpoint (db/checkpoint.h): the current one, without
+  // garbage, whose last sequence is the last write below the WAL start, so
+  // that its tables hold every write up to it.
+  VersionEdit CheckpointState() const;
+
+  // --- A clone (docs/OBJECT_STORE.md 8.4) ---------------------------------
+  // Its origins, by id, and its tables that are theirs: the live ones, and
+  // those that the garbage still names.
+  const std::map<uint32_t, Origin>& origins() const { return origins_; }
+  bool IsExternal(uint64_t number) const {
+    return external_.count(FileNumber(number)) > 0;
+  }
+  // Whether a table that the clone records is of origin `id`.
+  bool OriginUsed(uint32_t id) const;
+  // The table is neither live nor garbage any more; the origin is
+  // released. The next manifest records it.
+  void ForgetExternalTable(FileNumber number) { external_.erase(number); }
+  void DropOrigin(uint32_t id) { origins_.erase(id); }
+
  private:
   // What the records of a manifest add up to.
   struct ManifestState {
@@ -158,10 +260,31 @@ class VersionSet {
     std::optional<SequenceNumber> last_sequence;
     std::map<FileNumber, FileMetaData> files[kNumLevels];
     LiveLogs logs;
+    std::optional<std::string> table_store_id;
+    std::optional<WriterTag> writer;
+    std::optional<uint64_t> wal_start;
+    bool has_garbage = false;            // only a diskless database has garbage
+    std::map<uint32_t, Origin> origins;  // of a clone
+    std::map<FileNumber, ExternalTable> external;  // of a clone
   };
   Status ReadCurrentFile(FileNumber* manifest_number) const;
   // Messages of Corruption do not name the file; the caller does.
   Status ReadManifest(const std::string& fname, ManifestState* state) const;
+  Status ApplyEdit(const VersionEdit& edit, ManifestState* state) const;
+  // Corruption if a field is missing, or one of the other kind of database.
+  Status CheckComplete(const ManifestState& state) const;
+  // Checks the tables (CheckTableStore), opens them, and makes the state
+  // the current one.
+  Status Install(ManifestState* state);
+  // A new diskless database may not take a prefix that has an IDENTITY:
+  // InvalidArgument.
+  Status CheckPrefixIsFree() const;
+  // Checks that the tables are where the options look for them, and claims
+  // the prefix of the object store for the database.
+  Status CheckTableStore(const ManifestState& state);
+  // Of a clone: makes the external tables of state readable where they are
+  // (ReadResources::external_keys), before they are opened.
+  void UseExternalTables(const ManifestState& state);
   // Opens a table and adds it to a level of *v (unsorted).
   Status AddTable(const FileMetaData& meta, int level, Version* v) const;
   // Sorts the levels of a Version that AddTable filled and checks it.
@@ -171,12 +294,36 @@ class VersionSet {
                std::shared_ptr<Version>* result) const;
   Status StartNewManifest();
   Status WriteCurrentFile(FileNumber manifest_number);
+  // The whole state with v as its Version, and, of a diskless database, the
+  // garbage, with `added` after the entries known so far.
+  VersionEdit Snapshot(const Version& v, FileNumber log_number,
+                       uint64_t wal_start,
+                       const std::vector<GarbageEntry>& added = {}) const;
+  // LogAndApply of a diskless database.
+  Status WriteManifestObject(VersionEdit* edit, std::shared_ptr<Version> v);
 
   const std::string dbname_;
   Env* const env_;
   const std::shared_ptr<const ReadResources> resources_;
   const InternalKeyComparator& icmp_;  // of resources_
   const TableOptions table_options_;
+  ObjectStore* const object_store_;  // of the options
+  const std::string object_prefix_;
+  const bool diskless_;
+  std::optional<std::string> table_store_id_;  // once recovered
+
+  // Diskless only.
+  WriterTag writer_;
+  uint64_t wal_start_ = 0;
+  // The last write below the WAL start, which every manifest records as its
+  // last sequence: a replay numbers the writes from the WAL start on after
+  // it, as the writer did.
+  SequenceNumber wal_start_sequence_ = 0;
+  uint64_t object_manifest_ = 0;
+  std::vector<GarbageEntry> garbage_;
+  std::vector<GarbageEntry> unconfirmed_garbage_;
+  std::map<uint32_t, Origin> origins_;
+  std::map<FileNumber, ExternalTable> external_;
 
   std::shared_ptr<const Version> current_;
   uint64_t next_file_number_ = 2;

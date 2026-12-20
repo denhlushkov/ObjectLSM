@@ -18,6 +18,13 @@ set(LSM_UNIT_TESTS
   util_test.cc
   lock_free_ptr_test.cc
   env_test.cc
+  object_store_test.cc
+  cached_object_store_test.cc
+  table_store_test.cc
+  object_log_test.cc
+  s3_protocol_test.cc
+  s3_object_store_test.cc
+  fake_s3.cc
   arena_skiplist_test.cc
   memtable_test.cc
   wal_test.cc
@@ -25,6 +32,7 @@ set(LSM_UNIT_TESTS
   lru_cache_test.cc
   block_test.cc
   table_test.cc
+  buffered_file_test.cc
   builder_test.cc
   version_test.cc
   compaction_test.cc
@@ -32,16 +40,41 @@ set(LSM_UNIT_TESTS
   recovery_test.cc
   file_cache_test.cc
   engine_test.cc
+  write_batch_test.cc
   engine_files_test.cc
   engine_fault_test.cc
   engine_concurrency_test.cc
+  engine_object_test.cc
+  engine_diskless_test.cc
+  engine_replica_test.cc
+  engine_checkpoint_test.cc
+  engine_clone_test.cc
+  engine_s3_test.cc
 )
+if(LSM_HAVE_CURL)
+  list(APPEND LSM_UNIT_TESTS http_test_server.cc)
+endif()
 
 add_executable(lsm_tests ${LSM_UNIT_TESTS})
 target_link_libraries(lsm_tests PRIVATE lsm_internal lsm_compile_options GTest::gtest_main)
+if(LSM_HAVE_CURL)
+  # The libcurl client against a server on 127.0.0.1.
+  target_compile_definitions(lsm_tests PRIVATE LSM_TEST_WITH_CURL)
+  if(WIN32)
+    target_link_libraries(lsm_tests PRIVATE ws2_32)
+  endif()
+endif()
 # PRE_TEST: list the tests when ctest runs, not as a post-build step, so the
 # build never executes (possibly sanitizer-instrumented) test binaries.
 gtest_discover_tests(lsm_tests DISCOVERY_TIMEOUT 60 DISCOVERY_MODE PRE_TEST)
+
+# The fake S3 service on a TCP port, to run the tests of a real service
+# ("s3-remote") without one.
+add_executable(lsm_fake_s3_server fake_s3_server.cc fake_s3.cc http_test_server.cc)
+target_link_libraries(lsm_fake_s3_server PRIVATE lsm_internal lsm_compile_options)
+if(WIN32)
+  target_link_libraries(lsm_fake_s3_server PRIVATE ws2_32)
+endif()
 
 # The real file system while system calls fail. Its own program: it defines the
 # functions of the C library that wrap them.

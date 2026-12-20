@@ -354,6 +354,62 @@ TEST_F(CompactionTest, PickUsesTheRangeOfEveryLevel0File) {
   }
 }
 
+std::vector<uint64_t> Numbers(
+    const std::vector<std::shared_ptr<TableFile>>& v) {
+  std::vector<uint64_t> numbers;
+  for (const auto& f : v) {
+    numbers.push_back(f->meta().number.value);
+  }
+  return numbers;
+}
+
+// Level-0 tables that overlap nothing move into Level 1 as they are.
+TEST_F(CompactionTest, TablesThatOverlapNothingMove) {
+  Version v;
+  v.files[0] = {Table(12, {PutEntry("x", 12, "v"), PutEntry("z", 12, "v")}),
+                Table(11, {PutEntry("c", 11, "v"), PutEntry("e", 11, "v")}),
+                Table(10, {PutEntry("a", 10, "v"), PutEntry("b", 10, "v")})};
+  v.files[1] = {Table(1, {PutEntry("f", 1, "v"), PutEntry("g", 1, "v")})};
+  auto inputs = PickCompaction(v, BytewiseComparator(), 1, true);
+  ASSERT_TRUE(inputs.has_value());
+  const auto moved = TakeTrivialMoves(v, BytewiseComparator(), &*inputs);
+  EXPECT_EQ(Numbers(moved), (std::vector<uint64_t>{12, 11, 10}));
+  EXPECT_TRUE(inputs->level0.empty());
+  EXPECT_TRUE(inputs->level1.empty());
+}
+
+// A table that overlaps another Level-0 table, or a Level-1 table, is
+// merged; so is one within the range of the merge, whose outputs may span
+// it. Level 1 stays disjoint.
+TEST_F(CompactionTest, TablesThatOverlapOrLieInTheMergeAreMerged) {
+  Version v;
+  v.files[0] = {
+      Table(15, {PutEntry("y", 15, "v"), PutEntry("z", 15, "v")}),  // 14
+      Table(14, {PutEntry("w", 14, "v"), PutEntry("y", 14, "v")}),  // 15
+      Table(13, {PutEntry("m", 13, "v"), PutEntry("n", 13, "v")}),  // inside
+      Table(12, {PutEntry("c", 12, "v"), PutEntry("d", 12, "v")}),  // 11
+      Table(11, {PutEntry("a", 11, "v"), PutEntry("c", 11, "v")}),  // 12
+      Table(10, {PutEntry("5", 10, "v"), PutEntry("7", 10, "v")}),  // Level 1
+  };
+  v.files[1] = {Table(1, {PutEntry("6", 1, "v"), PutEntry("8", 1, "v")})};
+  // Nothing outside the merge of [a, z] and of [5, 8]: no move.
+  auto inputs = PickCompaction(v, BytewiseComparator(), 1, true);
+  ASSERT_TRUE(inputs.has_value());
+  auto moved = TakeTrivialMoves(v, BytewiseComparator(), &*inputs);
+  EXPECT_TRUE(moved.empty());
+  EXPECT_EQ(Numbers(inputs->level0),
+            (std::vector<uint64_t>{15, 14, 13, 12, 11, 10}));
+  EXPECT_EQ(Numbers(inputs->level1), (std::vector<uint64_t>{1}));
+
+  // Without the tables of [w, z], table 13 lies outside [5, d]: it moves.
+  v.files[0].erase(v.files[0].begin(), v.files[0].begin() + 2);
+  inputs = PickCompaction(v, BytewiseComparator(), 1, true);
+  moved = TakeTrivialMoves(v, BytewiseComparator(), &*inputs);
+  EXPECT_EQ(Numbers(moved), (std::vector<uint64_t>{13}));
+  EXPECT_EQ(Numbers(inputs->level0), (std::vector<uint64_t>{12, 11, 10}));
+  EXPECT_EQ(Numbers(inputs->level1), (std::vector<uint64_t>{1}));
+}
+
 TEST_F(CompactionTest, MergesLevelsKeepingTheNewestValues) {
   CompactionInputs inputs;
   inputs.level0 = {

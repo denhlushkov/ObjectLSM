@@ -8,9 +8,12 @@
 //                 of them -- a write interrupted by a crash; status() stays
 //                 OK;
 //  * kCorruption: a checksum mismatch, an unknown type, a DELETE with a
-//                 value, a length above the limits, or a bad file header;
+//                 value, a BATCH with a key or with a value that
+//                 ParseBatch rejects, a length above the limits, or a bad
+//                 file header;
 //  * kIOError:    the file could not be read;
-//  * kNotSupported: the file has a newer format version.
+//  * kNotSupported: the file has a format version that this reader does not
+//                 read (kOldestFormatVersion..kFormatVersion).
 // In every case each record before that point has been returned, and every
 // later ReadRecord call returns false with the same status.
 #pragma once
@@ -18,6 +21,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "format/dbformat.h"
 #include "lsm/env.h"
@@ -72,7 +76,9 @@ class Reader {
   LogEnd end_ = LogEnd::kNotReached;
   Status status_;
   bool file_header_read_ = false;
+  bool batches_allowed_ = false;  // by the format version of the file
   uint64_t valid_bytes_ = 0;
+  std::vector<BatchEntry> batch_entries_;  // reused by each BATCH record
   std::unique_ptr<char[]> scratch_;
   std::string header_;
   std::string payload_;

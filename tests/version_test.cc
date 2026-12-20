@@ -89,6 +89,120 @@ TEST(VersionEditTest, KnownAnswerForLogs) {
                                       9));
 }
 
+// Of a diskless database (db/object_log.h): tag 10, the writer (varint64
+// epoch, length-prefixed id); tag 11, the WAL start.
+TEST(VersionEditTest, KnownAnswerForTheWriterAndTheWalStart) {
+  VersionEdit edit;
+  edit.writer = WriterTag{300, "id"};
+  edit.wal_start = 5;
+  EXPECT_EQ(Encode(edit), std::string("\x0a\xac\x02\x02id"
+                                      "\x0b\x05",
+                                      8));
+  VersionEdit decoded;
+  ASSERT_OK(decoded.DecodeFrom(Encode(edit)));
+  EXPECT_EQ(decoded.writer, edit.writer);
+  EXPECT_EQ(decoded.wal_start, edit.wal_start);
+}
+
+TEST(VersionEditTest, WriterNeedsAnEpochAndAnIdAndTheWalStartIsPositive) {
+  VersionEdit decoded;
+  EXPECT_OK(decoded.DecodeFrom(std::string("\x0a\x01\x01x\x0b\x01", 6)));
+  EXPECT_CORRUPTION(decoded.DecodeFrom(std::string("\x0a\x00\x01x", 4)));
+  EXPECT_CORRUPTION(decoded.DecodeFrom(std::string("\x0a\x01\x00", 3)));
+  EXPECT_CORRUPTION(decoded.DecodeFrom(std::string("\x0a\x01", 2)));
+  EXPECT_CORRUPTION(decoded.DecodeFrom(std::string("\x0b\x00", 2)));
+  EXPECT_CORRUPTION(decoded.DecodeFrom(std::string("\x0b", 1)));
+}
+
+// Tag 12, an entry of the garbage of a diskless database: varint32 kind,
+// then varint64 first, last and since.
+TEST(VersionEditTest, KnownAnswerForGarbage) {
+  VersionEdit edit;
+  edit.garbage = {GarbageEntry{GarbageKind::kTable, 7, 7, 300},
+                  GarbageEntry{GarbageKind::kManifest, 4, 4, 0},
+                  GarbageEntry{GarbageKind::kWal, 2, 9, 1}};
+  EXPECT_EQ(Encode(edit), std::string("\x0c\x01\x07\x07\xac\x02"
+                                      "\x0c\x02\x04\x04\x00"
+                                      "\x0c\x03\x02\x09\x01",
+                                      16));
+  VersionEdit decoded;
+  ASSERT_OK(decoded.DecodeFrom(Encode(edit)));
+  EXPECT_EQ(decoded.garbage, edit.garbage);
+}
+
+// A table or a manifest is one number; a range of WAL objects may hold one.
+TEST(VersionEditTest, GarbageOfAnUnknownKindOrABadRangeIsCorruption) {
+  VersionEdit decoded;
+  EXPECT_OK(decoded.DecodeFrom(std::string("\x0c\x03\x05\x05\x00", 5)));
+  std::string max_table("\x0c\x01", 2);
+  PutVarint64(&max_table, kMaxFileNumber);
+  PutVarint64(&max_table, kMaxFileNumber);
+  max_table.push_back('\x00');
+  EXPECT_OK(decoded.DecodeFrom(max_table));
+  std::string above_max("\x0c\x01", 2);
+  PutVarint64(&above_max, kMaxFileNumber + 1);
+  PutVarint64(&above_max, kMaxFileNumber + 1);
+  above_max.push_back('\x00');
+  int n = 0;
+  for (const std::string& input : {
+           std::string("\x0c\x00\x01\x01\x00", 5),  // kind 0
+           std::string("\x0c\x09\x01\x01\x00", 5),  // an unknown kind
+           std::string("\x0c\x03\x02\x01\x00", 5),  // first after last
+           std::string("\x0c\x01\x01\x02\x00", 5),  // two tables
+           std::string("\x0c\x02\x01\x02\x00", 5),  // two manifests
+           std::string("\x0c\x01\x01\x01", 4),      // no time
+           above_max,
+       }) {
+    EXPECT_CORRUPTION(decoded.DecodeFrom(input)) << "input " << n++;
+  }
+}
+
+// Tag 13, an origin of a clone: varint32 id, then the length-prefixed prefix
+// and anchor. Tag 14, a table of an origin: varint64 number, varint32 origin,
+// varint64 number there.
+TEST(VersionEditTest, KnownAnswerForOriginsAndExternalTables) {
+  VersionEdit edit;
+  edit.origins = {Origin{1, "src/", "clone-ab"}, Origin{2, "", "x"}};
+  edit.external_tables = {ExternalTable{FileNumber(2), 1, FileNumber(300)},
+                          ExternalTable{FileNumber(3), 2, FileNumber(5)}};
+  EXPECT_EQ(Encode(edit), std::string("\x0d\x01\x04src/\x08"
+                                      "clone-ab"
+                                      "\x0d\x02\x00\x01x"
+                                      "\x0e\x02\x01\xac\x02"
+                                      "\x0e\x03\x02\x05",
+                                      30));
+  VersionEdit decoded;
+  ASSERT_OK(decoded.DecodeFrom(Encode(edit)));
+  EXPECT_EQ(decoded.origins, edit.origins);
+  EXPECT_EQ(decoded.external_tables, edit.external_tables);
+}
+
+// An origin needs an id of at least 1 and an anchor; its prefix may be
+// empty. A table of an origin needs an origin of at least 1.
+TEST(VersionEditTest, OriginOrExternalTableOutOfRangeIsCorruption) {
+  VersionEdit decoded;
+  EXPECT_OK(decoded.DecodeFrom(std::string("\x0d\x01\x00\x01x", 5)));
+  EXPECT_OK(decoded.DecodeFrom(std::string("\x0e\x02\x01\x00", 4)));
+  std::string above_max("\x0e", 1);
+  PutVarint64(&above_max, kMaxFileNumber + 1);
+  above_max.append("\x01\x01", 2);
+  std::string origin_above_max("\x0e\x02\x01", 3);
+  PutVarint64(&origin_above_max, kMaxFileNumber + 1);
+  int n = 0;
+  for (const std::string& input : {
+           std::string("\x0d\x00\x00\x01x", 5),  // origin 0
+           std::string("\x0d\x01\x00\x00", 4),   // no anchor
+           std::string("\x0d\x01\x00", 3),       // cut short
+           std::string("\x0d\x01\x05src", 5),    // a prefix cut short
+           std::string("\x0e\x02\x00\x05", 4),   // a table of origin 0
+           std::string("\x0e\x02\x01", 3),       // no number in the origin
+           above_max,
+           origin_above_max,
+       }) {
+    EXPECT_CORRUPTION(decoded.DecodeFrom(input)) << "input " << n++;
+  }
+}
+
 TEST(VersionEditTest, RoundTripsEveryField) {
   VersionEdit edit;
   edit.comparator_name = "lsm.BytewiseComparator";

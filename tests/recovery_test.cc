@@ -120,6 +120,21 @@ class ReplayLogsTest : public ::testing::Test {
     EXPECT_OK(file->Close());
     return writer.bytes_written();
   }
+  // Writes log `number` with one BATCH record for each element of batches.
+  void WriteBatchLog(uint64_t number, const std::vector<Puts>& batches) {
+    std::unique_ptr<WritableFile> file;
+    EXPECT_OK(
+        env_->NewWritableFile(WalFileName(kDb, FileNumber(number)), &file));
+    wal::Writer writer(file.get());
+    for (const Puts& puts : batches) {
+      std::string batch = wal::EmptyBatch();
+      for (const auto& [k, v] : puts) {
+        wal::AppendBatchEntry(wal::RecordType::kPut, k, v, &batch);
+      }
+      EXPECT_OK(writer.AddBatch(batch));
+    }
+    EXPECT_OK(file->Close());
+  }
   void CutLog(uint64_t number, size_t bytes) {
     const std::string fname = WalFileName(kDb, FileNumber(number));
     std::string contents;
@@ -280,6 +295,49 @@ TEST_F(ReplayLogsTest, DamagedRecordIsCorruptionWithTheFileName) {
 TEST_F(ReplayLogsTest, SequenceNumbersDoNotPassTheMaximum) {
   WriteLog(3, {{"a", "1"}, {"b", "2"}});
   EXPECT_CORRUPTION(Replay({Open(3)}, kMaxSequenceNumber - 1));
+  EXPECT_OK(Replay({Open(3)}, kMaxSequenceNumber - 2));
+  EXPECT_EQ(result_.last_sequence, kMaxSequenceNumber);
+}
+
+// ------------------------------------------------------------------ batches
+
+TEST_F(ReplayLogsTest, BatchGetsOneSequenceNumberPerWrite) {
+  WriteBatchLog(3, {{{"a", "1"}, {"b", "2"}, {"a", "3"}}, {{"c", "4"}}});
+  ASSERT_OK(Replay({Open(3)}, /*last=*/10));
+  EXPECT_EQ(result_.last_sequence, 14u);
+  EXPECT_EQ(Recovered(),
+            (std::vector<std::string>{"a@13=3", "a@11=1", "b@12=2", "c@14=4"}));
+}
+
+// A batch is the unit of a crash: one cut short is lost whole.
+TEST_F(ReplayLogsTest, BatchCutShortIsLostWhole) {
+  WriteBatchLog(3, {{{"a", "1"}}, {{"b", "2"}, {"c", "3"}}});
+  CutLog(3, 1);
+  ASSERT_OK(Replay({Open(3)}));
+  EXPECT_EQ(result_.last_sequence, 1u);
+  EXPECT_EQ(Recovered(), (std::vector<std::string>{"a@1=1"}));
+}
+
+// Tables are cut between records: each batch is in one table, whatever its
+// size.
+TEST_F(ReplayLogsTest, BatchIsNotSplitAcrossTables) {
+  options_.write_buffer_size = kMinWriteBufferSize;
+  std::vector<Puts> batches(2);
+  for (int i = 0; i < 30; ++i) {
+    batches[0].emplace_back(test::NumberKey(i), std::string(100, 'a'));
+    batches[1].emplace_back(test::NumberKey(i), std::string(100, 'b'));
+  }
+  WriteBatchLog(3, batches);
+  ASSERT_OK(Replay({Open(3)}));
+  ASSERT_EQ(result_.tables.size(), 2u);
+  EXPECT_EQ(Recovered().size(), 60u);
+  EXPECT_EQ(result_.last_sequence, 60u);
+}
+
+TEST_F(ReplayLogsTest, BatchSequenceNumbersDoNotPassTheMaximum) {
+  WriteBatchLog(3, {{{"a", "1"}, {"b", "2"}}});
+  EXPECT_CORRUPTION(Replay({Open(3)}, kMaxSequenceNumber - 1));
+  EXPECT_TRUE(result_.tables.empty());
   EXPECT_OK(Replay({Open(3)}, kMaxSequenceNumber - 2));
   EXPECT_EQ(result_.last_sequence, kMaxSequenceNumber);
 }

@@ -15,6 +15,12 @@ enum Tag : uint32_t {
   kNewFile = 6,
   kNewLog = 7,
   kClosedLog = 8,
+  kTableStoreId = 9,
+  kWriter = 10,
+  kWalStart = 11,
+  kGarbage = 12,
+  kOrigin = 13,
+  kExternalTable = 14,
 };
 
 bool GetLevel(std::string_view* input, int* level) {
@@ -41,6 +47,19 @@ void VersionEdit::EncodeTo(std::string* dst) const {
   if (comparator_name) {
     PutVarint32(dst, kComparator);
     PutLengthPrefixedSlice(dst, *comparator_name);
+  }
+  if (table_store_id) {
+    PutVarint32(dst, kTableStoreId);
+    PutLengthPrefixedSlice(dst, *table_store_id);
+  }
+  if (writer) {
+    PutVarint32(dst, kWriter);
+    PutVarint64(dst, writer->epoch);
+    PutLengthPrefixedSlice(dst, writer->id);
+  }
+  if (wal_start) {
+    PutVarint32(dst, kWalStart);
+    PutVarint64(dst, *wal_start);
   }
   if (log_number) {
     PutVarint32(dst, kLogNumber);
@@ -77,6 +96,25 @@ void VersionEdit::EncodeTo(std::string* dst) const {
     PutVarint64(dst, number.value);
     PutVarint64(dst, size);
   }
+  for (const GarbageEntry& entry : garbage) {
+    PutVarint32(dst, kGarbage);
+    PutVarint32(dst, static_cast<uint32_t>(entry.kind));
+    PutVarint64(dst, entry.first);
+    PutVarint64(dst, entry.last);
+    PutVarint64(dst, entry.since_ms);
+  }
+  for (const Origin& origin : origins) {
+    PutVarint32(dst, kOrigin);
+    PutVarint32(dst, origin.id);
+    PutLengthPrefixedSlice(dst, origin.prefix);
+    PutLengthPrefixedSlice(dst, origin.anchor);
+  }
+  for (const ExternalTable& table : external_tables) {
+    PutVarint32(dst, kExternalTable);
+    PutVarint64(dst, table.number.value);
+    PutVarint32(dst, table.origin);
+    PutVarint64(dst, table.origin_number.value);
+  }
 }
 
 Status VersionEdit::DecodeFrom(std::string_view input) {
@@ -94,6 +132,31 @@ Status VersionEdit::DecodeFrom(std::string_view input) {
         if (ok) {
           comparator_name = std::string(name);
         }
+        break;
+      }
+      case kTableStoreId: {
+        std::string_view id;
+        ok = GetLengthPrefixedSlice(&input, &id) && !id.empty();
+        if (ok) {
+          table_store_id = std::string(id);
+        }
+        break;
+      }
+      case kWriter: {
+        WriterTag tag_value;
+        std::string_view id;
+        ok = GetVarint64(&input, &tag_value.epoch) && tag_value.epoch > 0 &&
+             GetLengthPrefixedSlice(&input, &id) && !id.empty();
+        if (ok) {
+          tag_value.id = std::string(id);
+          writer = std::move(tag_value);
+        }
+        break;
+      }
+      case kWalStart: {
+        uint64_t start = 0;
+        ok = GetVarint64(&input, &start) && start > 0;
+        wal_start = start;
         break;
       }
       case kLogNumber: {
@@ -149,6 +212,43 @@ Status VersionEdit::DecodeFrom(std::string_view input) {
         uint64_t size = 0;
         ok = GetFileNumber(&input, &n) && GetVarint64(&input, &size);
         closed_logs.emplace_back(n, size);
+        break;
+      }
+      case kGarbage: {
+        uint32_t kind = 0;
+        GarbageEntry entry;
+        ok = GetVarint32(&input, &kind) && kind >= 1 &&
+             kind <= kMaxGarbageKind && GetVarint64(&input, &entry.first) &&
+             GetVarint64(&input, &entry.last) &&
+             GetVarint64(&input, &entry.since_ms) && entry.first <= entry.last;
+        entry.kind = static_cast<GarbageKind>(kind);
+        if (ok && entry.kind != GarbageKind::kWal) {
+          ok = entry.first == entry.last;  // one table or one manifest
+        }
+        if (ok && entry.kind == GarbageKind::kTable) {
+          ok = entry.first <= kMaxFileNumber;
+        }
+        garbage.push_back(entry);
+        break;
+      }
+      case kOrigin: {
+        Origin origin;
+        std::string_view prefix;
+        std::string_view anchor;
+        ok = GetVarint32(&input, &origin.id) && origin.id >= 1 &&
+             GetLengthPrefixedSlice(&input, &prefix) &&
+             GetLengthPrefixedSlice(&input, &anchor) && !anchor.empty();
+        origin.prefix = std::string(prefix);
+        origin.anchor = std::string(anchor);
+        origins.push_back(std::move(origin));
+        break;
+      }
+      case kExternalTable: {
+        ExternalTable table;
+        ok = GetFileNumber(&input, &table.number) &&
+             GetVarint32(&input, &table.origin) && table.origin >= 1 &&
+             GetFileNumber(&input, &table.origin_number);
+        external_tables.push_back(table);
         break;
       }
       default:

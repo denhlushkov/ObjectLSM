@@ -32,6 +32,10 @@ check() {  # check NAME PID
   if ! wait "$2"; then
     failed=1
     echo "FAILED: $1"
+    # First why: after a crash, the leaks of what was alive fill the tail.
+    grep -nE -A 12 ': Failure$|terminate called|Process terminating' \
+      "$logs/$1.log" | head -n 60
+    echo "--- the end of the log"
     tail -n 60 "$logs/$1.log"
   else
     echo "ok: $1: $(grep -E '^\[  PASSED|runs' "$logs/$1.log" | tail -n 1)"

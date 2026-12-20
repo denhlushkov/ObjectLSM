@@ -1,5 +1,7 @@
 #include "wal/log_writer.h"
 
+#include <vector>
+
 #include "util/coding.h"
 #include "util/crc32.h"
 
@@ -40,6 +42,7 @@ Status Writer::AddRecord(RecordType type, std::string_view key,
   }
   // No default label: -Wswitch reports a record type added later.
   bool known_type = false;
+  size_t max_value_size = limits_.max_value_size;
   switch (type) {
     case RecordType::kPut:
       known_type = true;
@@ -50,6 +53,13 @@ Status Writer::AddRecord(RecordType type, std::string_view key,
       }
       known_type = true;
       break;
+    case RecordType::kBatch:
+      if (!key.empty()) {
+        return Status::InvalidArgument("BATCH record must not carry a key");
+      }
+      max_value_size = limits_.max_batch_size;
+      known_type = true;
+      break;
   }
   if (!known_type) {
     return Status::InvalidArgument("unknown WAL record type");
@@ -57,8 +67,14 @@ Status Writer::AddRecord(RecordType type, std::string_view key,
   if (key.size() > limits_.max_key_size) {
     return Status::InvalidArgument("key exceeds the size limit");
   }
-  if (value.size() > limits_.max_value_size) {
+  if (value.size() > max_value_size) {
     return Status::InvalidArgument("value exceeds the size limit");
+  }
+  if (type == RecordType::kBatch) {
+    std::vector<BatchEntry> entries;
+    if (const char* reason = ParseBatch(value, limits_, &entries)) {
+      return Status::InvalidArgument(reason);
+    }
   }
 
   buffer_.clear();

@@ -3,9 +3,9 @@
 // Thread safety (design doc 2.3): every method may be called from any
 // number of threads at the same time, also while another one calls Close.
 // Only the destruction of the engine must come after every call returned.
-//  * Put and Delete are serialized by an internal mutex: the writes have one
-//    order, the one of the WAL. They wait while the previous MemTable is
-//    being flushed or Level 0 is full.
+//  * Put, Delete and Write are serialized by an internal mutex: the writes
+//    have one order, the one of the WAL. They wait while the previous
+//    MemTable is being flushed or Level 0 is full.
 //  * Get, Scan and NewIterator pin the MemTables and the set of tables
 //    without a lock, and never wait for a writer, a flush or a compaction to
 //    finish. Reads of table files share the block cache and the cache of open
@@ -31,6 +31,7 @@
 #include "lsm/iterator.h"
 #include "lsm/options.h"
 #include "lsm/status.h"
+#include "lsm/write_batch.h"
 
 namespace lsm {
 
@@ -41,28 +42,57 @@ struct EngineStats {
   uint64_t flushes = 0;
   uint64_t compactions = 0;
   uint64_t compaction_entries_dropped = 0;
+  // Level-0 tables that went into Level 1 as they were: with an object
+  // store, a compaction does not rewrite a table that overlaps nothing.
+  uint64_t compaction_tables_moved = 0;
 };
 
 class StorageEngine {
  public:
   // Opens (and with options.create_if_missing creates) the database in
-  // directory db_path, replaying the WAL files of the last session. On
+  // directory db_path, replaying the WAL files of the last session. With an
+  // empty path and options.object_store the database has no directory (a
+  // diskless database, lsm/options.h): Open takes it over from the writer
+  // that had it open, if any, which fails with Fenced from then on. On
   // success *db holds the engine; otherwise it is null, and the status is
-  //  * InvalidArgument: an empty path, options out of range, a database
-  //    created with another comparator, or one that exists or does not exist
-  //    against create_if_missing and error_if_exists;
-  //  * IOError: the database is open already, or a call of the file system
-  //    failed;
-  //  * Corruption: a file of the database is missing (CURRENT, the manifest,
-  //    a table or a WAL), or damaged. No file is changed then. Blocks of the
-  //    tables are checked when they are read, so damage there is reported by
-  //    the read. The end of the newest WAL may be cut off: that is what a
-  //    crash during a write leaves, and only that write is lost;
+  //  * InvalidArgument: an empty path without an object store, options out
+  //    of range, a database created with another comparator, or one that
+  //    exists or does not exist against create_if_missing and
+  //    error_if_exists;
+  //  * IOError: the database is open already (in its directory), or a call
+  //    of the file system or the object store failed;
+  //  * Fenced: another writer took the diskless database over meanwhile;
+  //  * Corruption: a file or an object of the database is missing (CURRENT,
+  //    the manifest, a table or a WAL), or damaged. No file is changed then;
+  //    a diskless database gets only the manifest that claims it. Blocks of
+  //    the tables are checked when they are read, so damage there is
+  //    reported by the read. The end of the newest WAL file may be cut off:
+  //    that is what a crash during a write leaves, and only that write is
+  //    lost;
   //  * NotSupported: a file was written by a newer version.
   // Files that the engine did not write are ignored and kept, whatever their
   // names.
   static Status Open(const std::string& db_path, const Options& options,
                      std::unique_ptr<StorageEngine>* db);
+
+  // Creates a diskless database at options.object_prefix whose state is
+  // checkpoint `checkpoint` of the diskless database at source_prefix, in
+  // the same object store, without copying a table (docs/OBJECT_STORE.md
+  // 8.4); Open it then, as any other. The clone reads those tables where
+  // they are, and writes its own under its prefix. The checkpoint
+  // clone-<its id> of the source keeps them for it, until neither its state
+  // nor a checkpoint of its own uses one of them: then it deletes it. A
+  // clone of a clone does the same in each database that its tables are of.
+  //  * InvalidArgument: options without an object store, or bad ones; a bad
+  //    name; no such checkpoint, also one deleted while it is cloned;
+  //    another comparator; a prefix that holds a database, or is the
+  //    source's;
+  //  * Corruption: a damaged checkpoint;
+  //  * errors of the store. The checkpoint clone-<id> may stay in the source
+  //    then, as after a crash; DeleteCheckpoint drops it.
+  static Status CloneCheckpoint(const Options& options,
+                                const std::string& source_prefix,
+                                const std::string& checkpoint);
 
   StorageEngine() = default;
   StorageEngine(const StorageEngine&) = delete;
@@ -74,8 +104,17 @@ class StorageEngine {
   // kMaxValueSize. After a background error (e.g. a full disk during a
   // flush) every write returns that error; the data written before is safe
   // in the WAL and is recovered by the next Open.
+  // Writes to a diskless database return Fenced once another Open has taken
+  // it over; the engine stops for good then.
   virtual Status Put(std::string_view key, std::string_view value) = 0;
   virtual Status Delete(std::string_view key) = 0;
+
+  // Applies the writes of batch atomically (lsm/write_batch.h): a read sees
+  // all of them or none, and Open after a crash recovers all of them or none.
+  // The batch is one WAL record, synced once with sync_wal. An empty batch
+  // writes nothing. Errors as for Put. A batch whose write failed with an I/O
+  // error may still be recovered by the next Open, but all of it or none.
+  virtual Status Write(const WriteBatch& batch) = 0;
 
   // OK and *value, or NotFound if the key has no value (never written, or
   // deleted; a key above kMaxKeySize was never written). Any other status is
@@ -94,14 +133,53 @@ class StorageEngine {
   virtual std::unique_ptr<Iterator> NewIterator() = 0;
 
   // Makes every write that has returned durable (fsync of the WAL; older WAL
-  // files were synced when they were closed).
+  // files were synced when they were closed). Of a diskless database: waits
+  // until every write that has returned is in an uploaded WAL object.
   virtual Status Sync() = 0;
   // Waits for a flush or a compaction that is running, syncs and closes the
   // WAL, and lets go of the directory. What is not flushed stays in the WAL
   // for the next Open. Returns the first background error, if any. Calls
   // after Close, a second Close among them, return InvalidArgument; only
   // GetStats goes on to work.
+  // A diskless database uploads the writes that are not uploaded yet, and
+  // deletes the garbage that is due (Options::object_gc_delay_ms).
   virtual Status Close() = 0;
+
+  // Of a read-only replica (Options::read_only): catches up with the writer
+  // now, as it does every replica_refresh_ms: reads the newest manifest and
+  // the WAL objects after the ones it has. A read that starts after Refresh
+  // returned sees every write that the writer had uploaded when Refresh
+  // started. Errors of the object store, and Corruption for a damaged or
+  // missing object; the replica keeps what it read before. A replica of a
+  // checkpoint has nothing to catch up: OK. NotSupported on a writer.
+  virtual Status Refresh() = 0;
+
+  // --- Checkpoints of a diskless database (docs/OBJECT_STORE.md 8.3) ------
+  // Flushes the MemTable, then records the state as checkpoint `name`: the
+  // object <object_prefix>checkpoint/<name>, whose tables hold every write
+  // that returned before the call. The writer keeps those tables while the
+  // checkpoint exists, also once compactions replaced them: a replica can
+  // open the checkpoint (Options::checkpoint), and a new database can start
+  // from it without copying them (CloneCheckpoint).
+  //  * InvalidArgument: a name that is not 1 to 128 letters, digits, '.',
+  //    '_' and '-', the first a letter or a digit;
+  //  * AlreadyExists: the name is taken;
+  //  * NotSupported: a replica, or a database with a directory;
+  //  * Fenced: another writer has taken the database over;
+  //  * errors of the store. The checkpoint may exist then; the writer keeps
+  //    its tables all the same, until DeleteCheckpoint or the next Open.
+  virtual Status CreateCheckpoint(const std::string& name) = 0;
+  // Deletes checkpoint `name`; OK if it does not exist. Through the writer,
+  // the tables that only the checkpoint used become garbage at once, and
+  // are deleted object_gc_delay_ms later: a replica that reads the
+  // checkpoint has that long. Through a replica, the writer learns of it
+  // when it lists the checkpoints again: at Open, and while it knows of a
+  // checkpoint, every object_gc_delay_ms (at least a second, at most a
+  // minute). NotSupported on a database with a directory.
+  virtual Status DeleteCheckpoint(const std::string& name) = 0;
+  // The names of the checkpoints, in byte order. NotSupported on a database
+  // with a directory.
+  virtual Status ListCheckpoints(std::vector<std::string>* names) = 0;
 
   // --- Maintenance and test hooks (extensions over the design doc) --------
   // Flushes the MemTable into a Level-0 table and waits for it.

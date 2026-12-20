@@ -22,10 +22,11 @@ class Writer {
   Writer(const Writer&) = delete;
   Writer& operator=(const Writer&) = delete;
 
-  // A record the reader would reject (unknown type, DELETE with a value, a
-  // key or value above the limits) is refused with InvalidArgument; such a
-  // refusal writes nothing and is not sticky. A failed write or sync is
-  // sticky: every later call returns that error.
+  // A record the reader would reject (unknown type, DELETE with a value,
+  // BATCH with a key or with a value that ParseBatch rejects, a key or value
+  // above the limits) is refused with InvalidArgument; such a refusal writes
+  // nothing and is not sticky. A failed write or sync is sticky: every later
+  // call returns that error.
   Status AddRecord(RecordType type, std::string_view key,
                    std::string_view value);
   Status AddPut(std::string_view key, std::string_view value) {
@@ -33,6 +34,10 @@ class Writer {
   }
   Status AddDelete(std::string_view key) {
     return AddRecord(RecordType::kDelete, key, {});
+  }
+  // batch: an encoding of AppendBatchEntry, with at least one entry.
+  Status AddBatch(std::string_view batch) {
+    return AddRecord(RecordType::kBatch, {}, batch);
   }
 
   Status Sync();

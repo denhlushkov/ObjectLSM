@@ -172,6 +172,8 @@ int Execute(lsm::StorageEngine* db, const std::vector<std::string>& args) {
                 static_cast<unsigned long long>(st.compactions));
     std::printf("entries dropped:      %llu\n",
                 static_cast<unsigned long long>(st.compaction_entries_dropped));
+    std::printf("tables moved:         %llu\n",
+                static_cast<unsigned long long>(st.compaction_tables_moved));
     return 0;
   }
   if (cmd == "flush") {

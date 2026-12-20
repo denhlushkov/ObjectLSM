@@ -24,6 +24,12 @@ std::string Status::to_string() const {
     case StatusCode::kNotSupported:
       prefix = "Not supported";
       break;
+    case StatusCode::kAlreadyExists:
+      prefix = "Already exists";
+      break;
+    case StatusCode::kFenced:
+      prefix = "Fenced";
+      break;
   }
   std::string result(prefix);
   if (!msg_.empty()) {
@@ -47,6 +53,10 @@ const char* StatusCodeName(StatusCode code) {
       return "kInvalidArgument";
     case StatusCode::kNotSupported:
       return "kNotSupported";
+    case StatusCode::kAlreadyExists:
+      return "kAlreadyExists";
+    case StatusCode::kFenced:
+      return "kFenced";
   }
   return "kUnknown";
 }

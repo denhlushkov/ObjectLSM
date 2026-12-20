@@ -105,7 +105,7 @@ TEST_F(WalTest, FileHeaderKnownAnswer) {
   OpenWriter();
   ASSERT_OK(writer_->AddDelete("k"));
   EXPECT_EQ(Contents().substr(0, wal::kFileHeaderSize),
-            std::string("LSML\x01\x00\x00\x00", 8));
+            std::string("LSML\x02\x00\x00\x00", 8));
 }
 
 // Layout of design doc 4.1, worked out by hand: every field differs.
@@ -198,7 +198,7 @@ TEST_F(WalTest, LongKeysAndValuesRoundTrip) {
 
 // -------------------------------------------------------------- size limits
 
-constexpr EntryLimits kSmallLimits{16, 32};
+constexpr EntryLimits kSmallLimits{16, 32, 64};
 
 TEST_F(WalTest, RecordAtTheLimitsIsWrittenAndRead) {
   OpenWriter(false, kSmallLimits);
@@ -255,6 +255,278 @@ TEST_F(WalTest, WriterRejectsUnknownType) {
   EXPECT_INVALID_ARGUMENT(
       writer_->AddRecord(static_cast<RecordType>(7), "k", "v"));
   EXPECT_EQ(Contents().size(), 0u);
+}
+
+// ------------------------------------------------------------------ batches
+
+std::string BatchOf(const std::vector<Record>& writes) {
+  std::string batch = wal::EmptyBatch();
+  for (const Record& w : writes) {
+    wal::AppendBatchEntry(w.type, w.key, w.value, &batch);
+  }
+  return batch;
+}
+
+// A batch value of 15 bytes: one PUT of "k" = "v".
+const std::string& OneWrite() {
+  static const std::string batch = BatchOf({{RecordType::kPut, "k", "v"}});
+  return batch;
+}
+
+std::string WithCount(std::string batch, uint32_t count) {
+  EncodeFixed32(batch.data(), count);
+  return batch;
+}
+
+// log_format.h, worked out by hand.
+TEST(WalBatchTest, BatchEncodingKnownAnswer) {
+  const std::string batch = BatchOf(
+      {{RecordType::kPut, "k", "vv"}, {RecordType::kDelete, "abc", ""}});
+  const std::string expected =
+      std::string("\x02\x00\x00\x00", 4) +                      // count 2
+      std::string("\x01\x01\x00\x00\x00\x02\x00\x00\x00", 9) +  // PUT 1, 2
+      "kvv" +
+      std::string("\x02\x03\x00\x00\x00\x00\x00\x00\x00", 9) +  // DELETE 3
+      "abc";
+  EXPECT_EQ(batch, expected);
+  EXPECT_EQ(wal::BatchCount(batch), 2u);
+  EXPECT_EQ(wal::BatchCount(wal::EmptyBatch()), 0u);
+  EXPECT_EQ(wal::EmptyBatch().size(), wal::kBatchCountSize);
+}
+
+TEST(WalBatchTest, ParseBatchReturnsTheEntriesInOrder) {
+  const std::string batch = BatchOf({{RecordType::kPut, "a", "1"},
+                                     {RecordType::kDelete, "b", ""},
+                                     {RecordType::kPut, "", ""},
+                                     {RecordType::kPut, "a", "2"}});
+  std::vector<wal::BatchEntry> entries;
+  ASSERT_EQ(wal::ParseBatch(batch, kDefaultEntryLimits, &entries), nullptr);
+  ASSERT_EQ(entries.size(), 4u);
+  EXPECT_EQ(entries[0].type, RecordType::kPut);
+  EXPECT_EQ(entries[0].key, "a");
+  EXPECT_EQ(entries[0].value, "1");
+  EXPECT_EQ(entries[1].type, RecordType::kDelete);
+  EXPECT_EQ(entries[1].key, "b");
+  EXPECT_EQ(entries[1].value, "");
+  EXPECT_EQ(entries[2].key, "");
+  EXPECT_EQ(entries[3].value, "2");
+  // The entries of an earlier call are replaced.
+  ASSERT_EQ(wal::ParseBatch(OneWrite(), kDefaultEntryLimits, &entries),
+            nullptr);
+  EXPECT_EQ(entries.size(), 1u);
+}
+
+TEST(WalBatchTest, EntryAtTheLimitsIsAccepted) {
+  const std::string batch =
+      BatchOf({{RecordType::kPut, std::string(16, 'k'), std::string(32, 'v')},
+               {RecordType::kDelete, std::string(16, 'k'), ""}});
+  std::vector<wal::BatchEntry> entries;
+  EXPECT_EQ(wal::ParseBatch(batch, kSmallLimits, &entries), nullptr);
+  EXPECT_EQ(entries.size(), 2u);
+}
+
+struct MalformedBatch {
+  const char* what;
+  std::string batch;
+  const char* reason;
+};
+
+// Every way in which a batch value can be malformed, under kSmallLimits.
+std::vector<MalformedBatch> MalformedBatches() {
+  const std::string& one = OneWrite();
+  auto with_byte = [&](size_t at, char c) {
+    std::string b = one;
+    b[at] = c;
+    return b;
+  };
+  auto entry_header = [](char type, uint32_t key_len, uint32_t value_len) {
+    std::string h(1, type);
+    PutFixed32(&h, key_len);
+    PutFixed32(&h, value_len);
+    return h;
+  };
+  return {
+      {"no bytes", "", "batch without a count"},
+      {"part of a count", std::string(3, '\0'), "batch without a count"},
+      {"no entry", wal::EmptyBatch(), "batch without an entry"},
+      {"count above the entries", WithCount(one, 2), "batch entry cut short"},
+      {"count below the entries", WithCount(one + one.substr(4), 1),
+       "bytes after the last batch entry"},
+      {"a byte after the last entry", one + "x",
+       "bytes after the last batch entry"},
+      {"entry header cut short", one.substr(0, 12), "batch entry cut short"},
+      {"entry payload cut short", one.substr(0, one.size() - 1),
+       "batch entry cut short"},
+      {"count of 2^32 - 1", WithCount(one, 0xFFFFFFFFu),
+       "batch entry cut short"},
+      {"entry of type 0", with_byte(4, '\0'), "unknown type of a batch entry"},
+      {"entry of type BATCH", with_byte(4, '\x03'),
+       "unknown type of a batch entry"},
+      {"DELETE entry with a value", with_byte(4, '\x02'),
+       "DELETE batch entry with a value"},
+      {"key above the limit",
+       WithCount(
+           wal::EmptyBatch() + entry_header(1, 17, 0) + std::string(17, 'k'),
+           1),
+       "batch entry length exceeds limit"},
+      {"value above the limit",
+       WithCount(
+           wal::EmptyBatch() + entry_header(1, 1, 33) + std::string(34, 'v'),
+           1),
+       "batch entry length exceeds limit"},
+      {"key length of 2^32 - 1",
+       WithCount(wal::EmptyBatch() + entry_header(1, 0xFFFFFFFFu, 2) + "kv", 1),
+       "batch entry length exceeds limit"},
+  };
+}
+
+TEST(WalBatchTest, MalformedBatchIsRejectedWithItsReason) {
+  for (const MalformedBatch& c : MalformedBatches()) {
+    SCOPED_TRACE(c.what);
+    std::vector<wal::BatchEntry> entries;
+    const char* reason = wal::ParseBatch(c.batch, kSmallLimits, &entries);
+    ASSERT_NE(reason, nullptr);
+    EXPECT_STREQ(reason, c.reason);
+  }
+}
+
+// Lengths up to 2^32 - 1 under limits that allow them: a sum of two lengths
+// must not wrap around.
+TEST(WalBatchTest, LengthsAtTheTopOfTheirRangeAreCutShort) {
+  constexpr EntryLimits kHuge{UINT32_MAX, UINT32_MAX, UINT32_MAX};
+  std::string batch = wal::EmptyBatch();
+  batch.push_back('\x01');
+  PutFixed32(&batch, 0xFFFFFFFFu);
+  PutFixed32(&batch, 0xFFFFFFFFu);
+  batch += "kv";
+  batch = WithCount(batch, 1);
+  std::vector<wal::BatchEntry> entries;
+  EXPECT_STREQ(wal::ParseBatch(batch, kHuge, &entries),
+               "batch entry cut short");
+}
+
+TEST_F(WalTest, BatchRecordIsWrittenAndRead) {
+  OpenWriter();
+  const std::string batch =
+      BatchOf({{RecordType::kPut, "a", "1"}, {RecordType::kDelete, "b", ""}});
+  ASSERT_OK(writer_->AddPut("before", "0"));
+  ASSERT_OK(writer_->AddBatch(batch));
+  ASSERT_OK(writer_->AddDelete("after"));
+  const ReadResult read = ReadLog();
+  EXPECT_OK(read.status);
+  EXPECT_EQ(read.end, LogEnd::kClean);
+  ASSERT_EQ(read.records.size(), 3u);
+  EXPECT_TRUE(
+      SameRecord(read.records[1], Record{RecordType::kBatch, "", batch}));
+  EXPECT_EQ(read.records[2].key, "after");
+  EXPECT_EQ(read.valid_bytes, Contents().size());
+}
+
+TEST_F(WalTest, BatchRecordKnownAnswer) {
+  OpenWriter();
+  ASSERT_OK(writer_->AddBatch(OneWrite()));
+  const std::string record = Contents().substr(wal::kFileHeaderSize);
+  ASSERT_EQ(record.size(), wal::kHeaderSize + 15);
+  EXPECT_EQ(record.substr(wal::kTypeOffset, 9),
+            std::string("\x03\x00\x00\x00\x00\x0f\x00\x00\x00", 9));
+  EXPECT_EQ(record.substr(wal::kHeaderSize), OneWrite());
+}
+
+TEST_F(WalTest, WriterRefusesMalformedBatchesAndStaysUsable) {
+  OpenWriter(false, kSmallLimits);
+  for (const MalformedBatch& c : MalformedBatches()) {
+    SCOPED_TRACE(c.what);
+    const Status s = writer_->AddBatch(c.batch);
+    EXPECT_INVALID_ARGUMENT(s);
+    EXPECT_EQ(s.message(), c.reason);
+  }
+  EXPECT_INVALID_ARGUMENT(
+      writer_->AddRecord(RecordType::kBatch, "k", OneWrite()));
+  EXPECT_EQ(Contents().size(), 0u);
+  ASSERT_OK(writer_->AddBatch(OneWrite()));
+  EXPECT_EQ(ReadLog(kSmallLimits).records.size(), 1u);
+}
+
+// kSmallLimits allows a batch of 64 bytes: a DELETE of a 10-byte key and a
+// PUT of 16 + 16 bytes.
+std::string BatchOfSize(size_t size) {
+  return BatchOf({{RecordType::kDelete, std::string(10, 'd'), ""},
+                  {RecordType::kPut, std::string(16, 'k'),
+                   std::string(size - 4 - 19 - 25, 'v')}});
+}
+
+TEST_F(WalTest, BatchAtTheSizeLimitIsWrittenAndRead) {
+  OpenWriter(false, kSmallLimits);
+  ASSERT_EQ(BatchOfSize(64).size(), 64u);
+  ASSERT_OK(writer_->AddBatch(BatchOfSize(64)));
+  EXPECT_INVALID_ARGUMENT(writer_->AddBatch(BatchOfSize(65)));
+  const ReadResult read = ReadLog(kSmallLimits);
+  EXPECT_OK(read.status);
+  ASSERT_EQ(read.records.size(), 1u);
+  EXPECT_EQ(read.records[0].value, BatchOfSize(64));
+}
+
+// A batch larger than a value is fine; limits that allow no batch (those of
+// the manifest) refuse every one.
+TEST_F(WalTest, BatchLimitIsItsOwn) {
+  OpenWriter(false, kSmallLimits);
+  ASSERT_GT(BatchOfSize(64).size(), kSmallLimits.max_value_size);
+  ASSERT_OK(writer_->AddBatch(BatchOfSize(64)));
+  writer_.reset();
+  constexpr EntryLimits kNoBatches{16, 32, 0};
+  OpenWriter(false, kNoBatches);
+  EXPECT_INVALID_ARGUMENT(writer_->AddBatch(OneWrite()));
+  OpenWriter(false, kSmallLimits);
+  ASSERT_OK(writer_->AddBatch(OneWrite()));
+  const ReadResult read = ReadLog(kNoBatches);
+  EXPECT_TRUE(read.records.empty());
+  EXPECT_CORRUPTION(read.status);
+}
+
+TEST_F(WalTest, CutInsideABatchIsTornTail) {
+  OpenWriter();
+  ASSERT_OK(writer_->AddPut("a", "1"));
+  const size_t before = Contents().size();
+  ASSERT_OK(writer_->AddBatch(
+      BatchOf({{RecordType::kPut, "b", "2"}, {RecordType::kPut, "c", "3"}})));
+  const std::string full = Contents();
+  for (size_t cut = before + 1; cut < full.size(); ++cut) {
+    Overwrite(full.substr(0, cut));
+    const ReadResult read = ReadLog();
+    EXPECT_OK(read.status);
+    EXPECT_EQ(read.records.size(), 1u) << "cut at " << cut;
+    EXPECT_EQ(read.end, LogEnd::kTornTail) << "cut at " << cut;
+    EXPECT_EQ(read.valid_bytes, before);
+  }
+}
+
+// Version 1 had no batches; its logs are still read.
+TEST_F(WalTest, Version1LogIsRead) {
+  OpenWriter();
+  ASSERT_OK(writer_->AddPut("a", "1"));
+  ASSERT_OK(writer_->AddDelete("a"));
+  std::string data = Contents();
+  EncodeFixed32(data.data() + 4, 1);
+  Overwrite(data);
+  const ReadResult read = ReadLog();
+  EXPECT_OK(read.status);
+  EXPECT_EQ(read.end, LogEnd::kClean);
+  EXPECT_EQ(read.records.size(), 2u);
+}
+
+TEST_F(WalTest, BatchInAVersion1LogIsAnUnknownType) {
+  OpenWriter();
+  ASSERT_OK(writer_->AddPut("a", "1"));
+  ASSERT_OK(writer_->AddBatch(OneWrite()));
+  std::string data = Contents();
+  EncodeFixed32(data.data() + 4, 1);
+  Overwrite(data);
+  const ReadResult read = ReadLog();
+  EXPECT_EQ(read.records.size(), 1u);
+  EXPECT_CORRUPTION(read.status);
+  EXPECT_NE(read.status.message().find("unknown record type"),
+            std::string::npos)
+      << read.status;
 }
 
 // ------------------------------------------------- damaged logs (U-05)
@@ -335,9 +607,36 @@ TEST_F(WalFieldTest, DeleteWithValueIsCorruption) {
 TEST_F(WalFieldTest, UnknownTypeIsCorruption) {
   const size_t second = WriteThree();
   std::string data = Contents();
-  data[second + wal::kTypeOffset] = 0x03;
+  data[second + wal::kTypeOffset] = 0x04;
   FixRecordCrcs(&data, second);
   ExpectCorruptionAfterFirst(data, "unknown record type");
+}
+
+// A record with intact checksums whose writes do not decode, the reason
+// named in the status.
+TEST_F(WalFieldTest, MalformedBatchIsCorruption) {
+  for (const MalformedBatch& c : MalformedBatches()) {
+    SCOPED_TRACE(c.what);
+    const size_t second = WriteThree();
+    std::string data = Contents().substr(0, second);
+    wal::EncodeRecord(RecordType::kBatch, "", c.batch, &data);
+    wal::EncodeRecord(RecordType::kPut, "third", "3", &data);
+    ExpectCorruptionAfterFirst(data, c.reason);
+  }
+}
+
+TEST_F(WalFieldTest, BatchWithAKeyIsCorruption) {
+  const size_t second = WriteThree();
+  std::string data = Contents().substr(0, second);
+  wal::EncodeRecord(RecordType::kBatch, "k", OneWrite(), &data);
+  ExpectCorruptionAfterFirst(data, "BATCH record with a key");
+}
+
+TEST_F(WalFieldTest, BatchAboveTheSizeLimitIsCorruption) {
+  const size_t second = WriteThree();
+  std::string data = Contents().substr(0, second);
+  wal::EncodeRecord(RecordType::kBatch, "", BatchOfSize(65), &data);
+  ExpectCorruptionAfterFirst(data, "record length exceeds limit");
 }
 
 TEST_F(WalFieldTest, KeyLengthAboveLimitIsCorruption) {
@@ -378,7 +677,7 @@ TEST_F(WalTest, OtherFormatVersionIsNotSupported) {
   OpenWriter();
   ASSERT_OK(writer_->AddPut("k", "v"));
   std::string data = Contents();
-  for (const uint32_t version : {0, 2}) {
+  for (const uint32_t version : {0, 3}) {
     SCOPED_TRACE(version);
     EncodeFixed32(data.data() + 4, version);
     Overwrite(data);
@@ -667,6 +966,15 @@ class WalRandomDamageTest : public WalTest {
       if (r.type == RecordType::kPut) {
         r.value = test::RandomBytes(&rnd, rnd.Uniform(60));
       }
+      if (rnd.OneIn(5)) {  // a batch of up to four writes
+        std::vector<Record> writes;
+        const uint64_t n = 1 + rnd.Uniform(4);
+        for (uint64_t w = 0; w < n; ++w) {
+          writes.push_back({RecordType::kPut, r.key + "-" + std::to_string(w),
+                            test::RandomBytes(&rnd, rnd.Uniform(30))});
+        }
+        r = {RecordType::kBatch, "", BatchOf(writes)};
+      }
       ASSERT_OK(writer_->AddRecord(r.type, r.key, r.value));
       written_.push_back(r);
       offset += EncodedSize(r.key, r.value);
@@ -709,6 +1017,12 @@ TEST_F(WalRandomDamageTest, ChangedBytesAreCorruptionAfterExactPrefix) {
       const char old = damaged[pos];
       damaged[pos] = static_cast<char>(old ^ (1 + rnd.Uniform(255)));
       first = std::min(first, pos);
+    }
+    const uint32_t version = DecodeFixed32(damaged.data() + 4);
+    if (version != wal::kFormatVersion &&
+        version >= wal::kOldestFormatVersion &&
+        version <= wal::kFormatVersion) {
+      continue;  // another version that is read (Version1LogIsRead)
     }
     Overwrite(damaged);
     const ReadResult read = ReadLog();

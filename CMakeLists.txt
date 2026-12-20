@@ -26,6 +26,9 @@ option(LSM_MULL "Mutation testing of the core library with Mull (clang)" OFF)
 set(LSM_MULL_PLUGIN "" CACHE FILEPATH
   "Mull IR frontend plugin, e.g. /usr/lib/mull-ir-frontend-17")
 option(LSM_WERROR "Treat compiler warnings as errors" OFF)
+set(LSM_WITH_CURL "AUTO" CACHE STRING
+  "HTTP client of the S3 store on libcurl: AUTO (if found), ON or OFF")
+set_property(CACHE LSM_WITH_CURL PROPERTY STRINGS AUTO ON OFF)
 set(LSM_SANITIZE "" CACHE STRING
   "Comma separated list of sanitizers (e.g. address,undefined or thread)")
 
@@ -86,11 +89,21 @@ add_library(lsm STATIC
   src/util/hash.cc
   src/util/iterator.cc
   src/util/status.cc
+  src/util/sha256.cc
   src/env/env.cc
   src/env/env_std.cc
   src/env/mem_env.cc
+  src/objstore/object_store.cc
+  src/objstore/mem_object_store.cc
+  src/objstore/local_object_store.cc
+  src/objstore/cached_object_store.cc
+  src/objstore/http.cc
+  src/objstore/s3_signer.cc
+  src/objstore/s3_xml.cc
+  src/objstore/s3_object_store.cc
   src/format/dbformat.cc
   src/db/filename.cc
+  src/db/object_log.cc
   src/db/builder.cc
   src/db/version_edit.cc
   src/db/version_set.cc
@@ -98,9 +111,16 @@ add_library(lsm STATIC
   src/db/recovery.cc
   src/db/db_iter.cc
   src/db/db_impl.cc
+  src/db/db_replica.cc
+  src/db/db_checkpoint.cc
+  src/db/checkpoint.cc
+  src/db/clone.cc
+  src/db/write_batch.cc
+  src/db/table_store.cc
   src/compaction/merging_iterator.cc
   src/compaction/compaction.cc
   src/memtable/memtable.cc
+  src/wal/log_format.cc
   src/wal/log_writer.cc
   src/wal/log_reader.cc
   src/filter/bloom_filter.cc
@@ -111,6 +131,7 @@ add_library(lsm STATIC
   src/sstable/block.cc
   src/sstable/table_builder.cc
   src/sstable/table.cc
+  src/sstable/buffered_file.cc
 )
 target_include_directories(lsm
   PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -118,6 +139,26 @@ target_include_directories(lsm
 target_link_libraries(lsm
   PUBLIC  Threads::Threads
   PRIVATE lsm_compile_options)
+
+# The libcurl client of the S3 store (lsm/http.h). Without it the S3 store
+# still builds, and takes an HttpClient of the application.
+set(LSM_HAVE_CURL OFF)
+if(NOT LSM_WITH_CURL STREQUAL "OFF")
+  if(LSM_WITH_CURL STREQUAL "ON")
+    find_package(CURL REQUIRED)
+  else()
+    find_package(CURL QUIET)
+  endif()
+  if(CURL_FOUND)
+    target_sources(lsm PRIVATE src/objstore/curl_http_client.cc)
+    target_link_libraries(lsm PRIVATE CURL::libcurl)
+    target_compile_definitions(lsm PRIVATE LSM_WITH_CURL)
+    set(LSM_HAVE_CURL ON)
+    message(STATUS "lsm-hdv: S3 over libcurl ${CURL_VERSION_STRING}")
+  else()
+    message(STATUS "lsm-hdv: no libcurl; the S3 store needs an HttpClient")
+  endif()
+endif()
 
 if(LSM_MULL)
   # Mutants are taken from the core sources only (mull.yml excludes tests,
