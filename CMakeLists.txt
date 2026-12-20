@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(lsm_hdv
+project(objectlsm
   VERSION 0.2.0
   DESCRIPTION "Embedded LSM-tree key-value storage engine"
   LANGUAGES CXX)
@@ -154,9 +154,9 @@ if(NOT LSM_WITH_CURL STREQUAL "OFF")
     target_link_libraries(lsm PRIVATE CURL::libcurl)
     target_compile_definitions(lsm PRIVATE LSM_WITH_CURL)
     set(LSM_HAVE_CURL ON)
-    message(STATUS "lsm-hdv: S3 over libcurl ${CURL_VERSION_STRING}")
+    message(STATUS "ObjectLSM: S3 over libcurl ${CURL_VERSION_STRING}")
   else()
-    message(STATUS "lsm-hdv: no libcurl; the S3 store needs an HttpClient")
+    message(STATUS "ObjectLSM: no libcurl; the S3 store needs an HttpClient")
   endif()
 endif()
 

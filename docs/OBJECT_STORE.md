@@ -1,7 +1,7 @@
 # Object storage backend
 
-This document describes how lsm-hdv moves its data into an object store such
-as Amazon S3 or an S3-compatible service (MinIO, Garage, Ceph RGW and
+This document describes how ObjectLSM moves its data into an object store
+such as Amazon S3 or an S3-compatible service (MinIO, Garage, Ceph RGW and
 others), and what exists so far. The engine's original design, in Ukrainian,
 is [DESIGN.md](DESIGN.md).
 

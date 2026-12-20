@@ -44,7 +44,7 @@ Status NewCurlHttpClient(const CurlHttpOptions& /*options*/,
                          std::unique_ptr<HttpClient>* result) {
   result->reset();
   return Status::NotSupported(
-      "this build of lsm-hdv has no libcurl (LSM_WITH_CURL): pass an "
+      "this build of ObjectLSM has no libcurl (LSM_WITH_CURL): pass an "
       "HttpClient of your own");
 }
 

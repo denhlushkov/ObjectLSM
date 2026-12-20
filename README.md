@@ -1,7 +1,8 @@
-# lsm-hdv
+# ObjectLSM
 
-An embedded LSM-tree key-value storage engine written in C++20, with no
-runtime dependencies (libcurl is optional, for the S3 store).
+An embedded LSM-tree key-value storage engine written in C++20 that keeps
+its data in an object store such as Amazon S3, or in a directory on a local
+disk. It has no runtime dependencies (libcurl is optional, for the S3 store).
 
 The design document, in Ukrainian, is [docs/DESIGN.md](docs/DESIGN.md).
 Section 9 of it records what is implemented, the decisions and format
@@ -362,5 +363,5 @@ libFuzzer on every target, Mull and the benchmarks. It starts on a push to
 
 ## License
 
-lsm-hdv is licensed under the [Apache License, Version 2.0](LICENSE).
+ObjectLSM is licensed under the [Apache License, Version 2.0](LICENSE).
 Copyright 2026 Denys Hlushkov; see [NOTICE](NOTICE).

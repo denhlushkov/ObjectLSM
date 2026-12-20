@@ -97,7 +97,7 @@ Status ObjectStore::Get(const std::string& key, std::string* data) {
 
 Status CheckConditionalWrites(ObjectStore& store, const std::string& key) {
   static constexpr std::string_view kFirst =
-      "lsm-hdv: a check of conditional writes";
+      "ObjectLSM: a check of conditional writes";
   Status s = store.Put(key, kFirst, WriteMode::kIfAbsent);
   if (s.is_already_exists()) {
     // This check's own object, if the answer was lost and the store retried
@@ -111,7 +111,7 @@ Status CheckConditionalWrites(ObjectStore& store, const std::string& key) {
   if (!s.ok()) {
     return s;
   }
-  s = store.Put(key, "lsm-hdv: a second write", WriteMode::kIfAbsent);
+  s = store.Put(key, "ObjectLSM: a second write", WriteMode::kIfAbsent);
   if (s.ok()) {
     s = Status::NotSupported(
         "the store ignores conditional writes: a second write of " + key +
