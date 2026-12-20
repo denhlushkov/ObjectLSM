@@ -526,7 +526,13 @@ TEST_F(DiskCacheTest, ReadsSeeOneVersionWhileTheObjectChanges) {
       }
     });
   }
-  for (int i = 0; i < 300; ++i) {
+  // Until the readers have read as well: under load, 300 writes may be over
+  // before their threads run.
+  const auto until =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  for (int i = 0; i < 300 || (reads.load() < 20 &&
+                              std::chrono::steady_clock::now() < until);
+       ++i) {
     if (i % 25 == 24) {
       EXPECT_OK(cache_->Delete("k.sst"));
     }

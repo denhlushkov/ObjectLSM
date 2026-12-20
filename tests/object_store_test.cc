@@ -593,7 +593,13 @@ TEST_P(ObjectStoreContractTest, ReaderSeesAWholeObjectWhileItIsReplaced) {
       }
     }
   });
-  for (int i = 0; i < 200; ++i) {
+  // Until the reader has read as well: in memory, 200 writes may be over
+  // before its thread runs.
+  const auto until =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  for (int i = 0; i < 200 || (reads.load() < 20 &&
+                              std::chrono::steady_clock::now() < until);
+       ++i) {
     const bool big = i % 2 == 0;
     EXPECT_OK(store_->Put(
         "k", std::string(big ? kSize : kSize / 2, big ? 'a' : 'b')));
