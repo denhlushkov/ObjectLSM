@@ -409,6 +409,60 @@ TEST_F(DisklessTest, LaterOpenDeletesGarbageWhoseDelayHasPassed) {
   EXPECT_EQ(ScanAll(db_.get()), model_);
 }
 
+// The clock of the writer before was ahead, or the clock stepped back since:
+// garbage from the future counts from the moment a writer finds it.
+TEST_F(DisklessTest, GarbageFromTheFutureWaitsNoLongerThanTheDelay) {
+  test::TurnOffAutomaticCompaction(&options_);
+  OneTablePerFlush();
+  options_.object_gc_delay_ms = kMaxObjectGcDelayMs;
+  Open();
+  Fill(200, 40);
+  ASSERT_OK(db_->FlushMemTable());
+  Overlap();
+  ASSERT_OK(db_->CompactAll());  // the two tables of the flushes are garbage
+  ASSERT_OK(db_->Close());
+  db_.reset();
+  ASSERT_EQ(TableObjects(store_.get()).size(), 3u);
+  VersionEdit state = NewestManifest(store_.get());
+  ASSERT_FALSE(state.garbage.empty());
+  for (GarbageEntry& entry : state.garbage) {
+    entry.since_ms = UINT64_MAX;
+  }
+  const uint64_t last =
+      LogObjects(store_.get(), ManifestObjectDir(kPrefix)).back();
+  ASSERT_OK(CreateObject(*store_, ManifestObjectKey(kPrefix, last + 1),
+                         EncodeManifestObject(state), nullptr));
+
+  // Without a delay it goes at once.
+  auto copy = LoadObjects(SaveObjects(store_.get()));
+  Options at_once = options_;
+  at_once.object_store = copy.get();
+  at_once.object_gc_delay_ms = 0;
+  std::unique_ptr<StorageEngine> db;
+  ASSERT_OK(OpenDiskless(at_once, &db));
+  EXPECT_EQ(TableObjects(copy.get()).size(), 1u);
+  EXPECT_EQ(ScanAll(db.get()), model_);
+  ASSERT_OK(db->Close());
+
+  // With one it waits, from now on (give or take an hour: the clock of this
+  // machine may step as well).
+  constexpr uint64_t kHour = 3600 * 1000;
+  const uint64_t before = WallClockMs();
+  Open();
+  EXPECT_EQ(TableObjects(store_.get()).size(), 3u);
+  ASSERT_OK(db_->Put("a", "1"));
+  ASSERT_OK(db_->FlushMemTable());  // its manifest records the new time
+  size_t tables = 0;
+  for (const GarbageEntry& entry : NewestManifest(store_.get()).garbage) {
+    if (entry.kind == GarbageKind::kTable) {
+      ++tables;
+      EXPECT_GT(entry.since_ms, before - kHour);
+      EXPECT_LT(entry.since_ms, before + kHour);
+    }
+  }
+  EXPECT_EQ(tables, 2u);
+}
+
 TEST_F(DisklessTest, TableThatAReadUsesIsKeptUntilTheReadEnds) {
   test::TurnOffAutomaticCompaction(&options_);
   OneTablePerFlush();

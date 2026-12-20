@@ -476,11 +476,6 @@ constexpr std::chrono::milliseconds kGarbageUsedRecheck{100};
 constexpr std::chrono::milliseconds kGarbageRetry{1000};
 constexpr std::chrono::milliseconds kGarbageMaxSleep{60000};
 
-uint64_t DueMs(const GarbageEntry& entry, uint64_t delay_ms) {
-  return entry.since_ms > UINT64_MAX - delay_ms ? UINT64_MAX
-                                                : entry.since_ms + delay_ms;
-}
-
 }  // namespace
 
 void DBImpl::GarbageThread() {
@@ -518,11 +513,14 @@ std::optional<std::chrono::milliseconds> DBImpl::CollectGarbage(
   std::vector<GarbageEntry> due;
   std::vector<GarbageEntry> keep;
   const uint64_t now = WallClockMs();
-  for (const GarbageEntry& entry : versions_->garbage()) {
+  for (GarbageEntry entry : versions_->garbage()) {
     if (!GarbageEntryValid(entry)) {
       continue;  // never deleted, and dropped
     }
-    if (DueMs(entry, delay) <= now && !GarbageEntryUsed(entry)) {
+    // One from the future, after the clock stepped back or by the clock of
+    // a writer before this one, became garbage now at the latest.
+    entry.since_ms = std::min(entry.since_ms, now);
+    if (entry.since_ms + delay <= now && !GarbageEntryUsed(entry)) {
       due.push_back(entry);
     } else {
       keep.push_back(entry);
@@ -553,7 +551,7 @@ std::optional<std::chrono::milliseconds> DBImpl::CollectGarbage(
     if (entry.kind == GarbageKind::kTable && TableProtected(entry.first)) {
       continue;  // waits for the deletion of a checkpoint, which wakes it
     }
-    const uint64_t due_ms = DueMs(entry, delay);
+    const uint64_t due_ms = entry.since_ms + delay;
     std::chrono::milliseconds wait = kGarbageUsedRecheck;
     if (due_ms > later) {
       wait = std::chrono::milliseconds(

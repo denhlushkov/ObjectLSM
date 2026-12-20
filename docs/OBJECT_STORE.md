@@ -680,8 +680,9 @@ process reads it):
   the state uses (the engine never writes one) is dropped, and nothing is
   deleted for it.
 - The clocks of the writers that follow one another should agree to well
-  within the delay: one behind deletes later, one ahead earlier, by the
-  difference.
+  within the delay: one ahead deletes earlier, by the difference. One
+  behind finds garbage from the future, as after a clock that stepped back:
+  it counts from that moment on, so it waits at most the delay again.
 
 ### 8.2. Read-only replicas
 
@@ -890,8 +891,9 @@ options.object_store = cached.get();
   delay, and that every manifest records the garbage; a later `Open`
   deletes what an earlier writer left; a table that a read uses is kept
   until the read ends; garbage of a manifest not checked yet waits for the
-  check; a failed delete is tried again; a list that names what the state
-  uses deletes nothing; a compaction moves the tables that overlap nothing.
+  check; garbage from the future waits no longer than the delay; a failed
+  delete is tried again; a list that names what the state uses deletes
+  nothing; a compaction moves the tables that overlap nothing.
 - [tests/engine_replica_test.cc](../tests/engine_replica_test.cc): a
   replica reads what was uploaded and catches up on `Refresh` and in the
   background, follows flushes, compactions and the next writer, writes
@@ -952,6 +954,9 @@ options.object_store = cached.get();
   took for another writer's. The writer deleted its checkpoint and was
   `Fenced` for good, with nobody else there. Two tests hold a flush, and a
   flush and then a takeover, at that moment.
+- A fifth came from a machine whose clock steps back half a second twice a
+  minute: what had become garbage before a step was from the future after
+  it, and stayed until the clock had caught up, also with no delay (8.1).
 - The fault-injecting store calls its hook outside its lock, and the hook
   may now be set while the engine's threads make requests: TSan found a
   test that set it while the garbage collector deleted.
