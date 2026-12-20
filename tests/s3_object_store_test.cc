@@ -734,11 +734,10 @@ class CurlS3Test : public ::testing::Test {
   void SetUp() override {
     fake_->CreateBucket(kBucket);
     ASSERT_OK(server_.Start());
-    CurlHttpOptions http_options;
-    http_options.connect_timeout_ms = 2000;
-    http_options.stall_timeout_ms = 2000;
+    // The default timeouts: under valgrind the server takes seconds to check
+    // the hash of a part, and no byte moves meanwhile.
     std::unique_ptr<HttpClient> http;
-    ASSERT_OK(NewCurlHttpClient(http_options, &http));
+    ASSERT_OK(NewCurlHttpClient(CurlHttpOptions(), &http));
     options_.endpoint = server_.endpoint();
     options_.bucket = kBucket;
     options_.credentials = {"AKIDFAKE", "fake/secret+key", ""};

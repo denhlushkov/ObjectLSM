@@ -488,13 +488,14 @@ TEST_F(ReplicaTest, ReadersSeeAPrefixOfTheWritesWhileItCatchesUp) {
       }
     }
   });
+  // Not ASSERT: the thread has to be joined.
   for (int i = 1; i < kWrites; ++i) {
-    ASSERT_OK(writer_->Put(test::NumberKey(i), std::string(100, 'v')));
+    EXPECT_OK(writer_->Put(test::NumberKey(i), std::string(100, 'v')));
     if (i % 100 == 0) {
-      ASSERT_OK(writer_->Sync());
+      EXPECT_OK(writer_->Sync());
     }
   }
-  ASSERT_OK(writer_->Sync());
+  EXPECT_OK(writer_->Sync());
   EXPECT_TRUE(Eventually(
       [&] { return replica_->GetStats().last_sequence == kWrites; }));
   done = true;

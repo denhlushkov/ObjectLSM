@@ -597,7 +597,8 @@ TEST_F(CheckpointTest, CheckpointsWhileWritesGoOnHoldAPrefixOfThem) {
   for (int c = 0; c < 5; ++c) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
     before.push_back(written.load());
-    ASSERT_OK(writer_->CreateCheckpoint("c" + std::to_string(c)));
+    // Not ASSERT: the thread has to be joined.
+    EXPECT_OK(writer_->CreateCheckpoint("c" + std::to_string(c)));
   }
   writer.join();
   for (int c = 0; c < 5; ++c) {
