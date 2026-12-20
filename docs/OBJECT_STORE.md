@@ -757,7 +757,9 @@ first a letter or a digit; a name that is taken is `AlreadyExists`.
 - **A writer that was taken over** may write a checkpoint after the new
   writer listed them, which then does not keep its tables. So after the
   write, the writer checks that no newer manifest exists; if one does, it
-  deletes the checkpoint and returns `Fenced`.
+  deletes the checkpoint and returns `Fenced`. A manifest that its own
+  background thread wrote during the check does not count: it checks again
+  after that one.
 - A write whose answer was lost is read back. After a failed attempt the
   writer keeps the tables until an attempt succeeds, until
   `DeleteCheckpoint` deletes that name, or until it is opened again: the
@@ -945,6 +947,11 @@ options.object_store = cached.get();
   let the tables of that attempt go, though its write could still arrive
   (8.3). Now only checkpoints that existed are let go when a listing lacks
   them.
+- The next run there found a fourth: a flush that ended while
+  `CreateCheckpoint` checked for a newer manifest wrote one, which the check
+  took for another writer's. The writer deleted its checkpoint and was
+  `Fenced` for good, with nobody else there. Two tests hold a flush, and a
+  flush and then a takeover, at that moment.
 - The fault-injecting store calls its hook outside its lock, and the hook
   may now be set while the engine's threads make requests: TSan found a
   test that set it while the garbage collector deleted.

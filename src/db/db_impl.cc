@@ -448,12 +448,19 @@ Status DBImpl::CheckNoNewerWriter(std::unique_lock<std::mutex>& lock) {
   // The writer that takes the database over keeps its last manifest, so this
   // finds it, also after it deleted the manifest that this one replaced, and
   // so let this one's next manifest in, which no writer reads.
-  const uint64_t manifest = versions_->object_manifest();
-  lock.unlock();
-  Status s = CheckNoNewerManifest(*options_.object_store,
-                                  options_.object_prefix, manifest);
-  lock.lock();
-  return s;
+  while (true) {
+    const uint64_t manifest = versions_->object_manifest();
+    lock.unlock();
+    Status s = CheckNoNewerManifest(*options_.object_store,
+                                    options_.object_prefix, manifest);
+    lock.lock();
+    // While CreateCheckpoint lists, the background thread may write a
+    // manifest of this writer, which the listing then finds: look again
+    // after that one. It writes them under the mutex, so it counts already.
+    if (!s.is_fenced() || versions_->object_manifest() == manifest) {
+      return s;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "db/object_log.h"
@@ -99,6 +100,29 @@ class CheckpointTest : public ::testing::Test {
         model_[key] = value;
       }
     }
+  }
+
+  // Calls f once, before the listing of manifest/ that CreateCheckpoint
+  // makes on this thread after it wrote checkpoint "a".
+  void BeforeTheCheckForANewerWriter(std::function<void()> f) {
+    const auto caller = std::this_thread::get_id();
+    auto written = std::make_shared<bool>(false);  // of this thread only
+    writer_store_.SetHook([f = std::move(f), caller, written](
+                              ObjectOp op, const std::string& key) {
+      if (std::this_thread::get_id() != caller) {
+        return;
+      }
+      if (op == ObjectOp::kWrite && key == CheckpointKey("a")) {
+        *written = true;
+      } else if (op == ObjectOp::kList && *written &&
+                 key == std::string(kPrefix) + "manifest/") {
+        *written = false;
+        f();
+      }
+    });
+  }
+  static std::string CheckpointKey(const std::string& name) {
+    return std::string(kPrefix) + "checkpoint/" + name;
   }
 
   size_t LiveTables() const {
@@ -323,6 +347,51 @@ TEST_F(CheckpointTest, WriterTakenOverDeletesTheCheckpointItWrote) {
   EXPECT_TRUE(names.empty());
   EXPECT_FENCED(writer_->Put("k", "v"));
   writer_.reset();  // before next, which the hook uses
+  EXPECT_EQ(ScanAll(next.get()), model_);
+}
+
+// After it wrote the checkpoint, the writer looks for a newer manifest: of
+// another writer, which has taken the database over. One that its own
+// background thread wrote meanwhile, for a flush, is none.
+TEST_F(CheckpointTest, FlushDuringTheCheckForANewerWriterDoesNotFence) {
+  OpenWriter();
+  Write(100, 1);
+  const KVMap at_a = model_;
+  int flushes = 0;
+  BeforeTheCheckForANewerWriter([&] {
+    ++flushes;
+    ASSERT_OK(writer_->Put("later", "1"));
+    ASSERT_OK(writer_->FlushMemTable());
+  });
+  EXPECT_OK(writer_->CreateCheckpoint("a"));
+  writer_store_.SetHook(nullptr);
+  EXPECT_EQ(flushes, 1);
+  EXPECT_EQ(ReadCheckpoint("a"), at_a);
+  model_["later"] = "1";
+  Write(100, 2);  // not fenced
+  ASSERT_OK(writer_->FlushMemTable());
+  EXPECT_EQ(ScanAll(writer_.get()), model_);
+}
+
+// Its own manifest does not hide the one of another writer after it.
+TEST_F(CheckpointTest, TakeoverAfterAFlushDuringTheCheckIsFoundOut) {
+  OpenWriter();
+  Write(100, 1);
+  Options next_options = options_;
+  next_options.object_store = store_.get();
+  std::unique_ptr<StorageEngine> next;
+  BeforeTheCheckForANewerWriter([&] {
+    ASSERT_OK(writer_->Put("later", "1"));
+    ASSERT_OK(writer_->FlushMemTable());
+    ASSERT_OK(StorageEngine::Open("", next_options, &next));
+  });
+  EXPECT_FENCED(writer_->CreateCheckpoint("a"));
+  writer_store_.SetHook(nullptr);
+  ASSERT_NE(next, nullptr);
+  std::vector<std::string> names;
+  ASSERT_OK(next->ListCheckpoints(&names));
+  EXPECT_TRUE(names.empty());
+  model_["later"] = "1";
   EXPECT_EQ(ScanAll(next.get()), model_);
 }
 
