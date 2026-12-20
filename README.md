@@ -4,7 +4,7 @@ An embedded LSM-tree key-value storage engine written in C++20 that keeps
 its data in an object store such as Amazon S3, or in a directory on a local
 disk. It has no runtime dependencies (libcurl is optional, for the S3 store).
 
-The design document, in Ukrainian, is [docs/DESIGN.md](docs/DESIGN.md).
+The design document is [docs/DESIGN.md](docs/DESIGN.md).
 Section 9 of it records what is implemented, the decisions and format
 details fixed during implementation, the mapping of tests to the
 verification catalogue, and the results of the quality gates.
