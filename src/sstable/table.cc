@@ -1,5 +1,6 @@
 #include "sstable/table.h"
 
+#include <algorithm>
 #include <cassert>
 
 #include "filter/bloom_filter.h"
@@ -18,16 +19,33 @@ void TableBlockCache::MakeKey(uint64_t block_offset, char* key) const {
 
 Status Table::Open(const TableOptions& options,
                    std::unique_ptr<RandomAccessFile> file, uint64_t file_size,
-                   LRUCache* block_cache, std::shared_ptr<Table>* table) {
+                   LRUCache* block_cache, std::shared_ptr<Table>* table,
+                   size_t tail_read) {
   table->reset();
   if (file_size < Footer::kEncodedLength) {
     return Status::Corruption("file is too short to be an sstable");
   }
 
+  BufferedFile meta(file.get(), /*max_readahead=*/0);
+  Status s;
+  if (tail_read > 0) {
+    const uint64_t tail =
+        std::clamp<uint64_t>(tail_read, Footer::kEncodedLength, file_size);
+    s = meta.Prefetch(file_size - tail, static_cast<size_t>(tail) + 1);
+    if (!s.ok()) {
+      return s;
+    }
+    if (meta.buffer_end() != file_size) {
+      return Status::Corruption(
+          (meta.buffer_end() > file_size ? "is longer than "
+                                         : "is shorter than ") +
+          std::to_string(file_size) + " bytes, its size in the manifest");
+    }
+  }
   char footer_space[Footer::kEncodedLength];
   std::string_view footer_input;
-  Status s = file->Read(file_size - Footer::kEncodedLength,
-                        Footer::kEncodedLength, &footer_input, footer_space);
+  s = meta.Read(file_size - Footer::kEncodedLength, Footer::kEncodedLength,
+                &footer_input, footer_space);
   if (!s.ok()) {
     return s;
   }
@@ -59,18 +77,24 @@ Status Table::Open(const TableOptions& options,
       filter_handle.size() > 0 && options.comparator->EqualKeysHaveEqualBytes();
   // TableBuilder writes the filter block right before the index block: one
   // read gets both.
-  BufferedFile meta(file.get(), /*max_readahead=*/0);
-  if (read_filter && BlockInRange(filter_handle, data_limit) &&
+  const bool adjacent =
+      read_filter && BlockInRange(filter_handle, data_limit) &&
       BlockInRange(index_handle, data_limit) &&
       filter_handle.offset() + filter_handle.size() + kBlockTrailerSize ==
-          index_handle.offset()) {
+          index_handle.offset();
+  if (tail_read > 0) {
+    if (BlockInRange(index_handle, data_limit)) {
+      s = meta.ExtendBack(adjacent ? filter_handle.offset()
+                                   : index_handle.offset());
+    }
+  } else if (adjacent) {
     s = meta.Prefetch(
         filter_handle.offset(),
         static_cast<size_t>(index_handle.offset() + index_handle.size() +
                             kBlockTrailerSize - filter_handle.offset()));
-    if (!s.ok()) {
-      return s;
-    }
+  }
+  if (!s.ok()) {
+    return s;
   }
   std::string index_contents;
   s = ReadBlock(&meta, data_limit, index_handle,
@@ -78,8 +102,8 @@ Status Table::Open(const TableOptions& options,
   if (!s.ok()) {
     return s;
   }
-  std::shared_ptr<const Block> index_block;
-  s = Block::Create(std::move(index_contents), &index_block);
+  TableIndex index;
+  s = Block::Create(std::move(index_contents), &index.index_block);
   if (!s.ok()) {
     return Status::Corruption("malformed index block: " + s.message());
   }
@@ -93,21 +117,30 @@ Status Table::Open(const TableOptions& options,
     }
   }
 
-  table->reset(new Table(options, std::move(file), file_size, block_cache,
-                         std::move(index_block), std::move(filter)));
+  index.filter = std::make_shared<const std::string>(std::move(filter));
+
+  *table = FromIndex(options, std::move(file), file_size, block_cache,
+                     std::move(index));
   return Status::OK();
+}
+
+std::shared_ptr<Table> Table::FromIndex(const TableOptions& options,
+                                        std::unique_ptr<RandomAccessFile> file,
+                                        uint64_t file_size,
+                                        LRUCache* block_cache,
+                                        TableIndex index) {
+  return std::shared_ptr<Table>(new Table(options, std::move(file), file_size,
+                                          block_cache, std::move(index)));
 }
 
 Table::Table(const TableOptions& options,
              std::unique_ptr<RandomAccessFile> file, uint64_t file_size,
-             LRUCache* cache, std::shared_ptr<const Block> index_block,
-             std::string filter)
+             LRUCache* cache, TableIndex index)
     : options_(options),
       file_(std::move(file)),
       file_size_(file_size),
       cache_(cache),
-      index_block_(std::move(index_block)),
-      filter_(std::move(filter)) {}
+      index_(std::move(index)) {}
 
 Table::~Table() = default;
 
@@ -116,10 +149,10 @@ std::string_view Table::FilterKey(std::string_view key) const {
 }
 
 bool Table::KeyMayMatch(std::string_view key) const {
-  if (filter_.empty()) {
+  if (index_.filter->empty()) {
     return true;
   }
-  return BloomFilterPolicy::KeyMayMatch(FilterKey(key), filter_);
+  return BloomFilterPolicy::KeyMayMatch(FilterKey(key), *index_.filter);
 }
 
 Status Table::ReadDataBlock(const RandomAccessFile* file,
@@ -182,7 +215,7 @@ Status Table::InternalGet(
     filter_negatives_.fetch_add(1, std::memory_order_relaxed);
     return Status::OK();
   }
-  auto index_iter = NewBlockIterator(index_block_, options_.comparator);
+  auto index_iter = NewBlockIterator(index_.index_block, options_.comparator);
   index_iter->Seek(key);
   if (!index_iter->Valid()) {
     return index_iter->status();  // key is past the last block
@@ -222,7 +255,7 @@ class TableIterator final : public Iterator {
   explicit TableIterator(std::shared_ptr<const Table> table)
       : table_(std::move(table)),
         file_(table_->file_.get(), table_->options_.readahead_size),
-        index_iter_(NewBlockIterator(table_->index_block_,
+        index_iter_(NewBlockIterator(table_->index_.index_block,
                                      table_->options_.comparator)) {}
 
   bool Valid() const override {

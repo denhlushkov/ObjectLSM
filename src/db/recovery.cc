@@ -102,7 +102,7 @@ class LogReplay {
     }
     std::optional<FileMetaData> meta;
     Status s = FlushMemTable(env_, dbname_, options_, *mem_, new_file_number_(),
-                             &meta);
+                             &meta, &result_.indexes);
     if (s.ok() && meta) {
       result_.tables.push_back(std::move(*meta));
     }

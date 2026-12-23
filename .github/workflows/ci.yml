@@ -243,7 +243,7 @@ jobs:
             # Without the exhaustive crash and fault loops, which take seconds
             # per run. A new suite of src/db has to be added here: its mutants
             # survive otherwise.
-            tests: "FileNameTest.*:BuilderTest.*:VerifyTableFileTest.*:WriteFileAtomicallyTest.*:Version*:LevelIteratorTest.*:*IteratorErrorTest.*:IteratorMalformedKeyTest.*:ChooseLogsTest.*:ReplayLogsTest.*:WriteBatchTest.*:ObjectLogTest.*:CreateObjectTest.*:ObjectKeyTest.*:ObjectPrefixTest.*:DatabaseIdTest.*:ClaimTest.*:TableStoreEnvTest.*:Engine*:Diskless*:*DisklessSyncTest.*:ReplicaTest.*:CheckpointTest.*:CloneTest.*-*EngineCrashTest.*:EngineFaultTest.*:EngineModelTest.*:EngineStdEnvTest.*:EngineConcurrencyTest.*:DisklessCrashTest.*"
+            tests: "FileNameTest.*:BuilderTest.*:VerifyTableFileTest.*:WriteFileAtomicallyTest.*:Version*:LevelIteratorTest.*:*IteratorErrorTest.*:IteratorMalformedKeyTest.*:ChooseLogsTest.*:ReplayLogsTest.*:WriteBatchTest.*:ObjectLogTest.*:CreateObjectTest.*:ObjectKeyTest.*:ObjectPrefixTest.*:DatabaseIdTest.*:ClaimTest.*:TableStoreEnvTest.*:Engine*:Diskless*:*DisklessSyncTest.*:ObjectRequestTest.*:ReplicaTest.*:CheckpointTest.*:CloneTest.*-*EngineCrashTest.*:EngineFaultTest.*:EngineModelTest.*:EngineStdEnvTest.*:EngineConcurrencyTest.*:DisklessCrashTest.*"
     steps:
       - uses: actions/checkout@v4
       - name: Install Mull 0.34.2 and clang 15

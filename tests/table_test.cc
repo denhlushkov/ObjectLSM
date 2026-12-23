@@ -761,6 +761,116 @@ TEST_F(TableTest, FilterIsIgnoredWhenEqualKeysDifferInBytes) {
   }
 }
 
+// ---------------------------------------- opening with one read of the end
+
+class TableTailTest : public TableTest {
+ protected:
+  // Opens the file as a table of file_size bytes, first reading tail bytes.
+  Status OpenTail(size_t tail, uint64_t file_size,
+                  std::shared_ptr<Table>* table) {
+    std::unique_ptr<RandomAccessFile> file;
+    Status s = env_.NewRandomAccessFile(kFile, &file);
+    if (!s.ok()) {
+      return s;
+    }
+    env_.ResetCounters();
+    return Table::Open(test::PlainTableOptions(), std::move(file), file_size,
+                       nullptr, table, tail);
+  }
+};
+
+TEST_F(TableTailTest, EveryTailOpensTheSameTable) {
+  const KVMap data = test::NumberedData(300, 20);
+  const uint64_t size = Build(data);
+  const Footer footer = test::ReadFooter(Contents());
+  const uint64_t needed = size - footer.filter_handle().offset();
+  ASSERT_LT(needed, size);
+  for (const uint64_t tail :
+       {uint64_t{1}, uint64_t{Footer::kEncodedLength}, needed - 1, needed,
+        needed + 1, size - 1, size, size + 1, size * 10}) {
+    std::shared_ptr<Table> table;
+    ASSERT_OK(OpenTail(tail, size, &table)) << tail;
+    EXPECT_EQ(env_.random_reads(), tail < needed ? 2u : 1u) << tail;
+    EXPECT_TRUE(table->has_filter());
+    Status s;
+    EXPECT_EQ(test::ScanTable(*table, &s), data);
+    EXPECT_OK(s);
+  }
+}
+
+TEST_F(TableTailTest, OpensATableWithoutAFilter) {
+  TableOptions options = test::PlainTableOptions();
+  options.bloom_bits_per_key = 0;
+  const KVMap data = test::NumberedData(300, 20);
+  const uint64_t size = Build(data, options);
+  for (const size_t tail : {size_t{1}, static_cast<size_t>(size)}) {
+    std::shared_ptr<Table> table;
+    ASSERT_OK(OpenTail(tail, size, &table));
+    EXPECT_EQ(env_.random_reads(), tail == 1 ? 2u : 1u);
+    EXPECT_FALSE(table->has_filter());
+    Status s;
+    EXPECT_EQ(test::ScanTable(*table, &s), data);
+    EXPECT_OK(s);
+  }
+}
+
+TEST_F(TableTailTest, FileOfAnotherSizeIsCorruption) {
+  const uint64_t size = Build(test::NumberedData(300, 20));
+  const std::string contents = Contents();
+  const auto expect_corruption = [&](const std::string& bad,
+                                     const std::string& what) {
+    Overwrite(bad);
+    for (const size_t tail : {size_t{1}, size_t{2000}, size_t{1} << 20}) {
+      std::shared_ptr<Table> table;
+      const Status s = OpenTail(tail, size, &table);
+      EXPECT_CORRUPTION(s);
+      EXPECT_NE(s.message().find(what), std::string::npos) << s;
+      EXPECT_EQ(table, nullptr);
+      EXPECT_EQ(env_.random_reads(), 1u);
+    }
+  };
+  expect_corruption(contents + "x", "is longer than");
+  expect_corruption(contents + contents, "is longer than");
+  expect_corruption(contents.substr(0, size - 1), "is shorter than");
+  expect_corruption(contents.substr(0, 100), "is shorter than");
+  expect_corruption("", "is shorter than");
+}
+
+TEST_F(TableTailTest, EveryFailedReadIsIOError) {
+  const uint64_t size = Build(test::NumberedData(300, 20));
+  for (uint64_t k = 1; k <= 2; ++k) {
+    std::unique_ptr<RandomAccessFile> file;
+    ASSERT_OK(env_.NewRandomAccessFile(kFile, &file));
+    env_.FailNthCall(k);
+    std::shared_ptr<Table> table;
+    EXPECT_IO_ERROR(Table::Open(test::PlainTableOptions(), std::move(file),
+                                size, nullptr, &table, /*tail_read=*/1));
+    EXPECT_EQ(table, nullptr);
+    env_.ClearFaults();
+  }
+}
+
+TEST_F(TableTailTest, IndexOfATableServesItsCopyWithoutARead) {
+  const KVMap data = test::NumberedData(300, 20);
+  const uint64_t size = Build(data);
+  std::shared_ptr<Table> original;
+  ASSERT_OK(Open(&original));
+  const TableIndex index = original->index();
+  original.reset();
+  std::unique_ptr<RandomAccessFile> file;
+  ASSERT_OK(env_.NewRandomAccessFile(kFile, &file));
+  env_.ResetCounters();
+  const std::shared_ptr<Table> copy = Table::FromIndex(
+      test::PlainTableOptions(), std::move(file), size, nullptr, index);
+  EXPECT_EQ(env_.random_reads(), 0u);
+  EXPECT_EQ(copy->file_size(), size);
+  EXPECT_TRUE(copy->has_filter());
+  EXPECT_FALSE(copy->KeyMayMatch("absent"));
+  Status s;
+  EXPECT_EQ(test::ScanTable(*copy, &s), data);
+  EXPECT_OK(s);
+}
+
 TEST_F(TableTest, ShortReadIsCorruption) {
   Build(test::NumberedData(500));
   env_.SetShortReads(true);

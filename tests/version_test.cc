@@ -1066,6 +1066,35 @@ TEST_F(VersionTest, Level1FilesSharingAUserKeyOverlap) {
   EXPECT_CORRUPTION(v.CheckInvariants(BytewiseComparator()));
 }
 
+TEST_F(VersionTest, TableTailCoversTheFilterAndTheIndex) {
+  FileMetaData meta;
+  meta.smallest = MakeInternalKey("a", 1, kTypeValue);
+  meta.largest = MakeInternalKey(std::string(92, 'z'), 1, kTypeValue);
+  TableOptions options(&icmp_, true);
+  // 640,000 entries in 4096 blocks of 16 KiB: a filter of 800,000 bytes, and
+  // at least a key of 100 bytes for each block.
+  options.block_size = 16 << 10;
+  meta.file_size = 64 << 20;
+  meta.num_entries = 640000;
+  EXPECT_GE(TableTailSize(options, meta), 800000u + 4096 * 100);
+  EXPECT_LE(TableTailSize(options, meta), 800000u + 4096 * 160);
+  options.bloom_bits_per_key = 0;
+  EXPECT_GE(TableTailSize(options, meta), 4096u * 100);
+  EXPECT_LE(TableTailSize(options, meta), 4096u * 160);
+
+  // Never less than the least, more than the most, or more than the table.
+  meta.num_entries = 1;
+  meta.file_size = 1 << 20;
+  EXPECT_EQ(TableTailSize(options, meta), kMinTableTail);
+  meta.file_size = 1000;
+  EXPECT_EQ(TableTailSize(options, meta), 1000u);
+  options.bloom_bits_per_key = kMaxBloomBitsPerKey;
+  meta.num_entries = UINT64_MAX;
+  EXPECT_EQ(TableTailSize(options, meta), 1000u);
+  meta.file_size = UINT64_MAX;
+  EXPECT_EQ(TableTailSize(options, meta), kMaxTableTail);
+}
+
 TEST_F(VersionTest, FailedOpenLeavesNoTableFile) {
   const FileMetaData meta = Table(5, {PutEntry("a", 1, "v")});
   auto f = Open(meta);

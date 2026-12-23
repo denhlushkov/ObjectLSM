@@ -14,8 +14,7 @@
 //                         (AlreadyExists)
 //   NewRandomAccessFile   a file that reads ranges of the object. Opening it
 //                         makes no request, so a missing object shows up as
-//                         Corruption at the first read; the engine asks for
-//                         the size first (TableFile::Open)
+//                         Corruption at the first read
 //   GetFileSize           GetSize
 //   FileExists            GetSize succeeds
 //   RemoveFile            Delete: OK also for a missing object

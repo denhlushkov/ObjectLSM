@@ -271,11 +271,32 @@ writer of phase 4 (3.4).
 
 | Operation | Requests |
 |---|---|
-| Open a table (at `Open`, after a flush or a compaction) | `GetSize`, then two range reads: the footer, then the filter and the index block together |
+| Open a table (at `Open`, or when a replica catches up) | one range read of its end: the filter, the index block and the footer; a second one if the end read was too short |
+| Open a table that a flush, a compaction or a replay has just written | none |
 | `Get` of a present key | at most one range read; none if the block is cached |
 | `Get` of an absent key | none if the Bloom filter rules it out (~99% at 10 bits per key) |
 | Scan, compaction | reads ahead: 16 KiB, doubled at each read that follows the last one, up to 1 MiB; about 8 reads for a 2 MiB table instead of ~500 |
-| `Open` of the database | the above per table, plus one read of `IDENTITY` and two listings |
+| `Open` of the database | the above per table, up to 16 tables at a time, plus one read of `IDENTITY` and two listings |
+
+A table is opened without asking for its size. The manifest records the
+size, the number of entries and the keys, from which `TableTailSize`
+([src/db/version_set.h](../src/db/version_set.h)) estimates how much of the
+end holds the filter and the index: at least 64 KiB, at most 4 MiB. The
+read asks for one byte more than the table should have, so a table that is
+longer or shorter than the manifest says is `Corruption`, as is a missing
+one. If the estimate was too low, e.g. because the table was written with
+smaller blocks than `block_size` says now, one more read gets the rest.
+
+A new table is checked in full before its upload (5.1), and the filter and
+index that the check read are kept, so the uploaded table is not read back.
+The engine thus trusts a store that said it stored the object: damage done
+on the way shows up at the first read of a block, whose checksum fails, or
+at the next `Open`.
+
+Tables are opened by up to 16 threads, which live only as long as the
+opening takes; the one that opens the database is one of them. If
+several tables fail, the error is that of the first in the order of the
+manifest, whatever the threads did.
 
 Opening the file of a table makes no request, so the cache of open files
 (`max_open_files`) costs nothing to refill. The readahead is
@@ -298,14 +319,18 @@ and the index block are read together for local tables as well.
   failed upload, listings that skip foreign objects), the prefix rules, the
   claim (a rival that comes first, a lost answer, tables of nobody).
 - [tests/buffered_file_test.cc](../tests/buffered_file_test.cc): the
-  readahead and the prefetch.
+  readahead, the prefetch and its extension.
+- [tests/table_test.cc](../tests/table_test.cc), `TableTailTest`: tables
+  opened by their end, with every length of the first read.
 - [tests/engine_object_test.cc](../tests/engine_object_test.cc): nothing
   but tables in the store; two databases on one prefix; a prefix with
   tables of nobody; moving the objects; missing objects; compaction deletes
   its inputs; orphans removed at `Open`; the exact requests of `Open`, of
-  lookups, scans and compactions; every request of a workload failed in
-  turn, with its answer dropped or lost (49 points), the same during
-  recovery (35) and creation; a power cut before every mutating call on
+  lookups, scans and compactions, of new tables and of a large index;
+  tables opened in parallel, and which error comes back then; tables of
+  another size or with a damaged end; every request of a workload failed in
+  turn, with its answer dropped or lost (61 points), the same during
+  recovery (40) and creation; a power cut before every mutating call on
   the local disk, with the objects of that moment (345 points).
 - The engine properties of `lsm_property_tests` keep the tables in an
   object store in half of their runs, the concurrent ones included.
@@ -864,7 +889,7 @@ options.object_store = cached.get();
 | Operation | Requests |
 |---|---|
 | Garbage collection | a DELETE per table and per manifest; for a range of WAL objects, a listing and a DELETE per object with writes |
-| A replica catching up | two listings (`manifest/`, `wal/`) every `replica_refresh_ms`; a GET per new WAL object; for a new manifest, a GET and the opening of its new tables (5.3) |
+| A replica catching up | two listings (`manifest/`, `wal/`) every `replica_refresh_ms`; a GET per new WAL object; for a new manifest, a GET, and one GET per new table (5.3) |
 | `CreateCheckpoint` | a flush, a PUT, a listing of `manifest/` |
 | `DeleteCheckpoint` | a DELETE; through the writer, a listing of `checkpoint/` and a GET of each checkpoint it does not know |
 | `ListCheckpoints` | a listing of `checkpoint/` |

@@ -62,6 +62,8 @@
 
 namespace lsm {
 
+struct ReplayResult;  // db/recovery.h
+
 // Checks the options alone (InvalidArgument names the first bad one).
 Status ValidateOptions(const Options& options);
 
@@ -124,7 +126,7 @@ class DBImpl final : public StorageEngine {
   // if there is none, as the options allow.
   Status PrepareDirectory();
   // Starts the first log and the first manifest of this session.
-  Status StartSession(const std::vector<FileMetaData>& replayed_tables);
+  Status StartSession(const ReplayResult& replayed);
   // Recover of a diskless database, up to the threads.
   Status RecoverDiskless(std::unique_lock<std::mutex>& lock);
 

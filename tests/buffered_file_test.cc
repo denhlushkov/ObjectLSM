@@ -91,6 +91,41 @@ TEST_F(BufferedFileTest, PrefetchServesTheReadsInsideIt) {
   EXPECT_EQ(buffered.file_reads(), 3u);
 }
 
+TEST_F(BufferedFileTest, ExtendBackReadsOnlyWhatIsMissing) {
+  BufferedFile buffered(file_.get(), 0);
+  ASSERT_OK(buffered.Prefetch(5000, 1000));
+  EXPECT_EQ(buffered.buffer_end(), 6000u);
+  ASSERT_OK(buffered.ExtendBack(5000));  // nothing is missing
+  ASSERT_OK(buffered.ExtendBack(5500));
+  EXPECT_EQ(buffered.file_reads(), 1u);
+  EXPECT_EQ(buffered.buffer_end(), 6000u);
+
+  ASSERT_OK(buffered.ExtendBack(4999));  // one byte
+  EXPECT_EQ(buffered.file_reads(), 2u);
+  ASSERT_OK(buffered.ExtendBack(1000));
+  EXPECT_EQ(buffered.file_reads(), 3u);
+  EXPECT_EQ(buffered.buffer_end(), 6000u);
+  Read(buffered, 1000, 5000);
+  Read(buffered, 4990, 20);
+  EXPECT_EQ(buffered.file_reads(), 3u);
+}
+
+TEST_F(BufferedFileTest, FailedExtendBackLeavesAnEmptyBuffer) {
+  BufferedFile buffered(file_.get(), 0);
+  ASSERT_OK(buffered.Prefetch(5000, 1000));
+  faults_.SetFailing(test::FaultOp::kRead, true);
+  EXPECT_IO_ERROR(buffered.ExtendBack(1000));
+  faults_.ClearFaults();
+  Read(buffered, 1000, 5000);
+  EXPECT_EQ(buffered.file_reads(), 3u);
+
+  ASSERT_OK(buffered.Prefetch(5000, 1000));
+  faults_.SetShortReads(true);
+  EXPECT_CORRUPTION(buffered.ExtendBack(1000));
+  faults_.SetShortReads(false);
+  Read(buffered, 1000, 5000);
+}
+
 TEST_F(BufferedFileTest, EndOfTheFileAndErrors) {
   BufferedFile buffered(file_.get(), 64 * 1024);
   const uint64_t size = contents_.size();

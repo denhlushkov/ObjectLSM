@@ -67,10 +67,17 @@ class TableFile {
  public:
   // Opens table `meta.number` of dbname. Corruption if the file is missing,
   // has another size than meta says, or is not a table.
+  //
+  // In an object store that costs one request: a read of the end of the
+  // table, sized so that it covers the filter and the index
+  // (TableTailSize). With index (of the table as it was checked before its
+  // upload) it costs none, and trusts the upload; a missing or damaged object
+  // then shows up at the first read of a block.
   static Status Open(Env* env, const std::string& dbname,
                      const TableOptions& options,
                      const ReadResources& resources, const FileMetaData& meta,
-                     std::shared_ptr<TableFile>* out);
+                     std::shared_ptr<TableFile>* out,
+                     const TableIndex* index = nullptr);
 
   TableFile(const TableFile&) = delete;
   TableFile& operator=(const TableFile&) = delete;
@@ -101,6 +108,13 @@ class TableFile {
   std::shared_ptr<Table> table_;
   std::atomic<bool> obsolete_{false};
 };
+
+// How many bytes at the end of a table in an object store to read when it is
+// opened: an estimate, from above, of its filter, index and footer, within
+// [kMinTableTail, kMaxTableTail] and at most the whole table.
+inline constexpr size_t kMinTableTail = size_t{64} << 10;
+inline constexpr size_t kMaxTableTail = size_t{4} << 20;
+size_t TableTailSize(const TableOptions& options, const FileMetaData& meta);
 
 struct Version {
   // files[0]: Level 0, newest (largest file number) first.
@@ -182,7 +196,10 @@ class VersionSet {
   // A diskless database writes the whole new state as the next manifest
   // object instead. Fenced if another writer has written that number: it
   // has taken the database over.
-  Status LogAndApply(VersionEdit* edit);
+  //
+  // indexes: of new tables that were just written and checked. In an object
+  // store they are not read back to be opened.
+  Status LogAndApply(VersionEdit* edit, const TableIndexes& indexes = {});
 
   std::shared_ptr<const Version> current() const { return current_; }
   const TableOptions& table_options() const { return table_options_; }
@@ -285,12 +302,21 @@ class VersionSet {
   // Of a clone: makes the external tables of state readable where they are
   // (ReadResources::external_keys), before they are opened.
   void UseExternalTables(const ManifestState& state);
-  // Opens a table and adds it to a level of *v (unsorted).
-  Status AddTable(const FileMetaData& meta, int level, Version* v) const;
+  // Opens tables and adds each to its level of *v (unsorted): those in an
+  // object store up to kMaxParallelOpens at a time, on threads of its own.
+  // On failure returns the error of the first table, in the order given, that
+  // could not be opened.
+  struct TableToOpen {
+    int level;
+    const FileMetaData* meta;
+  };
+  Status AddTables(const std::vector<TableToOpen>& tables,
+                   const TableIndexes& indexes, Version* v) const;
   // Sorts the levels of a Version that AddTable filled and checks it.
   Status FinishVersion(Version* v) const;
   // Builds the Version that results from applying edit to base.
   Status Apply(const Version& base, const VersionEdit& edit,
+               const TableIndexes& indexes,
                std::shared_ptr<Version>* result) const;
   Status StartNewManifest();
   Status WriteCurrentFile(FileNumber manifest_number);

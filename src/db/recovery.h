@@ -47,6 +47,7 @@ Status ChooseLogs(const std::vector<std::string>& names, FileNumber log_number,
 
 struct ReplayResult {
   std::vector<FileMetaData> tables;  // Level-0 tables with the replayed writes
+  TableIndexes indexes;              // of those tables
   SequenceNumber last_sequence = 0;
 };
 

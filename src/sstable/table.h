@@ -33,15 +33,37 @@ struct TableReadStats {
   uint64_t filter_negatives = 0;  // point lookups rejected by the filter
 };
 
+// What a Table keeps in memory of its file: the index block and the filter.
+// Whoever has checked a new table can hand them to the Table that reads its
+// published copy (Table::FromIndex). Shares the memory; holds no file.
+struct TableIndex {
+  std::shared_ptr<const Block> index_block;
+  std::shared_ptr<const std::string> filter;  // empty: no filter
+};
+
 class Table : public std::enable_shared_from_this<Table> {
  public:
   // Opens the table stored in file (file_size bytes long). block_cache may
   // be nullptr. Returns Corruption for anything that is not a valid table,
   // NotSupported for another format version, and InvalidArgument if the
   // table was written with another comparator or filter mode than options.
+  //
+  // tail_read > 0 is for a file where every read is costly, and whose size
+  // nobody has checked: the first read gets the last tail_read bytes at
+  // once, and one byte more, so it also finds a file that is longer or
+  // shorter than file_size (Corruption). If the filter and the index begin
+  // before them, one more read gets the rest.
   static Status Open(const TableOptions& options,
                      std::unique_ptr<RandomAccessFile> file, uint64_t file_size,
-                     LRUCache* block_cache, std::shared_ptr<Table>* table);
+                     LRUCache* block_cache, std::shared_ptr<Table>* table,
+                     size_t tail_read = 0);
+
+  // The table stored in file, whose index and filter are known: reads
+  // nothing. index must come from a table with the same bytes, opened with
+  // options that differ in no more than the comparator object.
+  static std::shared_ptr<Table> FromIndex(
+      const TableOptions& options, std::unique_ptr<RandomAccessFile> file,
+      uint64_t file_size, LRUCache* block_cache, TableIndex index);
 
   Table(const Table&) = delete;
   Table& operator=(const Table&) = delete;
@@ -64,7 +86,8 @@ class Table : public std::enable_shared_from_this<Table> {
 
   // False if the Bloom filter proves that no entry has this key.
   bool KeyMayMatch(std::string_view key) const;
-  bool has_filter() const { return !filter_.empty(); }
+  bool has_filter() const { return !index_.filter->empty(); }
+  const TableIndex& index() const { return index_; }
 
   uint64_t file_size() const { return file_size_; }
   const TableOptions& options() const { return options_; }
@@ -72,8 +95,7 @@ class Table : public std::enable_shared_from_this<Table> {
 
  private:
   Table(const TableOptions& options, std::unique_ptr<RandomAccessFile> file,
-        uint64_t file_size, LRUCache* cache,
-        std::shared_ptr<const Block> index_block, std::string filter);
+        uint64_t file_size, LRUCache* cache, TableIndex index);
 
   friend class TableIterator;
 
@@ -90,8 +112,7 @@ class Table : public std::enable_shared_from_this<Table> {
   const std::unique_ptr<RandomAccessFile> file_;
   const uint64_t file_size_;
   const TableBlockCache cache_;
-  const std::shared_ptr<const Block> index_block_;
-  const std::string filter_;
+  const TableIndex index_;
 
   mutable std::atomic<uint64_t> block_reads_{0};
   mutable std::atomic<uint64_t> cache_hits_{0};

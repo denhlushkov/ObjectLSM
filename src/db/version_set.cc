@@ -1,6 +1,8 @@
 #include "db/version_set.h"
 
 #include <algorithm>
+#include <system_error>
+#include <thread>
 
 #include "db/filename.h"
 #include "db/object_log.h"
@@ -16,6 +18,11 @@ namespace {
 constexpr int kMaxTakeOverAttempts = 100;
 // The tables of writer epoch e are numbered from (e - 1) << kEpochFileShift.
 constexpr int kEpochFileShift = 32;
+
+// Tables in an object store that are opened at once. Each waits for a
+// request, so the number of processors does not matter; the libcurl client
+// keeps as many connections (CurlHttpOptions::max_idle_connections).
+constexpr size_t kMaxParallelOpens = 16;
 
 // The option, unless the system allows fewer open files. Half of its limit is
 // left to the other files of the engine and of the program.
@@ -48,19 +55,40 @@ ReadResources::ReadResources(const Options& options, Env* base_env,
 // TableFile
 // ---------------------------------------------------------------------------
 
+size_t TableTailSize(const TableOptions& options, const FileMetaData& meta) {
+  // The filter, and an index entry per data block: a key, a handle, the
+  // lengths and a restart point. In floating point, because a manifest may
+  // hold any numbers.
+  const double filter =
+      static_cast<double>(meta.num_entries) * options.bloom_bits_per_key / 8;
+  const double blocks =
+      static_cast<double>(meta.file_size) / options.block_size + 1;
+  const double entry =
+      40.0 + std::max(meta.smallest.size(), meta.largest.size());
+  const double estimate =
+      std::min(filter + blocks * entry + 1024, double{kMaxTableTail});
+  return static_cast<size_t>(std::min<uint64_t>(
+      std::max(static_cast<size_t>(estimate), kMinTableTail), meta.file_size));
+}
+
 Status TableFile::Open(Env* env, const std::string& dbname,
                        const TableOptions& options,
                        const ReadResources& resources, const FileMetaData& meta,
-                       std::shared_ptr<TableFile>* out) {
+                       std::shared_ptr<TableFile>* out,
+                       const TableIndex* index) {
   out->reset();
   const std::string fname = TableFileName(dbname, meta.number);
-  uint64_t size = 0;
+  const bool in_store = resources.table_store_env != nullptr;
   std::unique_ptr<RandomAccessFile> file;
-  Status s = env->GetFileSize(fname, &size);
-  if (s.ok() && size != meta.file_size) {
-    return Status::Corruption(fname + ": has " + std::to_string(size) +
-                              " bytes, and " + std::to_string(meta.file_size) +
-                              " in the manifest");
+  Status s;
+  if (!in_store) {
+    uint64_t size = 0;
+    s = env->GetFileSize(fname, &size);
+    if (s.ok() && size != meta.file_size) {
+      return Status::Corruption(
+          fname + ": has " + std::to_string(size) + " bytes, and " +
+          std::to_string(meta.file_size) + " in the manifest");
+    }
   }
   if (s.ok()) {
     s = resources.file_cache->Open(fname, &file);
@@ -72,8 +100,17 @@ Status TableFile::Open(Env* env, const std::string& dbname,
     return s;
   }
   std::shared_ptr<Table> table;
-  s = Table::Open(options, std::move(file), size, resources.block_cache.get(),
-                  &table);
+  if (in_store && index != nullptr) {
+    table = Table::FromIndex(options, std::move(file), meta.file_size,
+                             resources.block_cache.get(), *index);
+  } else {
+    s = Table::Open(options, std::move(file), meta.file_size,
+                    resources.block_cache.get(), &table,
+                    in_store ? TableTailSize(options, meta) : 0);
+  }
+  if (in_store && s.is_corruption()) {
+    return Status::Corruption(fname + ": " + s.message());
+  }
   if (!s.ok()) {
     return s;
   }
@@ -585,20 +622,21 @@ Status VersionSet::Follow(const VersionEdit& snapshot) {
     }
   }
   auto version = std::make_shared<Version>();
+  std::vector<TableToOpen> to_open;
   for (int level = 0; level < kNumLevels; ++level) {
     for (const auto& [number, meta] : state.files[level]) {
       const auto it = open.find(number);
       if (it != open.end() && it->second->meta().file_size == meta.file_size) {
         version->files[level].push_back(it->second);
-        continue;
-      }
-      s = AddTable(meta, level, version.get());
-      if (!s.ok()) {
-        return s;
+      } else {
+        to_open.push_back({level, &meta});
       }
     }
   }
-  s = FinishVersion(version.get());
+  s = AddTables(to_open, {}, version.get());
+  if (s.ok()) {
+    s = FinishVersion(version.get());
+  }
   if (!s.ok()) {
     return s;
   }
@@ -635,16 +673,17 @@ Status VersionSet::Install(ManifestState* state_ptr) {
   UseExternalTables(state);
 
   auto version = std::make_shared<Version>();
+  std::vector<TableToOpen> to_open;
   for (int level = 0; level < kNumLevels; ++level) {
     for (const auto& [number, meta] : state.files[level]) {
-      s = AddTable(meta, level, version.get());
-      if (!s.ok()) {
-        return s;
-      }
+      to_open.push_back({level, &meta});
       MarkFileNumberUsed(number);
     }
   }
-  s = FinishVersion(version.get());
+  s = AddTables(to_open, {}, version.get());
+  if (s.ok()) {
+    s = FinishVersion(version.get());
+  }
   if (!s.ok()) {
     return s;
   }
@@ -691,15 +730,57 @@ Status VersionSet::CheckTableStore(const ManifestState& state) {
   return s;
 }
 
-Status VersionSet::AddTable(const FileMetaData& meta, int level,
-                            Version* v) const {
-  std::shared_ptr<TableFile> table;
-  Status s =
-      TableFile::Open(env_, dbname_, table_options_, *resources_, meta, &table);
-  if (s.ok()) {
-    v->files[level].push_back(std::move(table));
+Status VersionSet::AddTables(const std::vector<TableToOpen>& tables,
+                             const TableIndexes& indexes, Version* v) const {
+  std::vector<std::shared_ptr<TableFile>> opened(tables.size());
+  std::vector<Status> statuses(tables.size());
+  std::atomic<size_t> next{0};
+  std::atomic<bool> failed{false};
+  // The tables are taken in order, so when one fails, every table before it
+  // has been taken, and its result is known in the end.
+  auto open_tables = [&] {
+    while (!failed.load(std::memory_order_relaxed)) {
+      const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+      if (i >= tables.size()) {
+        return;
+      }
+      const FileMetaData& meta = *tables[i].meta;
+      const auto index = indexes.find(meta.number);
+      statuses[i] = TableFile::Open(
+          env_, dbname_, table_options_, *resources_, meta, &opened[i],
+          index != indexes.end() ? &index->second : nullptr);
+      if (!statuses[i].ok()) {
+        failed.store(true, std::memory_order_relaxed);
+      }
+    }
+  };
+  // Threads pay off only where opening waits for a request.
+  size_t requests = 0;
+  if (resources_->table_store_env != nullptr) {
+    for (const TableToOpen& table : tables) {
+      requests += indexes.count(table.meta->number) == 0 ? 1 : 0;
+    }
   }
-  return s;
+  std::vector<std::thread> threads;
+  threads.reserve(kMaxParallelOpens);
+  while (threads.size() + 1 < std::min(requests, kMaxParallelOpens)) {
+    try {
+      threads.emplace_back(open_tables);
+    } catch (const std::system_error&) {
+      break;  // no more threads to have: fewer do the work
+    }
+  }
+  open_tables();
+  for (std::thread& thread : threads) {
+    thread.join();
+  }
+  for (size_t i = 0; i < tables.size(); ++i) {
+    if (!statuses[i].ok()) {
+      return statuses[i];
+    }
+    v->files[tables[i].level].push_back(std::move(opened[i]));
+  }
+  return Status::OK();
 }
 
 Status VersionSet::FinishVersion(Version* v) const {
@@ -715,6 +796,7 @@ Status VersionSet::FinishVersion(Version* v) const {
 }
 
 Status VersionSet::Apply(const Version& base, const VersionEdit& edit,
+                         const TableIndexes& indexes,
                          std::shared_ptr<Version>* result) const {
   auto v = std::make_shared<Version>();
   // A table that the edit deletes and adds again moves to another level:
@@ -732,19 +814,20 @@ Status VersionSet::Apply(const Version& base, const VersionEdit& edit,
   if (removed_files.size() != edit.deleted_files.size()) {
     return Status::InvalidArgument("edit deletes a file that is not live");
   }
+  std::vector<TableToOpen> to_open;
   for (const auto& [level, meta] : edit.new_files) {
     const auto moved = removed_files.find(meta.number);
     if (moved != removed_files.end() &&
         moved->second->meta().file_size == meta.file_size) {
       v->files[level].push_back(moved->second);
-      continue;
-    }
-    Status s = AddTable(meta, level, v.get());
-    if (!s.ok()) {
-      return s;
+    } else {
+      to_open.push_back({level, &meta});
     }
   }
-  Status s = FinishVersion(v.get());
+  Status s = AddTables(to_open, indexes, v.get());
+  if (s.ok()) {
+    s = FinishVersion(v.get());
+  }
   if (s.ok()) {
     *result = std::move(v);
   }
@@ -786,7 +869,7 @@ Status VersionSet::StartNewManifest() {
   return Status::OK();
 }
 
-Status VersionSet::LogAndApply(VersionEdit* edit) {
+Status VersionSet::LogAndApply(VersionEdit* edit, const TableIndexes& indexes) {
   if (!edit->log_number) {
     edit->log_number = log_number_;
   }
@@ -803,7 +886,7 @@ Status VersionSet::LogAndApply(VersionEdit* edit) {
         "that is not open");
   }
   std::shared_ptr<Version> v;
-  Status s = Apply(*current_, *edit, &v);
+  Status s = Apply(*current_, *edit, indexes, &v);
   if (!s.ok()) {
     return s;
   }

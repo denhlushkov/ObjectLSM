@@ -68,6 +68,7 @@ std::unique_ptr<Iterator> NewCompactionIterator(std::unique_ptr<Iterator> input,
 
 struct CompactionResult {
   std::vector<FileMetaData> outputs;
+  TableIndexes indexes;  // of the outputs
   CompactionStats stats;
 };
 

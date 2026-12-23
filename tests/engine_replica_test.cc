@@ -122,6 +122,31 @@ TEST_F(ReplicaTest, FollowsFlushesCompactionsAndWrites) {
   ASSERT_OK(replica_->CheckInvariants());
 }
 
+TEST_F(ReplicaTest, ReadsEachNewTableOnce) {
+  options_.write_buffer_size = 1 << 20;
+  test::TurnOffAutomaticCompaction(&options_);
+  OpenWriter();
+  Write(100, 1);
+  ASSERT_OK(writer_->FlushMemTable());
+  OpenReplica();
+  for (int i = 2; i < 5; ++i) {
+    Write(100, i);
+    ASSERT_OK(writer_->FlushMemTable());
+  }
+  std::atomic<int> table_reads{0};
+  replica_store_.SetHook([&](ObjectOp op, const std::string& key) {
+    if (op == ObjectOp::kRead && key.ends_with(".sst")) {
+      ++table_reads;
+    }
+  });
+  replica_store_.ResetCounters();
+  ASSERT_OK(replica_->Refresh());
+  replica_store_.SetHook(nullptr);
+  EXPECT_EQ(table_reads, 3);  // the three tables it did not have
+  EXPECT_EQ(replica_store_.requests(ObjectOp::kGetSize), 0u);
+  EXPECT_EQ(ScanAll(replica_.get()), model_);
+}
+
 TEST_F(ReplicaTest, WritesNothing) {
   OpenWriter();
   Write(100, 1);
@@ -437,11 +462,11 @@ TEST_F(ReplicaTest, TableDeletedWhileItIsOpenedMeansANewerManifest) {
   }
   Write(100, 2);
   ASSERT_OK(writer_->FlushMemTable());
-  bool deleted = false;
+  std::atomic<bool> deleted{false};  // tables are opened by several threads
   replica_store_.SetHook([&](ObjectOp op, const std::string& key) {
     if ((op == ObjectOp::kRead || op == ObjectOp::kGetSize) &&
-        key.ends_with(".sst") && old_tables.count(key) == 0 && !deleted) {
-      deleted = true;
+        key.ends_with(".sst") && old_tables.count(key) == 0 &&
+        !deleted.exchange(true)) {
       ASSERT_OK(writer_->CompactAll());  // replaces both tables
       ASSERT_OK(store_->Delete(key));
     }

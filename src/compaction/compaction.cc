@@ -249,7 +249,8 @@ Status RunCompaction(Env& env, const std::string& dbname,
       return ws;
     };
     auto verify = [&](const std::string& fname, uint64_t size) {
-      return VerifyTableFile(env, fname, table_options, size, meta);
+      return VerifyTableFile(env, fname, table_options, size, meta,
+                             &result->indexes);
     };
     s = WriteFileAtomically(env, dbname, meta.number,
                             TableFileName(dbname, meta.number), write, verify);
@@ -265,6 +266,7 @@ Status RunCompaction(Env& env, const std::string& dbname,
       env.RemoveFile(TableFileName(dbname, out.number)).IgnoreError();
     }
     result->outputs.clear();
+    result->indexes.clear();
   }
   return s;
 }

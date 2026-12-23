@@ -285,7 +285,7 @@ Status DBImpl::Recover() {
     return s;
   }
   PublishSequence(replayed.last_sequence);
-  s = StartSession(replayed.tables);
+  s = StartSession(replayed);
   if (!s.ok()) {
     return s;
   }
@@ -294,12 +294,12 @@ Status DBImpl::Recover() {
   return Status::OK();
 }
 
-Status DBImpl::StartSession(const std::vector<FileMetaData>& replayed_tables) {
+Status DBImpl::StartSession(const ReplayResult& replayed) {
   const FileNumber number = versions_->NewFileNumber();
   std::unique_ptr<WritableFile> file;
   Status s = CreateLogFile(number, &file);
   if (!s.ok()) {
-    for (const FileMetaData& meta : replayed_tables) {
+    for (const FileMetaData& meta : replayed.tables) {
       env_->RemoveFile(TableFileName(dbname_, meta.number)).IgnoreError();
     }
     return s;
@@ -309,10 +309,10 @@ Status DBImpl::StartSession(const std::vector<FileMetaData>& replayed_tables) {
   VersionEdit edit;
   edit.log_number = number;
   edit.new_logs.push_back(number);
-  for (const FileMetaData& meta : replayed_tables) {
+  for (const FileMetaData& meta : replayed.tables) {
     edit.AddFile(0, meta);
   }
-  s = versions_->LogAndApply(&edit);
+  s = versions_->LogAndApply(&edit, replayed.indexes);
   if (!s.ok()) {
     // The new files stay: the edit may be on the disk although LogAndApply
     // failed (e.g. the fsync failed after the write), and then they belong to
@@ -371,7 +371,7 @@ Status DBImpl::RecoverDiskless(std::unique_lock<std::mutex>& lock) {
   for (const FileMetaData& meta : replayed.tables) {
     edit.AddFile(0, meta);
   }
-  s = versions_->LogAndApply(&edit);
+  s = versions_->LogAndApply(&edit, replayed.indexes);
   if (!s.ok()) {
     // The tables stay: the manifest may name them although its answer was
     // lost. A later Open deletes them if it does not.
@@ -1199,7 +1199,9 @@ void DBImpl::BackgroundFlush(std::unique_lock<std::mutex>& lock) {
 
   lock.unlock();
   std::optional<FileMetaData> meta;
-  Status s = lsm::FlushMemTable(*env_, dbname_, options_, *imm, number, &meta);
+  TableIndexes indexes;
+  Status s = lsm::FlushMemTable(*env_, dbname_, options_, *imm, number, &meta,
+                                &indexes);
   lock.lock();
 
   if (s.ok()) {
@@ -1215,7 +1217,7 @@ void DBImpl::BackgroundFlush(std::unique_lock<std::mutex>& lock) {
     }
     // On failure the table stays: the manifest may already name it. The
     // next Open deletes it if it does not.
-    s = versions_->LogAndApply(&edit);
+    s = versions_->LogAndApply(&edit, indexes);
   }
   if (s.ok() && diskless_) {
     // The flush makes garbage of a manifest and of WAL objects, which a
@@ -1285,7 +1287,7 @@ void DBImpl::CompactLevel0(std::unique_lock<std::mutex>& lock, bool force) {
     for (auto& out : result.outputs) {
       edit.AddFile(1, std::move(out));
     }
-    s = versions_->LogAndApply(&edit);
+    s = versions_->LogAndApply(&edit, result.indexes);
   }
   if (s.ok() && diskless_) {
     // If another writer has taken the database over, its tables may still

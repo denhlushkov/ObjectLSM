@@ -1253,6 +1253,33 @@ Each decision is checked by the test named with it.
     and checks that no test, tool or build type came along; CI runs it on
     Linux with libcurl and on Windows without. The first run found that
     `lsm/db.h` used `std::vector` without including `<vector>`.
+39. **A table in an object store is opened with one request (extension;
+    [OBJECT_STORE.md](OBJECT_STORE.md), 5.3).** Opening a table took three
+    requests one after another (its size, the footer, the filter and index),
+    and the tables were opened one by one, so a database of 10 GB took
+    minutes to open. Now one range read gets the end of the table:
+    `TableTailSize` estimates from the manifest how long the filter, index
+    and footer are (64 KiB to 4 MiB), and `Table::Open` reads the rest with
+    a second request if they are longer. The size is not asked for: the read
+    asks for one byte more than the manifest promises, so a longer, shorter
+    or missing table is still `Corruption` at `Open`. Tables are opened by
+    up to 16 threads (`VersionSet::AddTables`) at `Open`, when a replica
+    catches up and after a compaction; the error is that of the first table
+    in the order of the manifest, so it does not depend on the threads. A
+    table that a flush, a compaction or a replay has just written is not
+    read back: `VerifyTableFile` hands on the index and filter that it read
+    from the local copy (`TableIndex`, `Table::FromIndex`). What this gives
+    up: damage done during an upload that the store called successful is
+    found at the first read of the block, or at the next `Open`, not right
+    after the upload. Tables in a directory are opened as before, one by one
+    and after a look at their size: there a read costs little
+    (`TableTailTest.*`, `BufferedFileTest.ExtendBackReadsOnlyWhatIsMissing`,
+    `VersionTest.TableTailCoversTheFilterAndTheIndex`,
+    `ObjectRequestTest.OpenReadsEachTableOnceAndClaimsThePrefixOnce`,
+    `…LargeIndexIsReadWithTheRestOfTheEnd`, `…NewTablesAreNotReadBack`,
+    `…TablesAreOpenedInParallel`, `…ErrorOfAParallelOpenIsTheFirstTables`,
+    `…DamagedOrResizedTableIsCorruptionAtOpen`,
+    `ReplicaTest.ReadsEachNewTableOnce`).
 
 ### 9.3. Binary formats
 
