@@ -242,5 +242,52 @@ TEST(ObjectLogTest, NewerManifestMeansFenced) {
   EXPECT_FENCED(CheckNoNewerManifest(*store, "p/", 3));
 }
 
+// The listing starts after the number instead of dropping the ones before
+// it: a store returns, and bills, up to 1000 keys a request.
+TEST(ObjectLogTest, ListingAsksOnlyForTheNumbersAfter) {
+  class Recorder final : public test::ForwardingObjectStore {
+   public:
+    using ForwardingObjectStore::ForwardingObjectStore;
+    Status List(const std::string& prefix, const std::string& start_after,
+                std::vector<ObjectInfo>* result) override {
+      start_after_ = start_after;
+      return ForwardingObjectStore::List(prefix, start_after, result);
+    }
+    std::string start_after_;
+  };
+  auto store = NewMemObjectStore();
+  ASSERT_OK(store->Put(WalObjectKey("p/", 1), "a"));
+  ASSERT_OK(store->Put(WalObjectKey("p/", 2), "bb"));
+  Recorder recorder(store.get());
+  std::vector<uint64_t> numbers = {9};
+  std::vector<uint64_t> sizes = {9};  // replaced, not added to
+  ASSERT_OK(ListLogObjects(recorder, WalObjectDir("p/"), 1, &numbers, &sizes));
+  EXPECT_EQ(recorder.start_after_, WalObjectKey("p/", 1));
+  EXPECT_EQ(numbers, std::vector<uint64_t>{2});
+  EXPECT_EQ(sizes, std::vector<uint64_t>{2});
+}
+
+// The checksum of the header fits, so only the magic tells.
+TEST(ObjectLogTest, WalObjectWithAnotherMagicIsCorruption) {
+  std::string header = EncodeWalObject(kWriter, "")
+                           .substr(0, kWalObjectHeaderSize - sizeof(uint32_t));
+  header[0] = 'X';
+  PutFixed32(&header, crc32::Value(header.data(), header.size()));
+  WalObject object;
+  EXPECT_CORRUPTION(DecodeWalObject(header + SomeLog(), &object));
+}
+
+TEST(ObjectLogTest, StringFileSkipsToItsEndAtMost) {
+  auto file = NewStringSequentialFile("0123456789");
+  std::string_view result;
+  char scratch[4];
+  ASSERT_OK(file->Skip(3));
+  ASSERT_OK(file->Read(2, &result, scratch));
+  EXPECT_EQ(result, "34");
+  ASSERT_OK(file->Skip(100));
+  ASSERT_OK(file->Read(2, &result, scratch));
+  EXPECT_EQ(result, "");
+}
+
 }  // namespace
 }  // namespace lsm

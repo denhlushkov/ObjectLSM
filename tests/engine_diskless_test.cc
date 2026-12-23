@@ -11,6 +11,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -30,6 +31,8 @@
 #include "lsm/db.h"
 #include "lsm/object_store.h"
 #include "test_util.h"
+#include "util/coding.h"
+#include "util/crc32.h"
 #include "util/random.h"
 #include "wal/log_format.h"
 
@@ -115,9 +118,67 @@ bool IsFence(ObjectStore* store, uint64_t id) {
   return object.log == EmptyLog();
 }
 
+// The WAL objects with writes, oldest first. By their sizes: the garbage
+// thread may delete one after the listing.
+std::vector<uint64_t> WalDataObjects(ObjectStore* store) {
+  std::vector<uint64_t> ids;
+  std::vector<uint64_t> sizes;
+  EXPECT_OK(ListLogObjects(*store, WalObjectDir(kPrefix), 0, &ids, &sizes));
+  std::vector<uint64_t> with_writes;
+  for (size_t i = 0; i < ids.size(); ++i) {
+    if (sizes[i] != FenceSize()) {
+      with_writes.push_back(ids[i]);
+    }
+  }
+  return with_writes;
+}
+
 bool IsWalWrite(ObjectOp op, const std::string& key) {
   return op == ObjectOp::kWrite && key.starts_with(WalObjectDir(kPrefix));
 }
+
+// Holds every write of an object whose key starts with `start` until Open(),
+// e.g. to keep a flush from finishing. Shared: a thread of the engine may
+// still be in the hook when the test lets go.
+class WriteGate {
+ public:
+  WriteGate(FaultInjectionObjectStore* store, const std::string& start) {
+    store->SetHook(
+        [state = state_, start](ObjectOp op, const std::string& key) {
+          if (op != ObjectOp::kWrite || !key.starts_with(start)) {
+            return;
+          }
+          std::unique_lock<std::mutex> lock(state->mu);
+          state->held = true;
+          state->cv.notify_all();
+          state->cv.wait(lock, [&] { return state->open; });
+        });
+  }
+  ~WriteGate() { Open(); }
+
+  // Waits until a write is held; false after 30 seconds.
+  bool WaitUntilHeld() {
+    std::unique_lock<std::mutex> lock(state_->mu);
+    return state_->cv.wait_for(lock, std::chrono::seconds(30),
+                               [this] { return state_->held; });
+  }
+  void Open() {
+    {
+      std::lock_guard<std::mutex> lock(state_->mu);
+      state_->open = true;
+    }
+    state_->cv.notify_all();
+  }
+
+ private:
+  struct State {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool held = false;
+    bool open = false;
+  };
+  const std::shared_ptr<State> state_ = std::make_shared<State>();
+};
 
 class DisklessTest : public ::testing::Test {
  protected:
@@ -642,6 +703,116 @@ TEST_F(DisklessTest, GarbageIsDeletedTogether) {
   EXPECT_EQ(ScanAll(db_.get()), model_);
 }
 
+// The WAL objects of a flush go once its manifest is in, with no further
+// write.
+TEST_F(DisklessTest, WalObjectsGoOnceTheirFlushIsRecorded) {
+  Open();
+  ASSERT_OK(db_->Put("a", "1"));
+  ASSERT_OK(db_->Sync());
+  EXPECT_EQ(WalDataObjects(store_.get()).size(), 1u);
+  ASSERT_OK(db_->FlushMemTable());
+  EXPECT_TRUE(Eventually([&] { return WalDataObjects(store_.get()).empty(); }));
+}
+
+// A flush may be recorded before the WAL object of its writes is uploaded.
+// That object is garbage before it exists, and goes once it does.
+TEST_F(DisklessTest, WalObjectUploadedAfterItsFlushIsDeletedToo) {
+  Open();
+  WriteGate gate(&faults_, WalObjectDir(kPrefix));
+  ASSERT_OK(db_->Put("a", "1"));
+  EXPECT_TRUE(gate.WaitUntilHeld());
+  EXPECT_OK(db_->FlushMemTable());
+  // The garbage thread looks for the object meanwhile, and finds none.
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_TRUE(WalDataObjects(store_.get()).empty());
+  gate.Open();
+  ASSERT_OK(db_->Close());  // after the upload
+  EXPECT_TRUE(WalDataObjects(store_.get()).empty());
+  Open();
+  EXPECT_EQ(Get("a"), "1");
+}
+
+// The same when nobody knows whether that upload took effect: its answer is
+// lost, and the object cannot be read back. No later group is uploaded, so
+// the object goes without waiting for the next Open.
+TEST_F(DisklessTest, WalObjectWithALostAnswerIsDeletedAfterItsFlushToo) {
+  Open();
+  WriteGate gate(&faults_, WalObjectDir(kPrefix));
+  ASSERT_OK(db_->Put("a", "1"));
+  EXPECT_TRUE(gate.WaitUntilHeld());
+  EXPECT_OK(db_->FlushMemTable());
+  faults_.SetLoseAnswers(true);
+  faults_.SetFailing(ObjectOp::kWrite, true);
+  faults_.SetFailing(ObjectOp::kRead, true);
+  gate.Open();
+  EXPECT_IO_ERROR(db_->Sync());  // the upload has ended
+  const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (!WalDataObjects(store_.get()).empty() &&
+         std::chrono::steady_clock::now() < end) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_TRUE(WalDataObjects(store_.get()).empty());
+  faults_.ClearFaults();
+  db_->Close().IgnoreError();
+  Open();
+  EXPECT_EQ(Get("a"), "1");
+}
+
+// The database is another writer's: this one deletes nothing any more, also
+// not the garbage that it had confirmed.
+TEST_F(DisklessTest, FencedWriterDeletesNothing) {
+  test::TurnOffAutomaticCompaction(&options_);
+  OneTablePerFlush();
+  options_.object_gc_delay_ms = 1500;
+  Open();
+  Fill(200, 40);
+  ASSERT_OK(db_->FlushMemTable());
+  Overlap();
+  ASSERT_OK(db_->CompactAll());  // the two tables of the flushes are garbage
+  Options options = options_;
+  options.object_store = store_.get();
+  options.object_gc_delay_ms = kMaxObjectGcDelayMs;
+  std::unique_ptr<StorageEngine> next;
+  ASSERT_OK(OpenDiskless(options, &next));
+  ASSERT_OK(db_->Put("late", "1"));
+  EXPECT_FENCED(db_->Sync());
+  faults_.ResetCounters();
+  const std::set<uint64_t> tables = TableObjects(store_.get());
+  std::this_thread::sleep_for(std::chrono::milliseconds(1700));
+  EXPECT_FENCED(db_->Close());
+  EXPECT_EQ(faults_.requests(ObjectOp::kDelete), 0u);
+  EXPECT_EQ(TableObjects(store_.get()), tables);
+  EXPECT_EQ(ScanAll(next.get()), model_);
+}
+
+// The numbers of manifests, tables and WAL objects are apart: garbage of one
+// kind says nothing about an object of another with the same number.
+TEST_F(DisklessTest, GarbageOfAnotherKindWithTheSameNumberHidesNothing) {
+  test::TurnOffAutomaticCompaction(&options_);
+  Open();
+  ASSERT_OK(db_->Put("a", "1"));
+  ASSERT_OK(db_->Close());
+  db_.reset();
+  const uint64_t manifest =
+      LogObjects(store_.get(), ManifestObjectDir(kPrefix)).back() + 1;
+  constexpr uint64_t kLeftover = 900;  // a table that no manifest names
+  ASSERT_OK(
+      store_->Put(TableObjectKey(kPrefix, FileNumber(kLeftover)), "table"));
+  VersionEdit state = NewestManifest(store_.get());
+  state.garbage.push_back(
+      GarbageEntry{GarbageKind::kTable, manifest, manifest, 0});
+  state.garbage.push_back(
+      GarbageEntry{GarbageKind::kManifest, kLeftover, kLeftover, 0});
+  ASSERT_OK(CreateObject(*store_, ManifestObjectKey(kPrefix, manifest),
+                         EncodeManifestObject(state), nullptr));
+  Open();
+  EXPECT_EQ(Get("a"), "1");
+  ASSERT_OK(db_->Close());
+  EXPECT_EQ(TableObjects(store_.get()).count(kLeftover), 0u);
+  const auto left = LogObjects(store_.get(), ManifestObjectDir(kPrefix));
+  EXPECT_EQ(std::count(left.begin(), left.end(), manifest), 0);
+}
+
 // A list of garbage that names what the state uses (damaged, or written by
 // a faulty writer) deletes none of it.
 TEST_F(DisklessTest, GarbageThatNamesWhatTheStateUsesIsNeverDeleted) {
@@ -659,8 +830,15 @@ TEST_F(DisklessTest, GarbageThatNamesWhatTheStateUsesIsNeverDeleted) {
   const uint64_t table = state.new_files[0].second.number.value;
   const uint64_t claim = manifests.back() + 2;  // the one Open will write
   state.garbage.push_back(GarbageEntry{GarbageKind::kTable, table, table, 0});
+  // Also the manifest after it, which records the replay.
+  for (const uint64_t manifest : {claim, claim + 1}) {
+    state.garbage.push_back(
+        GarbageEntry{GarbageKind::kManifest, manifest, manifest, 0});
+  }
+  // The first WAL object of the next session, after its fence.
+  const uint64_t first_wal = *state.wal_start + 1;
   state.garbage.push_back(
-      GarbageEntry{GarbageKind::kManifest, claim, claim, 0});
+      GarbageEntry{GarbageKind::kWal, first_wal, first_wal, 0});
   state.garbage.push_back(GarbageEntry{GarbageKind::kWal, *state.wal_start,
                                        *state.wal_start + 1000, 0});
   ASSERT_OK(CreateObject(*store_,
@@ -673,6 +851,10 @@ TEST_F(DisklessTest, GarbageThatNamesWhatTheStateUsesIsNeverDeleted) {
   ASSERT_OK(db_->Put("new", "1"));
   model_["new"] = "1";
   ASSERT_OK(db_->Sync());
+  EXPECT_EQ(LogObjects(store_.get(), WalObjectDir(kPrefix)).back(), first_wal);
+  EXPECT_EQ(LogObjects(store_.get(), ManifestObjectDir(kPrefix)).back(),
+            claim + 1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
   Reopen();  // replays the WAL object of the write
   EXPECT_EQ(ScanAll(db_.get()), model_);
   ASSERT_OK(db_->CheckInvariants());
@@ -753,6 +935,96 @@ TEST_F(DisklessTest, WithSyncWalAWriteIsVisibleOnceUploaded) {
   writer.join();
   EXPECT_EQ(Get("k"), "v");
   ASSERT_OK(db_->CheckInvariants());
+}
+
+// Before a table holds a write, readers can see it, that is, its group is
+// uploaded: a compaction would drop the older version that they still read.
+TEST_F(DisklessTest, WithSyncWalAFlushWaitsForTheUpload) {
+  options_.sync_wal = true;
+  Open();
+  WriteGate gate(&faults_, WalObjectDir(kPrefix));
+  std::thread writer([&] { EXPECT_OK(db_->Put("k", "v")); });
+  EXPECT_TRUE(gate.WaitUntilHeld());
+  std::thread flusher([&] { EXPECT_OK(db_->FlushMemTable()); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  EXPECT_TRUE(TableObjects(store_.get()).empty());
+  gate.Open();
+  writer.join();
+  flusher.join();
+  EXPECT_EQ(TableObjects(store_.get()).size(), 1u);
+  EXPECT_EQ(Get("k"), "v");
+}
+
+// That upload fails: so do the write and the flush, and Close waits for
+// nothing.
+TEST_F(DisklessTest, WithSyncWalAFlushFailsWithTheUpload) {
+  options_.sync_wal = true;
+  Open();
+  WriteGate gate(&faults_, WalObjectDir(kPrefix));
+  std::thread writer([&] { EXPECT_IO_ERROR(db_->Put("k", "v")); });
+  EXPECT_TRUE(gate.WaitUntilHeld());
+  std::thread flusher([&] { EXPECT_IO_ERROR(db_->FlushMemTable()); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  faults_.SetFailing(ObjectOp::kWrite, true);
+  gate.Open();
+  writer.join();
+  flusher.join();
+  EXPECT_IO_ERROR(db_->Close());
+  db_.reset();
+  faults_.ClearFaults();
+  EXPECT_TRUE(TableObjects(store_.get()).empty());
+  Open();
+  EXPECT_EQ(Get("k"), "NOT_FOUND");
+}
+
+// A flush seals the group of its writes, which is uploaded at once, however
+// long the interval is.
+TEST_F(DisklessTest, FlushUploadsItsGroupAtOnce) {
+  options_.sync_wal = true;
+  options_.wal_upload_interval_ms = kMaxWalUploadIntervalMs;
+  Open();
+  ASSERT_OK(db_->Put("a", "1"));  // the first is due at once
+  const auto start = std::chrono::steady_clock::now();
+  std::thread writer([&] { EXPECT_OK(db_->Put("b", "2")); });
+  EXPECT_TRUE(Eventually([&] { return db_->GetStats().last_sequence == 2; }));
+  EXPECT_OK(db_->FlushMemTable());
+  writer.join();
+  EXPECT_LT(std::chrono::steady_clock::now() - start,
+            std::chrono::milliseconds(kMaxWalUploadIntervalMs / 2));
+  EXPECT_EQ(Get("b"), "2");
+}
+
+// Nothing is uploaded for a MemTable whose writes all are.
+TEST_F(DisklessTest, FlushAfterASyncUploadsNoWalObject) {
+  options_.object_gc_delay_ms = kMaxObjectGcDelayMs;
+  Open();
+  ASSERT_OK(db_->Put("a", "1"));
+  ASSERT_OK(db_->Sync());
+  const auto before = LogObjects(store_.get(), WalObjectDir(kPrefix));
+  ASSERT_OK(db_->FlushMemTable());
+  ASSERT_OK(db_->Close());
+  EXPECT_EQ(LogObjects(store_.get(), WalObjectDir(kPrefix)), before);
+}
+
+// Close ends the wait of a flush that is still uploading its table.
+TEST_F(DisklessTest, FlushThatCloseOvertakesIsInvalidArgument) {
+  Open();
+  ASSERT_OK(db_->Put("a", "1"));
+  ASSERT_OK(db_->Sync());
+  WriteGate gate(&faults_, std::string(kPrefix) + "sst/");
+  std::atomic<bool> closed{false};
+  std::thread flusher([&] { EXPECT_INVALID_ARGUMENT(db_->FlushMemTable()); });
+  EXPECT_TRUE(gate.WaitUntilHeld());
+  std::thread closer([&] {
+    EXPECT_OK(db_->Close());
+    closed.store(true);
+  });
+  flusher.join();
+  EXPECT_FALSE(closed.load());  // it waits for the upload
+  gate.Open();
+  closer.join();
+  Open();
+  EXPECT_EQ(Get("a"), "1");
 }
 
 TEST_F(DisklessTest, SyncedWriteCostsOneRequest) {
@@ -951,15 +1223,13 @@ TEST_F(DisklessTest, NewWriterNumbersItsTablesAboveTheOneBefore) {
 
 // ------------------------------------------------------------------ Damage
 
-// The WAL objects with writes, oldest first.
-std::vector<uint64_t> WalDataObjects(ObjectStore* store) {
-  std::vector<uint64_t> ids;
-  for (const uint64_t id : LogObjects(store, WalObjectDir(kPrefix))) {
-    if (!IsFence(store, id)) {
-      ids.push_back(id);
-    }
-  }
-  return ids;
+// Fails every request of kind op whose key (or prefix) starts with `start`.
+// For one thread of requests, as during Open.
+void FailRequestsOf(FaultInjectionObjectStore* store, ObjectOp op,
+                    const std::string& start) {
+  store->SetHook([=](ObjectOp o, const std::string& key) {
+    store->SetFailing(op, o == op && key.starts_with(start));
+  });
 }
 
 std::string WalObjectWithPut(uint64_t epoch, const std::string& key,
@@ -1049,6 +1319,93 @@ TEST_F(DisklessTest, WalObjectOfALaterWriterIsFenced) {
   EXPECT_FENCED(OpenDiskless(options_, &db));
 }
 
+// A WAL object of the epoch that this Open claims cannot exist: nobody else
+// has that epoch.
+TEST_F(DisklessTest, WalObjectOfTheOwnEpochIsCorruption) {
+  Open();
+  ASSERT_OK(db_->Close());
+  db_.reset();
+  const uint64_t next = LogObjects(store_.get(), WalObjectDir(kPrefix)).back();
+  ASSERT_OK(store_->Put(WalObjectKey(kPrefix, next + 1),
+                        WalObjectWithPut(2, "b", "2")));
+  std::unique_ptr<StorageEngine> db;
+  EXPECT_CORRUPTION(OpenDiskless(options_, &db));
+}
+
+TEST_F(DisklessTest, WalObjectOfANewerVersionIsNotSupported) {
+  Open();
+  ASSERT_OK(db_->Close());
+  db_.reset();
+  const uint64_t next = LogObjects(store_.get(), WalObjectDir(kPrefix)).back();
+  std::string data =
+      WalObjectWithPut(1, "b", "2").substr(0, kWalObjectHeaderSize - 4);
+  data[4] = static_cast<char>(kWalObjectVersion + 1);
+  PutFixed32(&data, crc32::Value(data.data(), data.size()));
+  ASSERT_OK(store_->Put(WalObjectKey(kPrefix, next + 1), data + EmptyLog()));
+  std::unique_ptr<StorageEngine> db;
+  EXPECT_NOT_SUPPORTED(OpenDiskless(options_, &db));
+}
+
+// A failed request is an I/O error, not damage, and Open does not go on
+// without its answer.
+TEST_F(DisklessTest, FailedReadOfTheWalIsAnIOError) {
+  options_.write_buffer_size = 1 << 20;
+  Open();
+  ASSERT_OK(db_->Put("a", "1"));
+  ASSERT_OK(db_->Close());
+  db_.reset();
+  for (const ObjectOp op : {ObjectOp::kList, ObjectOp::kRead}) {
+    FailRequestsOf(&faults_, op, WalObjectDir(kPrefix));
+    std::unique_ptr<StorageEngine> db;
+    EXPECT_IO_ERROR(OpenDiskless(options_, &db));
+    faults_.SetHook(nullptr);
+    faults_.ClearFaults();
+  }
+  Open();
+  EXPECT_EQ(Get("a"), "1");
+}
+
+// A manifest that lacks what every manifest in an object store has, or
+// names what none has: a writer and a replica refuse it, naming it.
+TEST_F(DisklessTest, ManifestThatIsNotAWholeStateIsCorruption) {
+  Open();
+  ASSERT_OK(db_->Put("a", "1"));
+  ASSERT_OK(db_->Close());
+  db_.reset();
+  const std::string key = ManifestObjectKey(
+      kPrefix, LogObjects(store_.get(), ManifestObjectDir(kPrefix)).back());
+  const VersionEdit state = NewestManifest(store_.get());
+  const std::function<void(VersionEdit*)> change[] = {
+      [](VersionEdit* e) { e->writer.reset(); },
+      [](VersionEdit* e) { e->wal_start.reset(); },
+      [](VersionEdit* e) { e->table_store_id.reset(); },
+      [](VersionEdit* e) { e->last_sequence.reset(); },
+      [](VersionEdit* e) { e->new_logs.push_back(FileNumber(1)); },
+      [](VersionEdit* e) {
+        // Of no origin that the manifest names.
+        e->external_tables.push_back(
+            ExternalTable{FileNumber(1), 7, FileNumber(3)});
+      },
+  };
+  Options replica_options = options_;
+  replica_options.read_only = true;
+  replica_options.replica_refresh_ms = 0;
+  for (size_t i = 0; i < std::size(change); ++i) {
+    VersionEdit bad = state;
+    change[i](&bad);
+    ASSERT_OK(store_->Put(key, EncodeManifestObject(bad)));
+    for (const Options& options : {options_, replica_options}) {
+      std::unique_ptr<StorageEngine> db;
+      const Status s = OpenDiskless(options, &db);
+      EXPECT_CORRUPTION(s) << i << ", read-only: " << options.read_only;
+      EXPECT_NE(s.message().find(key), std::string::npos) << s;
+    }
+  }
+  ASSERT_OK(store_->Put(key, EncodeManifestObject(state)));
+  Open();
+  EXPECT_EQ(Get("a"), "1");
+}
+
 // Each writer fences the one before, so the epochs of the WAL objects never
 // fall.
 TEST_F(DisklessTest, WalObjectsWhoseEpochsFallAreCorruption) {
@@ -1112,6 +1469,37 @@ class DisklessRaceTest : public DisklessTest {
     });
   }
 };
+
+// Another writer creates the database between the listing of this Open, which
+// found none, and its look at the prefix: Open starts over and takes it over.
+TEST_F(DisklessRaceTest, DatabaseCreatedAfterTheListingIsTakenOver) {
+  std::unique_ptr<StorageEngine> rival;
+  Options options = options_;
+  options.object_store = store_.get();
+  Before(ObjectOp::kRead, IdentityObjectKey(kPrefix), 0, [&] {
+    EXPECT_OK(OpenDiskless(options, &rival));
+    EXPECT_OK(rival->Put("a", "1"));
+    EXPECT_OK(rival->Sync());
+  });
+  Open();
+  EXPECT_TRUE(rival != nullptr);
+  EXPECT_EQ(Get("a"), "1");
+  EXPECT_EQ(NewestManifest(store_.get()).writer->epoch, 2u);
+}
+
+// A damaged WAL object where this Open wants to put its fence, written after
+// the listing: Open names it, and does not go past it.
+TEST_F(DisklessRaceTest, DamagedWalObjectWrittenAfterTheListingIsCorruption) {
+  Prepare();
+  const std::string key =
+      WalObjectKey(kPrefix, *NewestManifest(store_.get()).wal_start);
+  Before(ObjectOp::kWrite, WalObjectDir(kPrefix), 0,
+         [&] { EXPECT_OK(store_->Put(key, "damaged")); });
+  std::unique_ptr<StorageEngine> db;
+  const Status s = OpenDiskless(options_, &db);
+  EXPECT_CORRUPTION(s);
+  EXPECT_NE(s.message().find(key), std::string::npos) << s;
+}
 
 // Another writer claims the next manifest first: Open starts over from it.
 TEST_F(DisklessRaceTest, LostClaimStartsOver) {

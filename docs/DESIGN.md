@@ -1573,6 +1573,10 @@ The newer Mull 0.39.1 (clang 18, Ubuntu 24.04) with the same settings gives
 as well; `compaction/` 87.9%. An independent run of the same version at
 commit `33f8965` gave 90.2% (1,833 mutants), and 79.2% for `compaction/`.
 
+These numbers are of the engine in a directory. `src/db/` has grown since
+with the object store and seven levels: 1,475 mutants, 88.6%, each survivor
+explained in 9.9 too.
+
 ### 9.6. Benchmarks B-01…B-04
 
 `build/bench/lsm_bench` with its default parameters: 200,000 keys of 15
@@ -1913,11 +1917,119 @@ local run of Mull 0.34.2 on the module `util`: 317 mutants, 17 survived,
   `<=` in loops over a `std::array`), 138:53 (42 bytes of a 32-byte hash are
   copied).
 
-**`src/db/` (phases 2–6).** The filter of the job `mutation-db` at first
+**`src/db/` (phases 2–7).** The filter of the job `mutation-db` at first
 lacked the tests of a database in an object store, so in CI the score of
-the module fell to 49%. With the suites added (`DisklessTest.*`,
-`ReplicaTest.*`, `CheckpointTest.*`, `CloneTest.*`, `ObjectLogTest.*`,
-`TableStoreEnvTest.*` and others), CI gave 989 mutants, 158 survived,
-**84%**. The surviving mutants of this code have not been reviewed one by
-one yet, as G-02 requires; most of them are in `db_impl.cc` (49),
-`version_set.cc` (28), `table_store.cc` (20) and `db_checkpoint.cc` (16).
+the module fell to 49%. With the suites added (`Diskless*`, `ReplicaTest.*`,
+`Checkpoint*`, `CloneTest.*`, `CompressedEngineTest.*`, `ObjectLogTest.*`,
+`TableStoreEnvTest.*` and others), CI, which runs the older Mull 0.34.2,
+gave 989 mutants, 158 survived, 84%. The review below is of the code after
+phase 7, with Mull 0.39.1 (clang 18, Ubuntu 24.04), which makes more kinds
+of mutants: before the review 1,479 mutants, 268 survived, 81%; with its
+tests 1,475 mutants, **168 survived, 88.6%**. Four of the 168 showed gaps
+that were closed after this run
+(`db_impl.cc` 72:8, 643:49, `version_set.h` 273:34, two mutants; each change,
+made by hand, now fails a test). The other 164:
+
+*The tests catch the change (48).* Mull reports a removed call here, but when
+the statement is taken out by hand, tests of the same filter fail; in many of
+these mutants only `IgnoreError()` of the returned status, or the destructor
+of a temporary, is gone.
+`builder.cc` 38:5, 47:5, 48:5;
+`clone.cc` 60:3, 145:3, 149:3, 185:9, 187:9, 192:5, 258:7;
+`db_checkpoint.cc` 100:3, 124:5, 159:5, 206:5, 218:5, 269:5;
+`db_impl.cc` 186:21, 327:7, 337:5, 346:3, 396:5, 560:3, 670:9, 673:9,
+688:13, 759:7, 927:5, 989:3, 1027:3, 1119:3, 1168:3, 1170:5, 1177:7, 1184:7,
+1307:7, 1422:7, 1426:7;
+`db_iter.cc` 46:5; `db_replica.cc` 151:5; `recovery.cc` 193:5;
+`table_store.cc` 184:7;
+`version_set.cc` 117:3, 124:5, 276:5, 309:5, 452:5, 869:5, 945:7.
+
+*A redundant reset or call (13).* `checkpoint.cc` 42:3, `db_replica.cc`
+55:3, `version_set.cc` 610:5: the callers pass an empty list, and a session
+takes a database over once. `table_store.cc` 76:7, 96:7, 105:7: the caller's
+pointer is empty before a call that is refused. `db_impl.cc` 1029:3, 1031:3:
+the buffer was moved from, and the next group replaces the file; 1612:5,
+1617:5, `version_set.cc` 867:5, 925:5: a closed file is freed later.
+`db_impl.cc` 950:3: `MarkImmutable` guards only against an error in the
+engine itself.
+
+*Another check decides the same (25).* `builder.cc` 122:12, `clone.cc` 72:10,
+`recovery.cc` 106:9, `table_store.cc` 243:12, 260:11, 263:11: the status is
+checked again, or the output of a failed call is empty. `clone.cc` 207:18:
+the `kIfAbsent` write of the manifest refuses the prefix too, after copies
+that are then deleted. `db_checkpoint.cc` 96:3, 279:18: a checkpoint protects
+its tables, and an origin with a table in use is kept (`OriginUsed`); 109:7:
+the next listing reads that checkpoint before the delay of its tables is
+over; 126:5, 262:31: a fenced writer deletes nothing.
+`db_impl.cc` 440:29: `GarbageEntryValid` drops a table in use; 653:7, 695:8,
+1183:10, 1382:8, `db_checkpoint.cc` 245:8: the work on an empty list does
+nothing; `db_impl.cc` 681:53: only older garbage is listed as well;
+1281:10: the status is checked again before the state changes, and the next
+`Open` collects the table. `db_replica.cc` 89:10, 103:7, 106:10,
+`db_impl.cc` 838:8: the reader of the log has checked each record, so adding
+it to a MemTable cannot fail. `object_log.cc` 227:63: a listing holds only
+keys after the given one.
+
+*The same error code, another message (2).* `checkpoint.cc` 20:7: an empty
+name has no first letter. `version_set.cc` 428:52: an external table without
+its origin is refused by the next check.
+
+*Cannot occur (17).* `builder.cc` 89:13: a table has at least one entry.
+`clone.cc` 132:7: every checkpoint names its comparator; 137:7 (two mutants),
+137:31: 2³² tables. `db_impl.cc` 1298:26, 1306:9, `recovery.cc` 106:19:
+an empty MemTable is never flushed. `db_replica.cc` 82:15, 82:36: 2⁵⁶ writes;
+182:44: only these leave a MemTable that failed halfway. `object_log.cc`
+134:10, 134:21: a clock before 1970. `version_set.cc` 565:17, 565:21: 2²⁸
+writers one after another; 628:7: there is always a current version; 805:78:
+the smallest keys of tables of one level differ.
+
+*The boundary makes no difference (7).* `db_iter.cc` 43:51: the target equals
+the bound. `version_set.cc` 48:48: a cache of capacity 0 keeps nothing. One
+attempt or request more before giving up or listing: `clone.cc` 69:33,
+`db_replica.cc` 162:33, 301:23, `recovery.cc` 271:35, `version_set.cc`
+489:33.
+
+*Only capacity, speed, or the moment of something (25).*
+`db_checkpoint.cc` 40:18 (two mutants), `object_log.cc` 146:39 (two):
+`reserve`. `version_set.cc` 753:13, 763:12, 764:9, 777:29: how many tables
+are opened, and by how many threads, before the first error is returned.
+`db_impl.cc` 521:10, 528:15 (two), 530:9, 583:20, 586:44, 588:16, 595:13
+(two), 597:18: when the garbage thread wakes; it wakes in vain, or at most
+one sleep later. `db_checkpoint.cc` 247:5, `db_impl.cc` 717:5: the garbage
+thread is woken at once, and without the call a little later;
+1387:7: the other compaction threads start only after this compaction;
+871:26, 873:21, 1103:21: the WAL thread is woken more often; 1065:9: a group
+is sealed earlier than needed.
+
+*Only a race of two threads shows it (5).* `db_checkpoint.cc` 77:7 (`Close`
+between the flush and the lock of `CreateCheckpoint`), 268:7 (a listing
+during `CreateCheckpoint`); `db_impl.cc` 1109:23 (an error of a compaction
+between an upload and the wake-up of the writer that waits for it), 1351:35,
+1353:10 (an error or `Close` between two levels of `CompactAll`).
+
+*Undefined behavior that happens to work (9).* A loop goes one element or a
+fixed 42 elements too far, or an empty `optional` is read: `db_impl.cc`
+661:26, 685:40, 685:42, 706:24, 706:26; `db_replica.cc` 207:19, 207:42 (the
+manifest is refused by the next check); `version_set.cc` 242:7, 637:29.
+
+*Random numbers (13).* `table_store.cc` 333:32, 333:39, 336:7 (two mutants),
+338:7 (two), 340:7 (two), 341:19, 342:22, 342:32, 342:39: another way to mix
+the id of a database, which `random_device` alone makes unique; 242:22: the
+size of the parts of an upload.
+
+What this review found, besides a field of `recovery.h` that nothing read:
+
+| Gap | Test |
+|---|---|
+| a WAL object whose upload failed after the flush of its writes, and that exists, is deleted | `DisklessTest.WalObjectWithALostAnswerIsDeletedAfterItsFlushToo` |
+| a replica reads batches | `ReplicaTest.FollowsBatches` |
+| a clone forgets an origin that it released | `CloneTest.FailedReleaseOfAnOriginIsTriedAgain` |
+| the job did not run the test of a codec that the build lacks | `CompressedEngineTest.MissingCodecIsInvalidArgument`, now in its filter |
+| a clone that finds another database deletes its own manifest | `CloneTest.DatabaseThatTakesThePrefixFirstFailsTheClone` |
+| the release of an origin that failed is tried again | `CloneTest.FailedReleaseOfAnOriginIsTriedAgain` |
+| a writer that lost the database deletes nothing | `DisklessTest.FencedWriterDeletesNothing` |
+| garbage of one kind does not hide an object of another kind with the same number | `DisklessTest.GarbageOfAnotherKindWithTheSameNumberHidesNothing` |
+| with `sync_wal` a flush waits for the upload of its writes, and fails with it | `DisklessTest.WithSyncWalAFlushWaitsForTheUpload`, `WithSyncWalAFlushFailsWithTheUpload` |
+| a database created between the listing and the claim is taken over | `DisklessRaceTest.DatabaseCreatedAfterTheListingIsTakenOver` |
+| an upload that stops halfway publishes nothing | `TableStoreEnvTest.UploadThatFailsHalfwayPublishesNothing` |
+| damaged, incomplete and newer WAL objects, manifests and checkpoints | `ObjectLogTest.WalObjectWithAnotherMagicIsCorruption`, `DisklessTest.WalObjectOfANewerVersionIsNotSupported`, `ManifestThatIsNotAWholeStateIsCorruption`, `CloneTest.CheckpointWithoutAWholeStateIsCorruption` |

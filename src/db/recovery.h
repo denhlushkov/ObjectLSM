@@ -71,9 +71,6 @@ Status ReplayLogs(Env& env, const std::string& dbname, const Options& options,
 struct WalObjectsReplayed {
   // This writer's fence: the WAL object after the last one replayed.
   uint64_t fence = 0;
-  // The replayed objects that hold writes; they are obsolete once the tables
-  // are recorded. Fences hold none.
-  std::vector<uint64_t> data_objects;
 };
 
 // The same for a database in an object store (db/object_log.h): replays the

@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "db/checkpoint.h"
 #include "db/object_log.h"
 #include "engine_fixtures.h"
 #include "fault_object_store.h"
@@ -203,15 +204,51 @@ TEST_F(CheckpointTest, ItsTablesWaitForTheDelayFromTheDeletionOn) {
   Write(300, 2);
   ASSERT_OK(writer_->CompactAll());
   const size_t live = LiveTables();
-  // The delay of the garbage passes: only "a" keeps its tables.
-  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  // The delay of the garbage passes: only "a" keeps its tables. The deletion
+  // comes shortly before the garbage thread looks again, two seconds after
+  // Open.
+  std::this_thread::sleep_for(std::chrono::milliseconds(1700));
   EXPECT_TRUE(Eventually([&] { return TableObjects() == live + kept; }));
 
   ASSERT_OK(writer_->DeleteCheckpoint("a"));
   // The garbage thread has run by then; the delay has not passed.
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
   EXPECT_EQ(TableObjects(), live + kept);
   EXPECT_TRUE(Eventually([&] { return TableObjects() == live; }));
+}
+
+TEST(CheckpointNameTest, TheEndsOfEachRangeAreAllowed) {
+  for (const std::string name : {"a", "z", "A", "Z", "0", "9"}) {
+    EXPECT_OK(CheckCheckpointName(name));
+    EXPECT_OK(CheckCheckpointName("x" + name));
+  }
+  // The characters next to them are not.
+  for (const std::string name : {"`", "{", "@", "[", "/", ":"}) {
+    EXPECT_INVALID_ARGUMENT(CheckCheckpointName(name));
+    EXPECT_INVALID_ARGUMENT(CheckCheckpointName("x" + name));
+  }
+}
+
+// Each listing is a request: a writer without checkpoints makes none after
+// Open, also once the time of the next listing has come.
+TEST_F(CheckpointTest, WithoutCheckpointsNoneAreListed) {
+  OpenWriter();
+  // The interval is a second at least (CheckpointRelistInterval).
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  std::atomic<int> listings{0};
+  std::atomic<int> deletions{0};
+  writer_store_.SetHook([&](ObjectOp op, const std::string& key) {
+    if (op == ObjectOp::kList && key == CheckpointKey("")) {
+      ++listings;
+    } else if (op == ObjectOp::kDelete) {
+      ++deletions;
+    }
+  });
+  Write(50, 1);
+  ASSERT_OK(writer_->FlushMemTable());  // its garbage wakes the thread
+  EXPECT_TRUE(Eventually([&] { return deletions.load() > 0; }));
+  ASSERT_OK(writer_->Close());
+  EXPECT_EQ(listings.load(), 0);
 }
 
 TEST_F(CheckpointTest, NamesAreCheckedAndListed) {

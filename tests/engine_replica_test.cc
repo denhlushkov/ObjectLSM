@@ -148,6 +148,65 @@ TEST_F(ReplicaTest, ReadsEachNewTableOnce) {
   EXPECT_EQ(ScanAll(replica_.get()), model_);
 }
 
+// A batch counts as many writes as it holds, both in a WAL object that the
+// replica reads and in one that it applies again under a newer manifest.
+TEST_F(ReplicaTest, FollowsBatches) {
+  test::TurnOffAutomaticCompaction(&options_);
+  OpenWriter();
+  OpenReplica();
+  const auto write_batch = [&](int from, int n) {
+    WriteBatch batch;
+    for (int i = from; i < from + n; ++i) {
+      ASSERT_OK(batch.Put(test::NumberKey(i), std::to_string(n)));
+      model_[test::NumberKey(i)] = std::to_string(n);
+    }
+    ASSERT_OK(writer_->Write(batch));
+    ASSERT_OK(writer_->Sync());
+  };
+  const auto expect_caught_up = [&] {
+    ASSERT_OK(replica_->Refresh());
+    EXPECT_EQ(ScanAll(replica_.get()), model_);
+    EXPECT_EQ(replica_->GetStats().last_sequence,
+              writer_->GetStats().last_sequence);
+  };
+  write_batch(0, 5);
+  expect_caught_up();
+  write_batch(3, 7);
+  expect_caught_up();
+  Write(10, 1);
+  expect_caught_up();
+}
+
+// A log format that this version does not know is not damage.
+TEST_F(ReplicaTest, WalObjectWithANewerLogIsNotSupported) {
+  OpenWriter();
+  Write(50, 1);
+  OpenReplica();
+  std::vector<uint64_t> ids;
+  ASSERT_OK(ListLogObjects(*store_, WalObjectDir(kPrefix), 0, &ids));
+  std::string log = EmptyLog();
+  log[4] = 3;  // the format version
+  ASSERT_OK(store_->Put(
+      WalObjectKey(kPrefix, ids.back() + 1),
+      EncodeWalObject(WriterTag{1, std::string(kWriterIdSize, 'n')}, log)));
+  EXPECT_NOT_SUPPORTED(replica_->Refresh());
+  EXPECT_EQ(ScanAll(replica_.get()), model_);
+  writer_.reset();  // it would find its next WAL object taken
+}
+
+// Close wakes the thread that catches up: it does not wait for the interval.
+TEST_F(ReplicaTest, CloseDoesNotWaitForTheInterval) {
+  OpenWriter();
+  replica_options_.replica_refresh_ms = kMaxReplicaRefreshMs;
+  replica_options_.replica_min_refresh_ms = kMaxReplicaRefreshMs;
+  OpenReplica();
+  // The thread waits by then.
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const auto start = std::chrono::steady_clock::now();
+  ASSERT_OK(replica_->Close());
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(20));
+}
+
 TEST_F(ReplicaTest, WritesNothing) {
   OpenWriter();
   Write(100, 1);

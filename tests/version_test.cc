@@ -114,6 +114,22 @@ TEST(VersionEditTest, WriterNeedsAnEpochAndAnIdAndTheWalStartIsPositive) {
   EXPECT_CORRUPTION(decoded.DecodeFrom(std::string("\x0b", 1)));
 }
 
+// Tag 9, the id of the table store, is not empty.
+TEST(VersionEditTest, IdOfTheTableStoreIsNotEmpty) {
+  VersionEdit edit;
+  edit.table_store_id = "x";
+  VersionEdit decoded;
+  EXPECT_OK(decoded.DecodeFrom(Encode(edit)));
+  edit.table_store_id = "";
+  EXPECT_CORRUPTION(decoded.DecodeFrom(Encode(edit)));
+}
+
+TEST(VersionEditTest, WritersOfOneEpochDifferInTheirIds) {
+  EXPECT_TRUE((WriterTag{1, "a"} == WriterTag{1, "a"}));
+  EXPECT_FALSE((WriterTag{1, "a"} == WriterTag{1, "b"}));
+  EXPECT_FALSE((WriterTag{1, "a"} == WriterTag{2, "a"}));
+}
+
 // Tag 12, an entry of the garbage of a diskless database: varint32 kind,
 // then varint64 first, last and since.
 TEST(VersionEditTest, KnownAnswerForGarbage) {
@@ -725,6 +741,112 @@ TEST_F(VersionSetTest, ManifestThatLacksACounterIsCorruption) {
   EXPECT_CORRUPTION(NewSet()->Recover());
 }
 
+// What only a manifest in an object store names, in the first of two edits:
+// the second, which lacks it, does not take it back.
+TEST_F(VersionSetTest, ManifestOfAnObjectStoreInADirectoryIsCorruption) {
+  const std::function<void(VersionEdit*)> add[] = {
+      [](VersionEdit* e) {
+        e->writer = WriterTag{1, "w"};
+      },
+      [](VersionEdit* e) { e->wal_start = 1; },
+      [](VersionEdit* e) {
+        e->garbage.push_back(GarbageEntry{GarbageKind::kTable, 7, 7, 0});
+      },
+      [](VersionEdit* e) {
+        e->origins.push_back(Origin{1, "p/", "a"});
+      },
+  };
+  VersionEdit later;
+  later.last_sequence = 1;
+  WriteManifest({Header(), later});
+  EXPECT_OK(NewSet()->Recover());
+  for (size_t i = 0; i < std::size(add); ++i) {
+    VersionEdit first = Header();
+    add[i](&first);
+    WriteManifest({first, later});
+    EXPECT_CORRUPTION(NewSet()->Recover()) << "field " << i;
+  }
+}
+
+TEST_F(VersionSetTest, ManifestWithTwoIdsOfTheTableStoreIsCorruption) {
+  VersionEdit first = Header();
+  first.table_store_id = "a";
+  VersionEdit later;
+  later.table_store_id = "b";
+  WriteManifest({first, later});
+  const Status s = NewSet()->Recover();
+  EXPECT_CORRUPTION(s);
+  EXPECT_NE(s.message().find("two ids"), std::string::npos) << s;
+}
+
+// ------------------------------------------- VersionSet without a directory
+
+class DisklessVersionSetTest : public ::testing::Test {
+ protected:
+  static constexpr const char* kTables = "p/sst";
+
+  DisklessVersionSetTest() : store_(NewMemObjectStore()) {
+    options_.object_store = store_.get();
+    options_.object_prefix = "p/";
+    resources_ = std::make_shared<const ReadResources>(options_, Env::Default(),
+                                                       kTables, true);
+    EXPECT_OK(resources_->env->CreateDir(kTables));
+    set_ = std::make_unique<VersionSet>(kTables, resources_->env, options_,
+                                        resources_, true);
+    EXPECT_OK(set_->TakeOver(true, false));
+  }
+
+  std::unique_ptr<ObjectStore> store_;
+  Options options_;
+  std::shared_ptr<const ReadResources> resources_;
+  std::unique_ptr<VersionSet> set_;
+};
+
+TEST_F(DisklessVersionSetTest, EditThatMovesTheWalStartNamesTheLastWrite) {
+  VersionEdit edit;
+  edit.wal_start = 5;
+  EXPECT_INVALID_ARGUMENT(set_->LogAndApply(&edit));
+  EXPECT_EQ(set_->wal_start(), 1u);
+  edit.last_sequence = 3;
+  EXPECT_OK(set_->LogAndApply(&edit));
+  EXPECT_EQ(set_->wal_start(), 5u);
+}
+
+// Of the garbage, confirmed or not, the entries of the tables named start
+// their delay again, and no other one.
+TEST_F(DisklessVersionSetTest, RenewedAreTheEntriesOfTheTablesNamedOnly) {
+  const TableOptions table_options =
+      TableOptions::ForEngine(options_, &resources_->icmp);
+  VersionEdit add;
+  for (const uint64_t number : {5, 6}) {
+    add.AddFile(
+        0, test::BuildInternalTable(resources_->env, kTables, table_options,
+                                    number, {PutEntry("k", number, "v")}));
+  }
+  ASSERT_OK(set_->LogAndApply(&add));
+  set_->ConfirmGarbage(set_->object_manifest());
+  VersionEdit drop;  // makes unconfirmed garbage of both
+  drop.DeleteFile(0, FileNumber(5));
+  drop.DeleteFile(0, FileNumber(6));
+  ASSERT_OK(set_->LogAndApply(&drop));
+  set_->SetGarbage({GarbageEntry{GarbageKind::kTable, 3, 3, 1},
+                    GarbageEntry{GarbageKind::kTable, 4, 4, 1},
+                    GarbageEntry{GarbageKind::kManifest, 3, 3, 1}});
+
+  constexpr uint64_t kLater = uint64_t{1} << 60;
+  set_->RenewTableGarbage({3, 5}, kLater);
+  set_->ConfirmGarbage(set_->object_manifest());
+  size_t tables = 0;
+  for (const GarbageEntry& entry : set_->garbage()) {
+    const bool table = entry.kind == GarbageKind::kTable;
+    tables += table ? 1 : 0;
+    EXPECT_EQ(entry.since_ms == kLater,
+              table && (entry.first == 3 || entry.first == 5))
+        << entry.first;
+  }
+  EXPECT_EQ(tables, 4u);
+}
+
 // A counter that a later edit lacks keeps its value.
 TEST_F(VersionSetTest, LaterEditWithoutCountersKeepsTheirValues) {
   VersionEdit first = Header();
@@ -1080,6 +1202,11 @@ TEST_F(VersionTest, TableTailCoversTheFilterAndTheIndex) {
   meta.num_entries = 640000;
   EXPECT_GE(TableTailSize(options, meta), 800000u + 4096 * 100);
   EXPECT_LE(TableTailSize(options, meta), 800000u + 4096 * 160);
+  // Exactly: 40 bytes for each block besides its key, a block more than the
+  // size needs, and 1 KiB.
+  EXPECT_EQ(TableTailSize(options, meta), 800000u + 4097 * 140 + 1024);
+  std::swap(meta.smallest, meta.largest);  // the longer of the two counts
+  EXPECT_EQ(TableTailSize(options, meta), 800000u + 4097 * 140 + 1024);
   options.bloom_bits_per_key = 0;
   EXPECT_GE(TableTailSize(options, meta), 4096u * 100);
   EXPECT_LE(TableTailSize(options, meta), 4096u * 160);

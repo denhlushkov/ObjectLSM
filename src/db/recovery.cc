@@ -312,11 +312,7 @@ class WalObjectReplay {
     }
     last_epoch_ = object.writer.epoch;
     uint64_t records = 0;
-    s = replay_.ReplayWhole(key, object.log, &records);
-    if (s.ok() && records > 0) {
-      replayed_.data_objects.push_back(id);
-    }
-    return s;
+    return replay_.ReplayWhole(key, object.log, &records);
   }
 
   ObjectStore& store_;

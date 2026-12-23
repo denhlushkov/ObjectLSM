@@ -5,13 +5,16 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "db/checkpoint.h"
 #include "db/object_log.h"
 #include "engine_fixtures.h"
 #include "fault_object_store.h"
@@ -271,6 +274,130 @@ TEST_F(CloneTest, CloneOfACloneHasItsOwnAnchorInTheFirstOrigin) {
   ASSERT_OK(d->CheckInvariants());
 }
 
+// A clone of a clone of a clone has tables of three databases, each with an
+// anchor of its own.
+TEST_F(CloneTest, ThirdCloneKeepsTheTablesOfThreeOrigins) {
+  KVMap model;
+  auto p = Open("p/");
+  Write(p.get(), &model, 200, 1, "p");
+  ASSERT_OK(p->CreateCheckpoint("a"));
+  ASSERT_OK(Clone("p/", "a", "c/"));
+  auto c = Open("c/");
+  Write(c.get(), &model, 100, 2, "c");
+  ASSERT_OK(c->CreateCheckpoint("a"));
+  ASSERT_OK(Clone("c/", "a", "d/"));
+  auto d = Open("d/");
+  Write(d.get(), &model, 50, 3, "d");
+  ASSERT_OK(d->CreateCheckpoint("a"));
+  ASSERT_OK(Clone("d/", "a", "e/"));
+  EXPECT_EQ(Anchors("p/"), 3u);
+  EXPECT_EQ(Anchors("c/"), 2u);
+  EXPECT_EQ(Anchors("d/"), 1u);
+  auto e = Open("e/");
+  EXPECT_EQ(ScanAll(e.get()), model);
+  ASSERT_OK(e->CheckInvariants());
+}
+
+// A checkpoint names the origins of its own tables only, though the clone
+// still knows the others through its garbage. So it does not keep them.
+TEST_F(CloneTest, CheckpointOfOwnTablesKeepsNoOrigin) {
+  auto source = Open("p/");
+  KVMap model;
+  Write(source.get(), &model, 200, 1);
+  ASSERT_OK(source->CreateCheckpoint("a"));
+  ASSERT_OK(Clone("p/", "a", "c/"));
+  Options options = OptionsAt("c/");
+  options.object_gc_delay_ms = 1000;
+  std::unique_ptr<StorageEngine> clone;
+  ASSERT_OK(StorageEngine::Open("", options, &clone));
+  Write(clone.get(), &model, 200, 2);
+  ASSERT_OK(clone->CompactAll());  // replaces the tables of the source
+  ASSERT_OK(clone->CreateCheckpoint("own"));
+  VersionEdit state;
+  ASSERT_OK(ReadCheckpoint(*store_, "c/", "own", &state));
+  EXPECT_FALSE(state.new_files.empty());
+  EXPECT_TRUE(state.external_tables.empty());
+  EXPECT_TRUE(state.origins.empty());
+  EXPECT_TRUE(Eventually([&] { return Anchors("p/") == 0; }));
+  EXPECT_EQ(ScanAll(clone.get()), model);
+}
+
+// The deletion of an anchor that fails is tried again, although the clone
+// has no garbage left that would wake its garbage thread.
+TEST_F(CloneTest, FailedReleaseOfAnOriginIsTriedAgain) {
+  auto source = Open("p/");
+  KVMap model;
+  Write(source.get(), &model, 200, 1);
+  ASSERT_OK(source->CreateCheckpoint("a"));
+  ASSERT_OK(Clone("p/", "a", "c/"));
+  FaultInjectionObjectStore store(store_.get());
+  Options options = OptionsAt("c/");
+  options.object_store = &store;
+  std::unique_ptr<StorageEngine> clone;
+  ASSERT_OK(StorageEngine::Open("", options, &clone));
+  Write(clone.get(), &model, 200, 2);
+  std::string anchor;
+  for (const std::string& name : Checkpoints("p/")) {
+    if (name.starts_with("clone-")) {
+      anchor = "p/checkpoint/" + name;
+    }
+  }
+  store.SetUndeletable(anchor);
+  std::atomic<int> attempts{0};
+  store.SetHook([&](ObjectOp op, const std::string& key) {
+    attempts += op == ObjectOp::kDelete && key == anchor ? 1 : 0;
+  });
+  ASSERT_OK(clone->CompactAll());
+  EXPECT_TRUE(Eventually([&] { return attempts.load() > 0; }));
+  // What woke the thread for the compaction is over by then.
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  EXPECT_EQ(Anchors("p/"), 1u);
+  store.SetUndeletable("");
+  EXPECT_TRUE(Eventually([&] { return Anchors("p/") == 0; }));
+  store.SetHook(nullptr);
+  // The clone forgets the origin: its next manifest does not name it.
+  EXPECT_TRUE(Eventually([&] {
+    Write(clone.get(), &model, 1, 3);
+    EXPECT_OK(clone->FlushMemTable());
+    std::vector<uint64_t> manifests;
+    EXPECT_OK(ListLogObjects(*store_, ManifestObjectDir("c/"), 0, &manifests));
+    std::string data;
+    VersionEdit state;
+    return !manifests.empty() &&
+           store_->Get(ManifestObjectKey("c/", manifests.back()), &data).ok() &&
+           DecodeManifestObject(data, &state).ok() && state.origins.empty();
+  }));
+  EXPECT_EQ(ScanAll(clone.get()), model);
+  ASSERT_OK(clone->Close());  // before its store goes
+}
+
+// A field that a checkpoint has to have: a clone of one without it would
+// fail later, or lose writes.
+TEST_F(CloneTest, CheckpointWithoutAWholeStateIsCorruption) {
+  auto source = Open("p/");
+  KVMap model;
+  Write(source.get(), &model, 50, 1);
+  ASSERT_OK(source->CreateCheckpoint("a"));
+  VersionEdit state;
+  ASSERT_OK(ReadCheckpoint(*store_, "p/", "a", &state));
+  const std::function<void(VersionEdit*)> remove[] = {
+      [](VersionEdit* e) { e->writer.reset(); },
+      [](VersionEdit* e) { e->wal_start.reset(); },
+      [](VersionEdit* e) { e->last_sequence.reset(); },
+      [](VersionEdit* e) { e->next_file_number.reset(); },
+      [](VersionEdit* e) { e->table_store_id.reset(); },
+  };
+  for (size_t i = 0; i < std::size(remove); ++i) {
+    VersionEdit bad = state;
+    remove[i](&bad);
+    ASSERT_OK(store_->Put("p/checkpoint/bad", EncodeManifestObject(bad)));
+    const Status s = Clone("p/", "bad", "c/");
+    EXPECT_CORRUPTION(s) << "field " << i;
+    EXPECT_NE(s.message().find("p/checkpoint/bad"), std::string::npos) << s;
+  }
+  EXPECT_EQ(Anchors("p/"), 0u);
+}
+
 TEST_F(CloneTest, ReplicasReadACloneAndItsCheckpoints) {
   auto source = Open("p/");
   KVMap model;
@@ -310,7 +437,11 @@ TEST_F(CloneTest, ArgumentsAreChecked) {
   Options no_store = OptionsAt("c/");
   no_store.object_store = nullptr;
   EXPECT_INVALID_ARGUMENT(StorageEngine::CloneCheckpoint(no_store, "p/", "a"));
-  EXPECT_INVALID_ARGUMENT(Clone("p/", "a", "p/"));
+  const Status own_prefix = Clone("p/", "a", "p/");
+  EXPECT_INVALID_ARGUMENT(own_prefix);
+  EXPECT_NE(own_prefix.message().find("prefix of its source"),
+            std::string::npos)
+      << own_prefix;
   EXPECT_INVALID_ARGUMENT(Clone("p/", "missing", "c/"));
   EXPECT_INVALID_ARGUMENT(Clone("p/", "a/b", "c/"));
   EXPECT_INVALID_ARGUMENT(Clone("p", "a", "c/"));
@@ -404,7 +535,10 @@ TEST_F(CloneTest, CloneThatCannotBeMadeWritesNothing) {
   EXPECT_INVALID_ARGUMENT(StorageEngine::CloneCheckpoint(options, "c/", "b"));
   nothing_written("comparator");
 
-  EXPECT_INVALID_ARGUMENT(Clone("c/", "b", "p/"));
+  const Status of_origin = Clone("c/", "b", "p/");
+  EXPECT_INVALID_ARGUMENT(of_origin);
+  EXPECT_NE(of_origin.message().find("its tables are of"), std::string::npos)
+      << of_origin;
   nothing_written("prefix of an origin");
 
   ASSERT_OK(store_->Put("d/IDENTITY", "0123456789abcdef"));
@@ -488,6 +622,10 @@ TEST_F(CloneTest, DatabaseThatTakesThePrefixFirstFailsTheClone) {
     clone_faults_.SetHook(nullptr);
     ASSERT_NE(other, nullptr);
     EXPECT_EQ(Anchors("p/"), 0u) << delay;
+    if (delay == 0) {
+      std::string left;
+      EXPECT_NOT_FOUND(store_->Get(manifest, &left)) << "of the clone";
+    }
     EXPECT_TRUE(ScanAll(other.get()).empty()) << delay;
     ASSERT_OK(other->Put("k", "v"));
     ASSERT_OK(other->Close());
@@ -517,6 +655,58 @@ TEST_F(CloneTest, CloneOpenedRightAfterItsManifestSucceeds) {
   ASSERT_NE(clone, nullptr);
   EXPECT_EQ(ScanAll(clone.get()), model);
   EXPECT_EQ(Anchors("p/"), 1u);
+}
+
+// That newer manifest is deleted before the clone reads it, for another one:
+// the clone looks again. If it cannot be read, nobody knows whose it is.
+TEST_F(CloneTest, NewerManifestThatIsGoneOrUnreadable) {
+  auto source = Open("p/");
+  KVMap model;
+  Write(source.get(), &model, 100, 1);
+  ASSERT_OK(source->CreateCheckpoint("a"));
+  for (const bool gone : {true, false}) {
+    const std::string prefix = gone ? "gone/" : "unreadable/";
+    std::unique_ptr<StorageEngine> clone;
+    bool looked = false;
+    const auto manifest_written = [&] {
+      uint64_t size = 0;
+      return store_->GetSize(ManifestObjectKey(prefix, 1), &size).ok();
+    };
+    clone_faults_.SetHook([&](ObjectOp op, const std::string& key) {
+      if (!key.starts_with(ManifestObjectDir(prefix))) {
+        return;
+      }
+      if (op == ObjectOp::kList && !clone && manifest_written()) {
+        clone = Open(prefix);
+      } else if (op == ObjectOp::kRead && !looked) {
+        looked = true;
+        if (gone) {
+          EXPECT_OK(clone->Put("k", "v"));
+          EXPECT_OK(clone->FlushMemTable());
+          EXPECT_OK(store_->Delete(key));
+        } else {
+          clone_faults_.SetFailing(ObjectOp::kRead, true);
+        }
+      }
+    });
+    const Status s = Clone("p/", "a", prefix);
+    clone_faults_.SetHook(nullptr);
+    clone_faults_.ClearFaults();
+    EXPECT_TRUE(looked) << prefix;
+    if (gone) {
+      EXPECT_OK(s);
+    } else {
+      EXPECT_IO_ERROR(s);
+    }
+    // Either way it may be a clone that works: its anchor stays.
+    ASSERT_NE(clone, nullptr);
+    KVMap expected = model;
+    if (gone) {
+      expected["k"] = "v";
+    }
+    EXPECT_EQ(ScanAll(clone.get()), expected);
+  }
+  EXPECT_EQ(Anchors("p/"), 2u);
 }
 
 }  // namespace

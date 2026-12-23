@@ -33,6 +33,39 @@ enum class ObjectOp {
 };
 inline constexpr size_t kObjectOpCount = 5;
 
+// Passes every call on to another store; a test overrides the one that it
+// changes.
+class ForwardingObjectStore : public ObjectStore {
+ public:
+  explicit ForwardingObjectStore(ObjectStore* target) : target_(target) {}
+
+  Status NewWriter(const std::string& key, WriteMode mode,
+                   std::unique_ptr<ObjectWriter>* result) override {
+    return target_->NewWriter(key, mode, result);
+  }
+  Status GetRange(const std::string& key, uint64_t offset, size_t n,
+                  std::string* data) override {
+    return target_->GetRange(key, offset, n, data);
+  }
+  Status GetSize(const std::string& key, uint64_t* size) override {
+    return target_->GetSize(key, size);
+  }
+  Status List(const std::string& prefix, const std::string& start_after,
+              std::vector<ObjectInfo>* result) override {
+    return target_->List(prefix, start_after, result);
+  }
+  Status Delete(const std::string& key) override {
+    return target_->Delete(key);
+  }
+  Status DeleteMany(const std::vector<std::string>& keys,
+                    std::vector<std::string>* failed) override {
+    return target_->DeleteMany(keys, failed);
+  }
+
+ private:
+  ObjectStore* const target_;
+};
+
 class FaultInjectionObjectStore final : public ObjectStore {
  public:
   explicit FaultInjectionObjectStore(ObjectStore* target) : target_(target) {}
