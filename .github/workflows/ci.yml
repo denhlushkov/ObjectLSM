@@ -53,7 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
-        run: $APT update && $APT install -y ninja-build libcurl4-openssl-dev ${{ matrix.packages }}
+        run: $APT update && $APT install -y ninja-build libcurl4-openssl-dev liblz4-dev libzstd-dev ${{ matrix.packages }}
       - name: Reduce mmap entropy for sanitizers
         if: matrix.sanitize != ''
         run: sudo sysctl vm.mmap_rnd_bits=28
@@ -64,7 +64,7 @@ jobs:
           -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
           -DLSM_SANITIZE=${{ matrix.sanitize }}
           -DLSM_WERROR=ON
-          -DLSM_WITH_CURL=ON
+          -DLSM_WITH_CURL=ON -DLSM_WITH_LZ4=ON -DLSM_WITH_ZSTD=ON
           ${{ matrix.options }}
       - name: Build
         run: cmake --build build --parallel
@@ -85,7 +85,7 @@ jobs:
           setarch "$(uname -m)" -R build/tests/lsm_tests --gtest_filter="*s3_remote*"
       - name: Use it from another project (FetchContent and find_package)
         if: matrix.name == 'gcc-release'
-        run: cmake -DGENERATOR=Ninja -DARGS=-DLSM_WITH_CURL=ON -P scripts/consumer_test.cmake
+        run: cmake -DGENERATOR=Ninja "-DARGS=-DLSM_WITH_CURL=ON;-DLSM_WITH_LZ4=ON;-DLSM_WITH_ZSTD=ON" -P scripts/consumer_test.cmake
       - name: Benchmarks (B-01..B-03)
         if: matrix.name == 'gcc-release'
         run: build/bench/lsm_bench --num=200000 --reads=100000
@@ -113,11 +113,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
-        run: $APT update && $APT install -y ninja-build libcurl4-openssl-dev
+        run: $APT update && $APT install -y ninja-build libcurl4-openssl-dev liblz4-dev libzstd-dev
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
-          -DLSM_WITH_CURL=ON -DLSM_WITH_RAPIDCHECK=OFF -DLSM_BUILD_FUZZERS=OFF
+          -DLSM_WITH_CURL=ON -DLSM_WITH_LZ4=ON -DLSM_WITH_ZSTD=ON
+          -DLSM_WITH_RAPIDCHECK=OFF -DLSM_BUILD_FUZZERS=OFF
           -DLSM_BUILD_BENCHMARKS=OFF -DLSM_BUILD_TOOLS=OFF
       - name: Build
         run: cmake --build build --parallel --target lsm_tests
@@ -132,12 +133,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
-        run: $APT update && $APT install -y ninja-build clang-18 llvm-18 libcurl4-openssl-dev
+        run: $APT update && $APT install -y ninja-build clang-18 llvm-18 libcurl4-openssl-dev liblz4-dev libzstd-dev
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
           -DCMAKE_CXX_COMPILER=clang++-18 -DLSM_COVERAGE=ON -DLSM_BUILD_BENCHMARKS=OFF
-          -DLSM_WITH_CURL=ON
+          -DLSM_WITH_CURL=ON -DLSM_WITH_LZ4=ON -DLSM_WITH_ZSTD=ON
       - name: Build
         run: cmake --build build --parallel
       - name: Test, coverage report and gate
@@ -234,7 +235,7 @@ jobs:
             tests: "LRUCacheTest.*:TableBlockCacheTest.*:FileCacheTest.*"
           - module: sstable
             score: 85
-            tests: "Block*:CraftedBlockTest.*:TableTest.*:TableBlockCacheTest.*:*IteratorErrorTest.*:SearchKeyDeathTest.*"
+            tests: "Block*:CraftedBlockTest.*:TableTest.*:*CodecTest.*:Compress*:TableBlockCacheTest.*:*IteratorErrorTest.*:SearchKeyDeathTest.*"
           - module: compaction
             score: 85
             tests: "CompactionIteratorTest.*:CompactionTest.*:MergingIteratorTest.*:*IteratorErrorTest.*:IteratorMalformedKeyTest.*"
@@ -248,7 +249,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Mull 0.34.2 and clang 15
         run: |
-          $APT update && $APT install -y ninja-build clang-15
+          $APT update && $APT install -y ninja-build clang-15 liblz4-dev libzstd-dev
           curl -sSLf --retry 5 -o mull.deb https://github.com/mull-project/mull/releases/download/0.34.2/Mull-15-0.34.2-LLVM-15.0.7-ubuntu-amd64-22.04.deb
           $APT install -y ./mull.deb
       - name: Mutate only src/${{ matrix.module }}

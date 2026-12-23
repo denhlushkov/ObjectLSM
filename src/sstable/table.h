@@ -37,6 +37,7 @@ struct TableReadStats {
 // Whoever has checked a new table can hand them to the Table that reads its
 // published copy (Table::FromIndex). Shares the memory; holds no file.
 struct TableIndex {
+  uint32_t format_version = 0;  // of the table (sstable/format.h)
   std::shared_ptr<const Block> index_block;
   std::shared_ptr<const std::string> filter;  // empty: no filter
 };
@@ -45,7 +46,8 @@ class Table : public std::enable_shared_from_this<Table> {
  public:
   // Opens the table stored in file (file_size bytes long). block_cache may
   // be nullptr. Returns Corruption for anything that is not a valid table,
-  // NotSupported for another format version, and InvalidArgument if the
+  // NotSupported for another format version or blocks of a codec that this
+  // build lacks, and InvalidArgument if the
   // table was written with another comparator or filter mode than options.
   //
   // tail_read > 0 is for a file where every read is costly, and whose size

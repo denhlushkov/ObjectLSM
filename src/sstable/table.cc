@@ -67,8 +67,20 @@ Status Table::Open(const TableOptions& options,
         "sstable was written with another filter mode");
   }
 
+  for (const auto& [flag, codec] :
+       {std::pair(Footer::kFlagLz4Blocks, Compression::kLz4),
+        std::pair(Footer::kFlagZstdBlocks, Compression::kZstd)}) {
+    if ((footer.flags() & flag) != 0 && !CompressionSupported(codec)) {
+      return Status::NotSupported(
+          std::string("sstable has blocks compressed with ") +
+          CompressionName(codec) + ", which is not in this build");
+    }
+  }
+
   // Meta blocks are always verified: they are read once per table.
   const uint64_t data_limit = file_size - Footer::kEncodedLength;
+  const uint32_t version = footer.format_version();
+  const size_t trailer_size = BlockTrailerSize(version);
   // A filter hashes the bytes of a key, so it says nothing about a key that
   // the comparator calls equal and that is spelled differently.
   const BlockHandle& filter_handle = footer.filter_handle();
@@ -78,12 +90,12 @@ Status Table::Open(const TableOptions& options,
   // TableBuilder writes the filter block right before the index block: one
   // read gets both.
   const bool adjacent =
-      read_filter && BlockInRange(filter_handle, data_limit) &&
-      BlockInRange(index_handle, data_limit) &&
-      filter_handle.offset() + filter_handle.size() + kBlockTrailerSize ==
+      read_filter && BlockInRange(version, filter_handle, data_limit) &&
+      BlockInRange(version, index_handle, data_limit) &&
+      filter_handle.offset() + filter_handle.size() + trailer_size ==
           index_handle.offset();
   if (tail_read > 0) {
-    if (BlockInRange(index_handle, data_limit)) {
+    if (BlockInRange(version, index_handle, data_limit)) {
       s = meta.ExtendBack(adjacent ? filter_handle.offset()
                                    : index_handle.offset());
     }
@@ -91,18 +103,19 @@ Status Table::Open(const TableOptions& options,
     s = meta.Prefetch(
         filter_handle.offset(),
         static_cast<size_t>(index_handle.offset() + index_handle.size() +
-                            kBlockTrailerSize - filter_handle.offset()));
+                            trailer_size - filter_handle.offset()));
   }
   if (!s.ok()) {
     return s;
   }
   std::string index_contents;
-  s = ReadBlock(&meta, data_limit, index_handle,
+  s = ReadBlock(&meta, version, data_limit, index_handle,
                 /*verify_checksum=*/true, &index_contents);
   if (!s.ok()) {
     return s;
   }
   TableIndex index;
+  index.format_version = version;
   s = Block::Create(std::move(index_contents), &index.index_block);
   if (!s.ok()) {
     return Status::Corruption("malformed index block: " + s.message());
@@ -110,7 +123,7 @@ Status Table::Open(const TableOptions& options,
 
   std::string filter;
   if (read_filter) {
-    s = ReadBlock(&meta, data_limit, filter_handle,
+    s = ReadBlock(&meta, version, data_limit, filter_handle,
                   /*verify_checksum=*/true, &filter);
     if (!s.ok()) {
       return s;
@@ -168,7 +181,8 @@ Status Table::ReadDataBlock(const RandomAccessFile* file,
   if (auto cached = cache_.Lookup(handle.offset())) {
     if (options_.paranoid_cache_checks) {
       std::string fresh;
-      s = ReadBlock(file, data_limit, handle, /*verify_checksum=*/true, &fresh);
+      s = ReadBlock(file, index_.format_version, data_limit, handle,
+                    /*verify_checksum=*/true, &fresh);
       if (!s.ok()) {
         return s;
       }
@@ -182,7 +196,12 @@ Status Table::ReadDataBlock(const RandomAccessFile* file,
   }
 
   std::string contents;
-  s = ReadBlock(file, data_limit, handle, options_.verify_checksums, &contents);
+  s = ReadBlock(file, index_.format_version, data_limit, handle,
+                options_.verify_checksums, &contents);
+  if (s.is_not_supported()) {
+    // Open has checked the codecs that the footer names.
+    return Status::Corruption("a block has a codec that the footer lacks");
+  }
   if (!s.ok()) {
     return s;
   }

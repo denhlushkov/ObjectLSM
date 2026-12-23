@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "lsm/compression.h"
 #include "test_util.h"
 
 namespace lsm::test {
@@ -63,6 +64,18 @@ inline rc::Gen<std::string> AnyKey() {
 inline rc::Gen<std::map<std::string, std::string>> AnyMap() {
   return rc::gen::container<std::map<std::string, std::string>>(AnyKey(),
                                                                 Value());
+}
+
+// Any codec of this build, or none.
+inline rc::Gen<Compression> AnyCompression() {
+  std::vector<Compression> all;
+  for (const Compression c :
+       {Compression::kNone, Compression::kLz4, Compression::kZstd}) {
+    if (CompressionSupported(c)) {
+      all.push_back(c);
+    }
+  }
+  return rc::gen::elementOf(all);
 }
 
 // One put or delete. Keys come from the small alphabet.

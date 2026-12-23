@@ -137,6 +137,7 @@ Options AnyOptions(Env* env, const Storage& storage) {
   options.write_buffer_size = *Full(rc::gen::inRange<size_t>(1024, 8192));
   options.block_size = *Full(rc::gen::inRange<size_t>(16, 512));
   options.block_restart_interval = *Full(rc::gen::inRange(1, 17));
+  options.compression = *test::AnyCompression();
   options.bloom_bits_per_key = *Full(rc::gen::inRange(0, 16));
   options.target_file_size = *Full(rc::gen::inRange<size_t>(64, 4096));
   options.block_cache_capacity =

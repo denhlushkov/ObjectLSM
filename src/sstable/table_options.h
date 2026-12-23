@@ -9,6 +9,7 @@
 #include <cstddef>
 
 #include "lsm/comparator.h"
+#include "lsm/compression.h"
 #include "lsm/options.h"
 
 namespace lsm {
@@ -40,6 +41,8 @@ struct TableOptions {
   bool filter_on_user_key;
   size_t block_size = 4 * 1024;     // target size; > 0
   int block_restart_interval = 16;  // >= 1
+  // Of the data blocks that a TableBuilder writes. A reader ignores it.
+  Compression compression = Compression::kNone;
   // Bits per key; 0 means no filter block. A comparator under which equal keys
   // can have different bytes gets no filter either: TableBuilder builds none
   // and Table ignores one that is in the file.
@@ -61,6 +64,7 @@ struct TableOptions {
     TableOptions t(internal_comparator, /*filter_over_user_keys=*/true);
     t.block_size = BlockSize(options);
     t.block_restart_interval = options.block_restart_interval;
+    t.compression = options.compression;
     t.bloom_bits_per_key = options.bloom_bits_per_key;
     t.verify_checksums = options.verify_checksums;
     // The OS reads ahead in local files; in an object store a read is a

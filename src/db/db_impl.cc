@@ -70,6 +70,11 @@ Status ValidateOptions(const Options& o) {
   if (o.block_restart_interval < 1) {
     return Status::InvalidArgument("block_restart_interval must be >= 1");
   }
+  if (!CompressionSupported(o.compression)) {
+    return Status::InvalidArgument(std::string("compression: ") +
+                                   CompressionName(o.compression) +
+                                   " is not in this build of the library");
+  }
   if (o.level0_compaction_trigger < 2) {
     return Status::InvalidArgument("level0_compaction_trigger must be >= 2");
   }

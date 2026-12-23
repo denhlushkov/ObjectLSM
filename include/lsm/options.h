@@ -11,6 +11,7 @@
 #include <string>
 
 #include "lsm/comparator.h"
+#include "lsm/compression.h"
 
 namespace lsm {
 
@@ -72,6 +73,15 @@ struct Options {
   // Number of keys between restart points for prefix (delta) compression.
   // [1, INT_MAX]
   int block_restart_interval = 16;
+  // How the data blocks of new tables are compressed. A block that does not
+  // get an eighth smaller is stored as it is. block_size counts the bytes
+  // before compression, as does the block cache; target_file_size those after
+  // it. It may differ from one Open to the next: a table is read with the
+  // codecs it was written with, and rewritten by a compaction with this one.
+  // InvalidArgument if this build has no such codec (CompressionSupported).
+  // Tables written with kNone can be read by versions of the library older
+  // than this option, the others cannot.
+  Compression compression = Compression::kNone;
   // Verify CRC32 of every data block read from an SSTable (meta blocks are
   // always verified).
   bool verify_checksums = true;

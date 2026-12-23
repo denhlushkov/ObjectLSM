@@ -38,6 +38,12 @@ option(LSM_WERROR "Treat compiler warnings as errors" OFF)
 set(LSM_WITH_CURL "AUTO" CACHE STRING
   "HTTP client of the S3 store on libcurl: AUTO (if found), ON or OFF")
 set_property(CACHE LSM_WITH_CURL PROPERTY STRINGS AUTO ON OFF)
+set(LSM_WITH_LZ4 "AUTO" CACHE STRING
+  "LZ4 compression of table blocks: AUTO (if found), ON or OFF")
+set_property(CACHE LSM_WITH_LZ4 PROPERTY STRINGS AUTO ON OFF)
+set(LSM_WITH_ZSTD "AUTO" CACHE STRING
+  "zstd compression of table blocks: AUTO (if found), ON or OFF")
+set_property(CACHE LSM_WITH_ZSTD PROPERTY STRINGS AUTO ON OFF)
 set(LSM_SANITIZE "" CACHE STRING
   "Comma separated list of sanitizers (e.g. address,undefined or thread)")
 
@@ -137,6 +143,7 @@ add_library(lsm STATIC
   src/filter/bloom_filter.cc
   src/cache/lru_cache.cc
   src/cache/file_cache.cc
+  src/sstable/compression.cc
   src/sstable/format.cc
   src/sstable/block_builder.cc
   src/sstable/block.cc
@@ -174,6 +181,28 @@ if(NOT LSM_WITH_CURL STREQUAL "OFF")
     message(STATUS "ObjectLSM: no libcurl; the S3 store needs an HttpClient")
   endif()
 endif()
+
+# The codecs of table blocks (lsm/compression.h). Without one the library
+# still builds; Open refuses to write with it, and to read its blocks.
+list(PREPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
+foreach(codec Lz4 Zstd)
+  string(TOUPPER ${codec} CODEC)
+  set(LSM_HAVE_${CODEC} OFF)
+  if(NOT LSM_WITH_${CODEC} STREQUAL "OFF")
+    if(LSM_WITH_${CODEC} STREQUAL "ON")
+      find_package(ObjectLSM${codec} REQUIRED)
+    else()
+      find_package(ObjectLSM${codec} QUIET)
+    endif()
+    if(ObjectLSM${codec}_FOUND)
+      target_link_libraries(lsm PRIVATE ObjectLSM::${codec})
+      target_compile_definitions(lsm PRIVATE LSM_WITH_${CODEC})
+      set(LSM_HAVE_${CODEC} ON)
+    endif()
+  endif()
+  message(STATUS "ObjectLSM: ${codec} compression: ${LSM_HAVE_${CODEC}}")
+endforeach()
+list(POP_FRONT CMAKE_MODULE_PATH)
 
 if(LSM_MULL)
   # Mutants are taken from the core sources only (mull.yml excludes tests,
@@ -223,6 +252,8 @@ if(LSM_INSTALL)
   install(FILES
     ${CMAKE_CURRENT_BINARY_DIR}/objectlsmConfig.cmake
     ${CMAKE_CURRENT_BINARY_DIR}/objectlsmConfigVersion.cmake
+    cmake/FindObjectLSMLz4.cmake
+    cmake/FindObjectLSMZstd.cmake
     DESTINATION ${LSM_PACKAGE_DIR} COMPONENT objectlsm)
 endif()
 

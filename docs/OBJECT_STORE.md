@@ -967,6 +967,10 @@ options.object_store = cached.get();
 | A table that a compaction moves | none |
 | A read of chunks on the disk | none |
 
+Compression makes the tables, and so the storage and the traffic, smaller:
+`Options::compression` = `kZstd` ([DESIGN.md](DESIGN.md), 9.2, item 43). The
+chunks of a disk cache hold the tables as they are stored.
+
 ### 8.8. Limits of this phase
 
 - A replica learns of new writes by polling; a refresh interval of a

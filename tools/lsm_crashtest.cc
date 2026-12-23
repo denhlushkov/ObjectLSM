@@ -132,6 +132,9 @@ lsm::Status OpenDb(const Config& cfg, bool sync,
       return s;
     }
     options.object_store = store->get();
+    if (lsm::CompressionSupported(lsm::Compression::kZstd)) {
+      options.compression = lsm::Compression::kZstd;
+    }
     options.object_prefix = "db/";
   }
   if (cfg.diskless) {

@@ -32,6 +32,7 @@ set(LSM_UNIT_TESTS
   lru_cache_test.cc
   block_test.cc
   table_test.cc
+  compression_test.cc
   buffered_file_test.cc
   builder_test.cc
   version_test.cc

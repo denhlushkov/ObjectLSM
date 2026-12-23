@@ -2,7 +2,8 @@
 
 An embedded LSM-tree key-value storage engine written in C++20 that keeps
 its data in an object store such as Amazon S3, or in a directory on a local
-disk. It has no runtime dependencies (libcurl is optional, for the S3 store).
+disk. It has no runtime dependencies (libcurl is optional, for the S3 store, as
+are LZ4 and zstd, for compressed tables).
 
 The design document is [docs/DESIGN.md](docs/DESIGN.md).
 Section 9 of it records what is implemented, the decisions and format
@@ -32,7 +33,7 @@ All milestones **M0–M5** of the design are implemented:
 | `src/wal/` | Write-ahead log writer and reader: versioned file header, header and record CRCs, torn-tail detection, batch records |
 | `src/filter/` | Bloom filter: 10 bits/key and 7 probes using Kirsch–Mitzenmacher double hashing |
 | `src/cache/` | Sharded LRU block cache (hash table + intrusive doubly linked list); cache of open table files (`max_open_files`) |
-| `src/sstable/` | Prefix-compressed data blocks with restart points; index, filter and a versioned footer; table builder and reader; buffered reads with readahead |
+| `src/sstable/` | Prefix-compressed data blocks with restart points, optionally compressed with LZ4 or zstd; index, filter and a versioned footer; table builder and reader; buffered reads with readahead |
 | `src/compaction/` | K-way merging iterator, compaction iterator, Level 0 → Level 1 compaction; with an object store, tables that overlap nothing move instead of being rewritten |
 | `src/db/` | File names, flush, MANIFEST/CURRENT (`VersionSet`), WAL replay (`recovery`), the `StorageEngine` (`DBImpl`) with one background thread, snapshot iterators, `WriteBatch`, tables in an object store (`table_store`), the manifests and WAL objects of a diskless database (`object_log`), its garbage collection, read-only replicas (`db_replica`), checkpoints (`checkpoint`, `db_checkpoint`) and clones (`clone`) |
 
@@ -106,8 +107,8 @@ target_link_libraries(my_program PRIVATE objectlsm::lsm)
 ```
 
 Before 1.0, `find_package` takes only the minor version it asks for. A
-library built with libcurl (`LSM_WITH_CURL`) needs libcurl in the project
-that uses it too. [examples/consumer/](examples/consumer/) is a small
+library built with libcurl, LZ4 or zstd (`LSM_WITH_CURL`, `LSM_WITH_LZ4`,
+`LSM_WITH_ZSTD`) needs them in the project that uses it too. [examples/consumer/](examples/consumer/) is a small
 project that does both; `cmake -P scripts/consumer_test.cmake` builds and
 runs it both ways, and so does CI.
 
@@ -292,6 +293,7 @@ Options:
 | `LSM_SANITIZE` | empty | Sanitizers to enable, e.g. `address,undefined` or `thread` (GCC/Clang) |
 | `LSM_WERROR` | `OFF` | Treat warnings as errors |
 | `LSM_WITH_CURL` | `AUTO` | The libcurl client of the S3 store: `AUTO` builds it if CMake finds libcurl (e.g. `apt install libcurl4-openssl-dev`), `ON` requires it, `OFF` leaves it out |
+| `LSM_WITH_LZ4`, `LSM_WITH_ZSTD` | `AUTO` | The codecs of `Options::compression`, in the same way (e.g. `apt install liblz4-dev libzstd-dev`) |
 
 \* `OFF` in a project that takes the library in with `FetchContent` or
 `add_subdirectory`.

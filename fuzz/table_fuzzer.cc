@@ -1,12 +1,14 @@
 // F-01: Table::Open, scans and point lookups on arbitrary bytes. The first
 // input byte picks the reader's options: plain keys with a filter over the
-// whole key, or the engine's internal keys with a filter over user keys.
+// whole key, or the engine's internal keys with a filter over user keys. The
+// seeds have tables of each codec in the build.
 //
 // Oracle: Open fails only with Corruption, NotSupported (another format
-// version or unknown flags) or InvalidArgument (a table written with
-// another comparator or filter mode); a scan ends after at most one entry
-// per byte with OK or Corruption and keeps a Corruption on later seeks;
-// and when a scan ends with OK and its keys are strictly increasing, a
+// version, unknown flags or a codec that is not in the build) or
+// InvalidArgument (a table written with another comparator or filter mode); a
+// scan ends after at most one entry per byte (that of a table of version 3,
+// whose blocks may be compressed, is cut after kMaxEntries) with OK or
+// Corruption and keeps a Corruption on later seeks; and when a scan ends with OK and its keys are strictly increasing, a
 // lookup of each key returns OK or Corruption, and a value it finds is the
 // value the scan returned for that key.
 #include <memory>
@@ -16,11 +18,14 @@
 
 #include "format/dbformat.h"
 #include "fuzz_util.h"
+#include "lsm/compression.h"
 #include "lsm/env.h"
 #include "sstable/table.h"
 #include "sstable/table_builder.h"
 
 namespace {
+
+constexpr size_t kMaxEntries = 100000;
 
 const lsm::InternalKeyComparator* InternalComparator() {
   static const lsm::InternalKeyComparator icmp(lsm::BytewiseComparator());
@@ -42,12 +47,17 @@ namespace lsm::fuzz {
 
 std::vector<std::string> SeedInputs() {
   std::vector<std::string> seeds;
-  for (uint8_t mode : {0, 1}) {
+  auto add = [&seeds](uint8_t mode, Compression compression) {
     for (int n : {0, 1, 12}) {
       auto env = NewMemEnv();
       std::unique_ptr<WritableFile> file;
       FUZZ_CHECK(env->NewWritableFile("/t.sst", &file).ok());
-      TableBuilder builder(OptionsFor(mode), file.get());
+      TableOptions options = OptionsFor(mode);
+      options.compression = compression;
+      if (compression != Compression::kNone) {
+        options.block_size = 512;  // enough to get smaller
+      }
+      TableBuilder builder(options, file.get());
       for (int i = 0; i < n; ++i) {
         std::string key = "key" + std::to_string(100 + i);
         if (mode == 1) {
@@ -61,6 +71,13 @@ std::vector<std::string> SeedInputs() {
       std::string contents;
       FUZZ_CHECK(ReadFileToString(env.get(), "/t.sst", &contents).ok());
       seeds.push_back(std::string(1, static_cast<char>(mode)) + contents);
+    }
+  };
+  for (const Compression compression :
+       {Compression::kNone, Compression::kLz4, Compression::kZstd}) {
+    if (CompressionSupported(compression)) {
+      add(0, compression);
+      add(1, compression);
     }
   }
   return seeds;
@@ -90,11 +107,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     return 0;
   }
 
+  const bool compressed = table->index().format_version > 2;
   std::vector<std::pair<std::string, std::string>> entries;
   bool increasing = true;
   auto it = table->NewIterator();
   for (it->SeekToFirst(); it->Valid(); it->Next()) {
-    FUZZ_CHECK(entries.size() <= size);
+    if (compressed && entries.size() == kMaxEntries) {
+      return 0;
+    }
+    FUZZ_CHECK(compressed || entries.size() <= size);
     if (!entries.empty() &&
         options.comparator->Compare(entries.back().first, it->key()) >= 0) {
       increasing = false;

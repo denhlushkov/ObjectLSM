@@ -67,7 +67,9 @@ mutation testing of the boundary conditions with LLVM.
      block is closed as soon as it reaches the target, so it can be a
      little larger, and one large value makes one large block) and an index
      block.
-   - Prefix compression (delta encoding) of the keys inside data blocks.
+   - Prefix compression (delta encoding) of the keys inside data blocks,
+     and, as an extension, LZ4 or zstd compression of whole blocks (9.2,
+     item 43).
    - **Bloom filter**: an own bit filter for every SSTable file with *k*
      hash functions, which skips needless disk reads with a false positive
      rate < 1%.
@@ -266,20 +268,24 @@ A file is a sequence of blocks:
 2. **Filter block**: the serialized Bloom filter of all keys of the file.
 3. **Index block**: for each data block, its separator key (the largest key
    in the block) and its BlockHandle (offset + size).
-4. **Footer** (a fixed 56 bytes at the very end of the file, format
-   version 2; refined during implementation, see 9.3):
+4. **Footer** (a fixed 56 bytes at the very end of the file; refined
+   during implementation, see 9.3):
    - Filter block handle (offset: `uint64`, size: `uint64`; size 0 means
      no filter).
    - Index block handle (offset: `uint64`, size: `uint64`).
-   - The format version (`uint32` = 2), flags (`uint32`, bit 0: the filter
-     is built on user keys), the comparator id (`uint32`, the CRC32 of
+   - The format version (`uint32`: 2, or 3 for a table written with
+     compression), flags (`uint32`, bit 0: the filter is built on user keys;
+     in version 3 also bit 1: the table has LZ4 blocks, bit 2: it has zstd
+     blocks), the comparator id (`uint32`, the CRC32 of
      `Comparator::Name()`), the CRC32 of the footer (`uint32`, over bytes
      [0, 44)).
    - Magic number (8 bytes): the constant `0xDB47534D5F4B5631`; on disk the
      bytes `31 56 4B 5F 4D 53 47 DB` (`"1VK_MSG"` and `0xDB`).
 
-Each block (data, filter, index) is followed by a 4-byte trailer with the
-CRC32 of its contents.
+Each block (data, filter, index) is followed by a trailer. In version 2 it
+is the CRC32 of the block (4 bytes). In version 3 it is the compression of the
+block (1 byte: 0 none, 1 LZ4, 2 zstd) and the CRC32 of the block as it is
+stored and of that byte (5 bytes in all).
 
 ---
 
@@ -335,7 +341,8 @@ struct Options {
     // (include/lsm/s3_object_store.h; 9.2, item 31).
     // object_gc_delay_ms: how long garbage waits before it is deleted (9.2,
     // item 32); read_only, replica_refresh_ms, replica_min_refresh_ms,
-    // checkpoint: replicas (9.2, items 33, 34, 42). A disk cache is a wrapper of a store,
+    // checkpoint: replicas (9.2, items 33, 34, 42). compression: LZ4 or zstd
+    // for the data blocks of new tables (9.2, item 43). A disk cache is a wrapper of a store,
     // NewCachedObjectStore (9.2, item 37).
 };
 
@@ -615,8 +622,8 @@ Each decision is checked by the test named with it.
 
 1. **Format compatibility.** The format is only in the style of LevelDB,
    and LevelDB and RocksDB cannot read it: the checksum is CRC-32 IEEE 802.3
-   (not a masked CRC-32C), the block trailer has no compression byte, and
-   the footer has a version, flags and a comparator id. What is right is
+   (not a masked CRC-32C), the block trailer has no compression byte or, in
+   version 3, another meaning of it, and the footer has a version, flags and a comparator id. What is right is
    decided by section 4, not by the code: `TableTest.MagicNumberKnownAnswer`,
    `FooterFieldsKnownAnswer`, `FirstDataBlockKnownAnswer`,
    `BlockTest.LayoutKnownAnswer`, `WalTest.RecordLayoutKnownAnswer`,
@@ -1350,6 +1357,34 @@ Each decision is checked by the test named with it.
     `…IntervalGrowsWhileNothingChanges`,
     `…IntervalStaysWithinReplicaRefreshMs`,
     `…LostWalObjectIsCorruptionAndTheStateStays`).
+43. **Compressed blocks (`Options::compression`, extension; 4.3, 9.3).** The
+    data blocks of new tables are compressed with LZ4 or zstd; a block that
+    does not get an eighth smaller is stored as it is. *Codecs* are optional
+    dependencies, as libcurl is (`LSM_WITH_LZ4`, `LSM_WITH_ZSTD`: `AUTO`,
+    `ON`, `OFF`). The other choice, a `Compressor` interface that the
+    application implements, was refused: a table would then be readable only
+    by a program with the same implementation, and `lsm_cli` or another
+    application could not even name what it lacks. *Format*: a table written
+    with compression has version 3; one without keeps version 2, so a
+    database that does not use compression can still go back to an earlier
+    version of the library, and an earlier version refuses version 3 with
+    `NotSupported`. The footer names the codecs of the table, so a build that
+    lacks one refuses the table when it opens it (`NotSupported`), not at
+    some later read. The option may change at every `Open`: reading needs no
+    option, and a compaction rewrites tables with the current one (a table
+    that a compaction only moves keeps its codec). The filter does not
+    shrink, and the index is read once and small, so neither is compressed.
+    *Sizes*: `block_size` and the block cache count uncompressed bytes,
+    `target_file_size` stored ones. *Safety*: the checksum covers the stored
+    bytes and is checked first; the decoder never allocates more than the
+    codec could have packed into the bytes that are there, whatever size
+    the block claims. It is off by default, because the gain depends on the
+    data and the codecs may be missing (`CompressionTest.*`,
+    `Codecs/CodecTest.*`, `CompressedTableTest.*`,
+    `Codecs/CompressedTableCodecTest.*`, among them `HandMadeTableIsRead`
+    and `LayoutKnownAnswer`; `CompressedEngineTest.*`; the table and engine
+    properties and the fuzz targets `block` and `table` use every codec of
+    the build, and `lsm_crashtest` uses zstd with an object store).
 
 ### 9.3. Binary formats
 
@@ -1368,6 +1403,10 @@ details they lack.
   The reader checks that the first offset is 0, that the offsets strictly
   increase, and that each points at the start of an entry with
   `shared == 0`.
+- **Compressed block** (version 3, 4.3): `fixed32` size of the contents,
+  then the output of the codec: a block in the LZ4 block format, or one zstd
+  frame. The size must be exactly what the codec gives back, else
+  `Corruption`. The `BlockHandle` has the stored size, without the trailer.
 - **Index block.** The key of an entry is the largest key of a data block;
   the value is `varint64 offset | varint64 size`. The restart interval of
   the index is 1.
