@@ -16,6 +16,7 @@
 #include "db/table_store.h"
 #include "db/write_batch_internal.h"
 #include "filter/bloom_filter.h"
+#include "sstable/table_options.h"
 
 namespace lsm {
 
@@ -59,7 +60,7 @@ Status ValidateOptions(const Options& o) {
   if (o.write_buffer_size < kMinWriteBufferSize) {
     return Status::InvalidArgument("write_buffer_size must be at least 1024");
   }
-  if (o.block_size < 1 || o.block_size > kMaxBlockSize) {
+  if (BlockSize(o) < 1 || BlockSize(o) > kMaxBlockSize) {
     return Status::InvalidArgument("block_size must be in [1, 1 GiB]");
   }
   if (o.bloom_bits_per_key != 0 &&
@@ -76,7 +77,7 @@ Status ValidateOptions(const Options& o) {
     return Status::InvalidArgument(
         "level0_stop_writes_trigger must be above level0_compaction_trigger");
   }
-  if (o.target_file_size == 0) {
+  if (TargetFileSize(o) == 0) {
     return Status::InvalidArgument("target_file_size must be positive");
   }
   if (o.cache_shard_bits < 0 || o.cache_shard_bits > kMaxCacheShardBits) {
@@ -1263,7 +1264,7 @@ void DBImpl::CompactLevel0(std::unique_lock<std::mutex>& lock, bool force) {
     lock.unlock();
     s = RunCompaction(
         *env_, dbname_, versions_->table_options(), options_.comparator,
-        *inputs, options_.target_file_size,
+        *inputs, TargetFileSize(options_),
         [this] {
           std::lock_guard<std::mutex> guard(mutex_);
           return versions_->NewFileNumber();

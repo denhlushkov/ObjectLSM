@@ -24,6 +24,7 @@
 #include "fault_object_store.h"
 #include "lsm/db.h"
 #include "lsm/object_store.h"
+#include "sstable/table_options.h"
 #include "test_util.h"
 #include "util/random.h"
 
@@ -164,6 +165,54 @@ TEST_F(EngineObjectTest, OptionsAreChecked) {
   ASSERT_OK(db_->Put("k", "v"));
   ASSERT_OK(db_->FlushMemTable());
   EXPECT_EQ(TableObjects(store_.get(), "").size(), 1u);
+}
+
+TEST_F(EngineObjectTest, UnsetSizesDependOnWhereTheTablesAre) {
+  Options options;
+  EXPECT_EQ(BlockSize(options), 4096u);
+  EXPECT_EQ(TargetFileSize(options), 2u << 20);
+  options.object_store = store_.get();
+  EXPECT_EQ(BlockSize(options), 16u << 10);
+  EXPECT_EQ(TargetFileSize(options), 64u << 20);
+  EXPECT_EQ(TableOptions::ForEngine(options, BytewiseComparator()).block_size,
+            16u << 10);
+  // Set, they count as they are, also with the value of a default.
+  options.block_size = 4096;
+  options.target_file_size = 2 << 20;
+  EXPECT_EQ(BlockSize(options), 4096u);
+  EXPECT_EQ(TargetFileSize(options), 2u << 20);
+  options.object_store = nullptr;
+  options.block_size = 16 << 10;
+  options.target_file_size = 64 << 20;
+  EXPECT_EQ(BlockSize(options), 16u << 10);
+  EXPECT_EQ(TargetFileSize(options), 64u << 20);
+}
+
+// 5 MiB of tables, compacted: one table by default, three of 2 MiB if the
+// options say so. The size of the blocks shows in the number of requests.
+TEST_F(EngineObjectTest, CompactionMakesLargeTablesByDefault) {
+  options_ = Options();
+  options_.env = env_.get();
+  options_.object_store = &faults_;
+  options_.object_prefix = kPrefix;
+  test::TurnOffAutomaticCompaction(&options_);
+  Open();
+  Fill(4000, 1000);
+  ASSERT_OK(db_->FlushMemTable());
+  Fill(4000, 1000, 2);
+  ASSERT_OK(db_->CompactAll());
+  EXPECT_EQ(LiveTables(db_.get()), 1u);
+  EXPECT_EQ(ScanAll(db_.get()), model_);
+
+  options_.target_file_size = 2 << 20;
+  Reopen();
+  ASSERT_OK(db_->Put(test::NumberKey(0), "first"));
+  ASSERT_OK(db_->Put(test::NumberKey(8000), "last"));
+  model_[test::NumberKey(0)] = "first";
+  model_[test::NumberKey(8000)] = "last";
+  ASSERT_OK(db_->CompactAll());
+  EXPECT_GE(LiveTables(db_.get()), 3u);
+  EXPECT_EQ(ScanAll(db_.get()), model_);
 }
 
 TEST_F(EngineObjectTest, DatabaseKeepsItsTablesWhereItWasCreated) {

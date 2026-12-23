@@ -316,7 +316,8 @@ public:
 
 struct Options {
     size_t write_buffer_size = 4 * 1024 * 1024;     // 4 MB MemTable
-    size_t block_size = 4 * 1024;                   // 4 KB: the target size of a data block
+    std::optional<size_t> block_size;               // the target size of a data block; not set:
+                                                    // 4 KB, in an object store 16 KB (9.2, item 40)
     size_t block_cache_capacity = 32 * 1024 * 1024; // 32 MB LRU cache
     int bloom_bits_per_key = 10;                    // ~1% false positives; 0: no filter
     bool sync_wal = false;                          // fsync on every Put
@@ -1280,6 +1281,21 @@ Each decision is checked by the test named with it.
     `…TablesAreOpenedInParallel`, `…ErrorOfAParallelOpenIsTheFirstTables`,
     `…DamagedOrResizedTableIsCorruptionAtOpen`,
     `ReplicaTest.ReadsEachNewTableOnce`).
+40. **Larger tables and blocks by default in an object store (extension;
+    [OBJECT_STORE.md](OBJECT_STORE.md), 5.3).** `Options::target_file_size`
+    and `Options::block_size` are `std::optional`: not set, they mean 2 MiB
+    and 4 KiB for tables in a directory, as before, and 64 MiB and 16 KiB in
+    an object store, where every table is an object and every read a
+    request. An optional tells "not set" from "set to the default", which
+    comparing with the default value could not, and keeps 0 an error. The
+    bounds are checked by `Open` as before; `BlockSize` and `TargetFileSize`
+    (`src/sstable/table_options.h`) are the only places that know the
+    defaults. A database made with the old defaults opens as it is: a table
+    keeps its blocks, and new tables get the new sizes. A diskless database
+    holds a table in memory until it is uploaded, so a compaction there now
+    needs 64 MiB; an application short of memory sets the option
+    (`EngineObjectTest.UnsetSizesDependOnWhereTheTablesAre`,
+    `…CompactionMakesLargeTablesByDefault`).
 
 ### 9.3. Binary formats
 

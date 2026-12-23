@@ -40,7 +40,8 @@ The public API is in [include/lsm/db.h](include/lsm/db.h):
 
 ```cpp
 std::unique_ptr<lsm::StorageEngine> db;
-lsm::Options options;  // 4 MB MemTable, 4 KB blocks, 32 MB cache, 10 bloom bits/key
+lsm::Options options;  // 4 MB MemTable, 4 KB blocks (16 KB in an object store),
+                       // 32 MB cache, 10 bloom bits/key
 lsm::Status s = lsm::StorageEngine::Open("/path/to/db", options, &db);
 s = db->Put("key", "value");
 std::string value;

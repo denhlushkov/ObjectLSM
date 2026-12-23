@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <string>
 
 #include "lsm/comparator.h"
@@ -27,6 +28,14 @@ inline constexpr size_t kMaxValueSize = (size_t{64} << 20) - kMaxKeySize;
 // one WAL record, which recovery reads into memory whole.
 inline constexpr size_t kMaxBatchSize = size_t{256} << 20;  // 256 MiB
 
+// What the options below that are not set mean: a table on a local disk is
+// read by blocks of the page size; in an object store every read is a request
+// and every table an object, so both are larger there.
+inline constexpr size_t kDefaultBlockSize = size_t{4} << 10;
+inline constexpr size_t kDefaultObjectBlockSize = size_t{16} << 10;
+inline constexpr size_t kDefaultTargetFileSize = size_t{2} << 20;
+inline constexpr size_t kDefaultObjectTargetFileSize = size_t{64} << 20;
+
 // Bounds of the options below.
 inline constexpr size_t kMinWriteBufferSize = 1024;
 inline constexpr size_t kMaxBlockSize = size_t{1} << 30;  // 1 GiB
@@ -40,11 +49,13 @@ struct Options {
   // MemTable size after which it becomes immutable and is flushed (4 MB).
   // [kMinWriteBufferSize, SIZE_MAX]
   size_t write_buffer_size = 4 * 1024 * 1024;
-  // Target size of an uncompressed SSTable data block (4 KB). A block is cut
-  // once its size reaches the target, so blocks can be somewhat larger; the
-  // offsets inside a block have 32 bits.
+  // Target size of an uncompressed SSTable data block. A block is cut once
+  // its size reaches the target, so blocks can be somewhat larger; the
+  // offsets inside a block have 32 bits. Not set: 4 KiB, and 16 KiB with an
+  // object store. It may differ from one Open to the next: every table is
+  // read with the blocks it was written with.
   // [1, kMaxBlockSize]
-  size_t block_size = 4 * 1024;
+  std::optional<size_t> block_size;
   // Capacity of the LRU block cache in bytes (32 MB). 0 disables the cache.
   // [0, SIZE_MAX]
   size_t block_cache_capacity = 32 * 1024 * 1024;
@@ -84,8 +95,11 @@ struct Options {
   // [level0_compaction_trigger + 1, INT_MAX]
   int level0_stop_writes_trigger = 12;
   // Size at which a compaction output file is closed and a new one started.
+  // Not set: 2 MiB, and 64 MiB with an object store. A diskless database
+  // holds each table in memory until it is uploaded, so a compaction needs
+  // this much memory there.
   // [1, SIZE_MAX]
-  size_t target_file_size = 2 * 1024 * 1024;
+  std::optional<size_t> target_file_size;
   // Number of block cache shards = 2^cache_shard_bits.
   // [0, kMaxCacheShardBits]
   int cache_shard_bits = 4;

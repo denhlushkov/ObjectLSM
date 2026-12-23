@@ -298,6 +298,18 @@ opening takes; the one that opens the database is one of them. If
 several tables fail, the error is that of the first in the order of the
 manifest, whatever the threads did.
 
+Two options have other defaults with an object store, if the application
+does not set them (`std::optional` in
+[include/lsm/options.h](../include/lsm/options.h)):
+
+| Option | In a directory | In an object store | Why |
+|---|---|---|---|
+| `target_file_size` | 2 MiB | 64 MiB | a database of 10 GiB is 160 objects instead of 5,120: fewer PUTs, listings, DELETEs and tables to open, and shorter manifests |
+| `block_size` | 4 KiB | 16 KiB | a request costs the same for both, and the index, which stays in memory, is four times smaller |
+
+A value that is set counts as it is, also if it is a default. Both may
+change from one `Open` to the next: they apply to new tables only.
+
 Opening the file of a table makes no request, so the cache of open files
 (`max_open_files`) costs nothing to refill. The readahead is
 [sstable/buffered_file.h](../src/sstable/buffered_file.h); with local files
@@ -323,7 +335,8 @@ and the index block are read together for local tables as well.
 - [tests/table_test.cc](../tests/table_test.cc), `TableTailTest`: tables
   opened by their end, with every length of the first read.
 - [tests/engine_object_test.cc](../tests/engine_object_test.cc): nothing
-  but tables in the store; two databases on one prefix; a prefix with
+  but tables in the store; the sizes of tables and blocks that are not
+  set; two databases on one prefix; a prefix with
   tables of nobody; moving the objects; missing objects; compaction deletes
   its inputs; orphans removed at `Open`; the exact requests of `Open`, of
   lookups, scans and compactions, of new tables and of a large index;
@@ -493,7 +506,8 @@ again, also by a later writer (8.1).
 ### 6.6. Limits of this phase
 
 - A table is written in memory before its upload: a flush needs up to
-  `write_buffer_size` of memory, a compaction up to `target_file_size`.
+  `write_buffer_size` of memory, a compaction up to `target_file_size`
+  (64 MiB unless set).
 - A manifest is written under the engine's mutex, so writes wait for that
   request during a flush or a compaction.
 - `Open` writes its claim even if it then fails, e.g. with `Corruption`.
