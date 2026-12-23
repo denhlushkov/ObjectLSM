@@ -82,8 +82,7 @@ class CheckpointTest : public ::testing::Test {
     if (!db) {
       return 0;
     }
-    const EngineStats stats = db->GetStats();
-    return stats.level0_files + stats.level1_files;
+    return test::LiveTables(db->GetStats());
   }
 
   // n writes, a fifth of them deletes, recorded in model_.
@@ -125,10 +124,7 @@ class CheckpointTest : public ::testing::Test {
     return std::string(kPrefix) + "checkpoint/" + name;
   }
 
-  size_t LiveTables() const {
-    const EngineStats stats = writer_->GetStats();
-    return stats.level0_files + stats.level1_files;
-  }
+  size_t LiveTables() const { return test::LiveTables(writer_->GetStats()); }
   size_t TableObjects() const {
     std::vector<ObjectInfo> list;
     EXPECT_OK(store_->List(std::string(kPrefix) + "sst/", "", &list));

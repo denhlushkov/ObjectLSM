@@ -8,6 +8,7 @@
 #include "sstable/block.h"
 #include "sstable/buffered_file.h"
 #include "sstable/format.h"
+#include "sstable/prefetching_file.h"
 #include "util/coding.h"
 
 namespace lsm {
@@ -271,9 +272,9 @@ TableReadStats Table::GetStats() const {
 // sticky, see lsm/iterator.h).
 class TableIterator final : public Iterator {
  public:
-  explicit TableIterator(std::shared_ptr<const Table> table)
+  TableIterator(std::shared_ptr<const Table> table, size_t prefetch_window)
       : table_(std::move(table)),
-        file_(table_->file_.get(), table_->options_.readahead_size),
+        file_(OpenFile(*table_, prefetch_window)),
         index_iter_(NewBlockIterator(table_->index_.index_block,
                                      table_->options_.comparator)) {}
 
@@ -322,6 +323,16 @@ class TableIterator final : public Iterator {
   Status status() const override { return status_; }
 
  private:
+  static std::unique_ptr<const RandomAccessFile> OpenFile(
+      const Table& table, size_t prefetch_window) {
+    if (prefetch_window > 0) {
+      return std::make_unique<PrefetchingFile>(
+          table.file_.get(), table.file_size_, prefetch_window);
+    }
+    return std::make_unique<BufferedFile>(table.file_.get(),
+                                          table.options_.readahead_size);
+  }
+
   void Fail(const Status& s) {
     status_ = s;
     data_iter_.reset();
@@ -336,7 +347,7 @@ class TableIterator final : public Iterator {
     if (data_iter_ && handle == data_block_handle_) {
       return;  // already positioned in this block
     }
-    data_iter_ = table_->NewDataBlockIterator(&file_, handle);
+    data_iter_ = table_->NewDataBlockIterator(file_.get(), handle);
     data_block_handle_.assign(handle.data(), handle.size());
   }
 
@@ -362,15 +373,16 @@ class TableIterator final : public Iterator {
   }
 
   std::shared_ptr<const Table> table_;
-  BufferedFile file_;  // reads the data blocks, with readahead
+  // Reads the data blocks, with readahead.
+  const std::unique_ptr<const RandomAccessFile> file_;
   std::unique_ptr<Iterator> index_iter_;
   std::unique_ptr<Iterator> data_iter_;
   std::string data_block_handle_;
   Status status_;
 };
 
-std::unique_ptr<Iterator> Table::NewIterator() const {
-  return std::make_unique<TableIterator>(shared_from_this());
+std::unique_ptr<Iterator> Table::NewIterator(size_t prefetch_window) const {
+  return std::make_unique<TableIterator>(shared_from_this(), prefetch_window);
 }
 
 }  // namespace lsm

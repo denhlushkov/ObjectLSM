@@ -86,6 +86,11 @@ class FaultInjectionObjectStore final : public ObjectStore {
     std::lock_guard<std::mutex> l(mu_);
     hook_ = std::move(shared);
   }
+  // Called with the prefix after a listing that worked, before its caller gets
+  // it, e.g. to change the store meanwhile. Set before use.
+  void SetAfterList(std::function<void(const std::string&)> hook) {
+    after_list_ = std::move(hook);
+  }
   void ClearFaults() {
     FailNthCall(0);
     std::lock_guard<std::mutex> l(mu_);
@@ -153,7 +158,11 @@ class FaultInjectionObjectStore final : public ObjectStore {
       result->clear();
       return Status::IOError(prefix + ": injected list fault");
     }
-    return target_->List(prefix, start_after, result);
+    Status s = target_->List(prefix, start_after, result);
+    if (s.ok() && after_list_) {
+      after_list_(prefix);
+    }
+    return s;
   }
 
   Status Delete(const std::string& key) override {
@@ -277,6 +286,7 @@ class FaultInjectionObjectStore final : public ObjectStore {
 
   ObjectStore* const target_;
   std::shared_ptr<const Hook> hook_;  // guarded by mu_
+  std::function<void(const std::string&)> after_list_;
 
   mutable std::mutex mu_;
   uint64_t calls_ = 0;

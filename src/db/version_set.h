@@ -5,7 +5,7 @@
 //    obsolete (compacted away) its file is deleted when the last reference
 //    is dropped (design doc, section 5.2).
 //  * A Version is an immutable snapshot of the live files: Level 0 newest
-//    first (files may overlap), Level 1 sorted by key (no overlaps).
+//    first (files may overlap), the levels below sorted by key (no overlaps).
 //  * VersionSet owns the current Version, the list of live logs, the counters
 //    that must survive a restart (next file number, last sequence, log
 //    number) and the manifest. Every change goes through LogAndApply, which
@@ -20,6 +20,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cache/file_cache.h"
@@ -118,7 +119,8 @@ size_t TableTailSize(const TableOptions& options, const FileMetaData& meta);
 
 struct Version {
   // files[0]: Level 0, newest (largest file number) first.
-  // files[1]: Level 1, sorted by smallest key, key ranges disjoint.
+  // The levels below: sorted by smallest key, key ranges disjoint. Of a user
+  // key, a level has older versions only than the levels above it.
   std::vector<std::shared_ptr<TableFile>> files[kNumLevels];
 
   size_t NumFiles(int level) const { return files[level].size(); }
@@ -128,8 +130,8 @@ struct Version {
   Status Get(const LookupKey& key, const Comparator* user_comparator,
              std::string* value, LookupResult* result) const;
 
-  // OK if Level 1 is sorted and disjoint and each file's key range is
-  // ordered; Corruption naming the problem otherwise (a global invariant
+  // OK if the levels below 0 are sorted and disjoint and each file's key
+  // range is ordered; Corruption naming the problem otherwise (a global invariant
   // checked by tests after every change).
   Status CheckInvariants(const Comparator* user_comparator) const;
 };
@@ -241,10 +243,11 @@ class VersionSet {
     garbage_ = std::move(garbage);
   }
   void AddGarbage(const GarbageEntry& entry) { garbage_.push_back(entry); }
-  // Call once CheckNoNewerManifest found no manifest after the last one
-  // that this writer wrote: every manifest that it wrote is part of the
-  // database's history.
-  void ConfirmGarbage();
+  // Call once CheckNoNewerManifest found no manifest after number `manifest`
+  // of this writer: it and those before it are part of the database's
+  // history. The garbage of a later one, which another thread wrote during
+  // that check, stays unconfirmed.
+  void ConfirmGarbage(uint64_t manifest);
   // The garbage entries of these tables start their delay again at now_ms,
   // confirmed or not: a checkpoint kept them, and a replica may read them
   // until the delay passes.
@@ -347,7 +350,8 @@ class VersionSet {
   SequenceNumber wal_start_sequence_ = 0;
   uint64_t object_manifest_ = 0;
   std::vector<GarbageEntry> garbage_;
-  std::vector<GarbageEntry> unconfirmed_garbage_;
+  // By the number of the manifest that made it garbage, ascending.
+  std::vector<std::pair<uint64_t, GarbageEntry>> unconfirmed_garbage_;
   std::map<uint32_t, Origin> origins_;
   std::map<FileNumber, ExternalTable> external_;
 

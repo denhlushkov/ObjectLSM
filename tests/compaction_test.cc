@@ -1,6 +1,7 @@
 // K-way merge, the compaction filter (newest version only, tombstones
-// dropped at the last level), picking the inputs, and running a compaction
-// with every file-system call failing in turn.
+// dropped where nothing older is below), picking the inputs, also next to
+// other compactions, and running a compaction with every file-system call
+// failing in turn.
 #include "compaction/compaction.h"
 
 #include <gtest/gtest.h>
@@ -174,13 +175,36 @@ TEST_F(CompactionIteratorTest, KeepsOnlyTheNewestVersionOfEachKey) {
   EXPECT_EQ(stats_.entries_dropped, 3u);
 }
 
-// At the last level a newest tombstone hides nothing any more: it goes too,
+// Where nothing older is below, a newest tombstone hides nothing any more: it goes too,
 // with every older version of its key.
 TEST_F(CompactionIteratorTest, NewestTombstoneDropsTheWholeKey) {
   EXPECT_EQ(Kept({DeleteEntry("a", 7), PutEntry("a", 5, "a5"),
                   PutEntry("b", 2, "b2"), DeleteEntry("c", 3)}),
             (std::vector<std::string>{"b@2=b2"}));
   EXPECT_EQ(stats_.entries_dropped, 3u);
+}
+
+// A tombstone whose key may have an older version below stays, and only it.
+TEST_F(CompactionIteratorTest, TombstoneOverAnOlderVersionBelowIsKept) {
+  std::vector<std::string> asked;
+  auto it = NewCompactionIterator(
+      std::make_unique<VectorIterator>(
+          test::InternalEntries(icmp_,
+                                {DeleteEntry("a", 7), PutEntry("a", 5, "a5"),
+                                 DeleteEntry("b", 6), PutEntry("c", 3, "c3")}),
+          Status::OK(), &icmp_),
+      BytewiseComparator(), &stats_, [&](std::string_view key) {
+        asked.emplace_back(key);
+        return key == "a";
+      });
+  std::vector<std::string> kept;
+  for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    kept.emplace_back(ExtractUserKey(it->key()));
+  }
+  ASSERT_OK(it->status());
+  EXPECT_EQ(kept, (std::vector<std::string>{"a", "c"}));
+  EXPECT_EQ(asked, (std::vector<std::string>{"a", "b"}));
+  EXPECT_EQ(stats_.entries_dropped, 2u);  // a@5, b@6
 }
 
 // An older tombstone under a newer value is dropped; the value is kept.
@@ -250,10 +274,12 @@ class CompactionTest : public ::testing::Test {
     return f;
   }
 
+  // version: what the inputs were picked from; only the levels below the
+  // output matter.
   Status Run(Env* env, const CompactionInputs& inputs, size_t target,
-             CompactionResult* result) {
+             CompactionResult* result, const Version& version = {}) {
     return RunCompaction(
-        *env, kDb, *topts_, BytewiseComparator(), inputs, target,
+        *env, kDb, *topts_, BytewiseComparator(), version, inputs, target,
         [this] { return FileNumber(next_number_++); }, result);
   }
 
@@ -294,66 +320,6 @@ class CompactionTest : public ::testing::Test {
   uint64_t next_number_ = 100;
 };
 
-TEST_F(CompactionTest, PickWaitsForTheTriggerUnlessForced) {
-  Version v;
-  v.files[0] = {Table(3, {PutEntry("b", 3, "v")}),
-                Table(2, {PutEntry("a", 2, "v")})};
-  EXPECT_FALSE(PickCompaction(v, BytewiseComparator(), 3, false).has_value());
-  const auto at_trigger = PickCompaction(v, BytewiseComparator(), 2, false);
-  ASSERT_TRUE(at_trigger.has_value());
-  EXPECT_EQ(at_trigger->level0.size(), 2u);
-  EXPECT_EQ(at_trigger->level0[0]->meta().number,
-            FileNumber(3));  // newest first
-  EXPECT_TRUE(PickCompaction(v, BytewiseComparator(), 3, true).has_value());
-
-  Version empty;
-  EXPECT_FALSE(
-      PickCompaction(empty, BytewiseComparator(), 2, true).has_value());
-}
-
-// Every Level-1 file that overlaps the Level-0 key range is an input, so no
-// older version of a merged key stays outside the compaction.
-TEST_F(CompactionTest, PickTakesExactlyTheOverlappingLevel1Files) {
-  // Level 0 covers [d, k]: table 2 ends at d, 3 is inside, 4 starts at k.
-  Version v;
-  v.files[0] = {Table(10, {PutEntry("d", 10, "v"), PutEntry("f", 10, "v")}),
-                Table(9, {PutEntry("e", 9, "v"), PutEntry("k", 9, "v")})};
-  v.files[1] = {Table(1, {PutEntry("a", 1, "v"), PutEntry("c", 1, "v")}),
-                Table(2, {PutEntry("c1", 1, "v"), PutEntry("d", 1, "v")}),
-                Table(3, {PutEntry("g", 1, "v"), PutEntry("h", 1, "v")}),
-                Table(4, {PutEntry("k", 1, "v"), PutEntry("m", 1, "v")}),
-                Table(5, {PutEntry("n", 1, "v"), PutEntry("z", 1, "v")})};
-  const auto inputs = PickCompaction(v, BytewiseComparator(), 2, false);
-  ASSERT_TRUE(inputs.has_value());
-  std::vector<uint64_t> numbers;
-  for (const auto& f : inputs->level1) {
-    numbers.push_back(f->meta().number.value);
-  }
-  EXPECT_EQ(numbers, (std::vector<uint64_t>{2, 3, 4}));
-}
-
-// The key range is the one of all Level-0 files, whichever of them has the
-// smallest or the largest key.
-TEST_F(CompactionTest, PickUsesTheRangeOfEveryLevel0File) {
-  const auto narrow_1 = Table(10, {PutEntry("m", 10, "v")});
-  const auto narrow_2 = Table(9, {PutEntry("n", 9, "v")});
-  const auto wide = Table(8, {PutEntry("c", 8, "v"), PutEntry("x", 8, "v")});
-  const auto low = Table(1, {PutEntry("a", 1, "v"), PutEntry("c", 1, "v")});
-  const auto high = Table(2, {PutEntry("x", 1, "v"), PutEntry("z", 1, "v")});
-  const std::vector<std::shared_ptr<TableFile>> orders[] = {
-      {wide, narrow_1, narrow_2},
-      {narrow_1, wide, narrow_2},
-      {narrow_1, narrow_2, wide}};
-  for (size_t i = 0; i < std::size(orders); ++i) {
-    Version v;
-    v.files[0] = orders[i];
-    v.files[1] = {low, high};
-    const auto inputs = PickCompaction(v, BytewiseComparator(), 3, false);
-    ASSERT_TRUE(inputs.has_value());
-    EXPECT_EQ(inputs->level1, v.files[1]) << "the wide file is number " << i;
-  }
-}
-
 std::vector<uint64_t> Numbers(
     const std::vector<std::shared_ptr<TableFile>>& v) {
   std::vector<uint64_t> numbers;
@@ -362,60 +328,446 @@ std::vector<uint64_t> Numbers(
   }
   return numbers;
 }
+using List = std::vector<uint64_t>;
+
+class PickTest : public CompactionTest {
+ protected:
+  // A table with the keys `first` and `last`, and about `kib` KiB large.
+  std::shared_ptr<TableFile> Span(uint64_t number, const std::string& first,
+                                  const std::string& last, size_t kib = 1) {
+    std::vector<test::InternalEntry> in = {
+        PutEntry(first, number, std::string(kib * 1024, 'v'))};
+    if (last != first) {
+      in.push_back(PutEntry(last, number, "v"));
+    }
+    return Table(number, in);
+  }
+  std::optional<CompactionInputs> Pick(bool move_level0 = false) {
+    return PickCompaction(v_, BytewiseComparator(), limits_, running_,
+                          move_level0);
+  }
+
+  Version v_;
+  // Level 1 may have 10 KiB, Level 2 100 KiB.
+  LevelLimits limits_{2, 10 * 1024, 10};
+  RunningCompactions running_{BytewiseComparator()};
+};
+
+TEST_F(PickTest, LimitsGrowByTheMultiplierAndTheLastLevelHasNone) {
+  EXPECT_EQ(limits_.MaxBytes(1), 10u * 1024);
+  EXPECT_EQ(limits_.MaxBytes(2), 100u * 1024);
+  EXPECT_EQ(limits_.MaxBytes(5), 100'000u * 1024);
+  EXPECT_EQ(limits_.MaxBytes(kNumLevels - 1), UINT64_MAX);
+  const LevelLimits huge{2, UINT64_MAX / 2, 1000};
+  EXPECT_EQ(huge.MaxBytes(2), UINT64_MAX);  // no overflow
+
+  Options options;
+  options.level0_compaction_trigger = 3;
+  options.write_buffer_size = 1 << 20;
+  options.target_file_size = 1 << 20;
+  options.level_size_multiplier = 7;
+  LevelLimits limits = LevelLimits::Of(options);
+  EXPECT_EQ(limits.level0_trigger, 3);
+  EXPECT_EQ(limits.level1_size, uint64_t{3} << 20);
+  EXPECT_EQ(limits.size_multiplier, 7u);
+  options.target_file_size = 4 << 20;  // at least one whole table
+  EXPECT_EQ(LevelLimits::Of(options).level1_size, uint64_t{4} << 20);
+  options.level1_size = 5;
+  EXPECT_EQ(LevelLimits::Of(options).level1_size, 5u);
+}
+
+TEST_F(PickTest, Level0WaitsForTheTrigger) {
+  v_.files[0] = {Span(3, "b", "b")};
+  EXPECT_FALSE(Pick().has_value());
+  v_.files[0].push_back(Span(2, "a", "a"));
+  const auto inputs = Pick();
+  ASSERT_TRUE(inputs.has_value());
+  EXPECT_EQ(inputs->level, 0);
+  EXPECT_EQ(Numbers(inputs->upper), (List{3, 2}));  // newest first
+  EXPECT_TRUE(inputs->lower.empty());
+  EXPECT_TRUE(inputs->moved.empty());  // not in a directory
+  EXPECT_EQ(Numbers(Pick(/*move_level0=*/true)->moved), (List{3, 2}));
+}
+
+TEST_F(PickTest, WholeLevelIgnoresTheLimits) {
+  EXPECT_FALSE(PickWholeLevel(v_, BytewiseComparator(), 0, false).has_value());
+  v_.files[0] = {Span(3, "b", "b")};
+  EXPECT_EQ(Numbers(PickWholeLevel(v_, BytewiseComparator(), 0, false)->upper),
+            (List{3}));
+  v_.files[2] = {Span(4, "a", "c"), Span(5, "e", "f")};
+  v_.files[3] = {Span(6, "b", "b")};
+  const auto inputs = PickWholeLevel(v_, BytewiseComparator(), 2, true);
+  EXPECT_EQ(inputs->level, 2);
+  EXPECT_EQ(Numbers(inputs->upper), (List{4}));
+  EXPECT_EQ(Numbers(inputs->lower), (List{6}));
+  EXPECT_EQ(Numbers(inputs->moved), (List{5}));
+}
+
+// Every Level-1 file that overlaps the Level-0 key range is an input, so no
+// older version of a merged key stays outside the compaction.
+TEST_F(PickTest, TakesExactlyTheOverlappingFilesOfTheNextLevel) {
+  // Level 0 covers [d, k]: table 2 ends at d, 3 is inside, 4 starts at k.
+  v_.files[0] = {Span(10, "d", "f"), Span(9, "e", "k")};
+  v_.files[1] = {Span(1, "a", "c"), Span(2, "c1", "d"), Span(3, "g", "h"),
+                 Span(4, "k", "m"), Span(5, "n", "z")};
+  const auto inputs = Pick();
+  ASSERT_TRUE(inputs.has_value());
+  EXPECT_EQ(Numbers(inputs->lower), (List{2, 3, 4}));
+}
+
+// The key range is the one of all Level-0 files, whichever of them has the
+// smallest or the largest key.
+TEST_F(PickTest, UsesTheRangeOfEveryLevel0File) {
+  const auto narrow_1 = Span(10, "m", "m");
+  const auto narrow_2 = Span(9, "n", "n");
+  const auto wide = Span(8, "c", "x");
+  const std::vector<std::shared_ptr<TableFile>> orders[] = {
+      {wide, narrow_1, narrow_2},
+      {narrow_1, wide, narrow_2},
+      {narrow_1, narrow_2, wide}};
+  v_.files[1] = {Span(1, "a", "c"), Span(2, "x", "z")};
+  for (size_t i = 0; i < std::size(orders); ++i) {
+    v_.files[0] = orders[i];
+    const auto inputs = Pick();
+    ASSERT_TRUE(inputs.has_value());
+    EXPECT_EQ(inputs->lower, v_.files[1]) << "the wide file is number " << i;
+  }
+}
+
+// Of a level over its limit, the table that rewrites the least of the next
+// level in proportion to its own size.
+TEST_F(PickTest, TakesTheTableWithTheSmallestOverlapRatio) {
+  v_.files[1] = {Span(1, "a", "c", 4), Span(2, "d", "f", 8),
+                 Span(3, "g", "i", 1)};
+  v_.files[2] = {Span(4, "b", "b", 8), Span(5, "e", "e", 10),
+                 Span(6, "h", "h", 3)};  // ratios 2, 1.25 and 3
+  const auto inputs = Pick();
+  ASSERT_TRUE(inputs.has_value());
+  EXPECT_EQ(inputs->level, 1);
+  EXPECT_EQ(Numbers(inputs->upper), (List{2}));
+  EXPECT_EQ(Numbers(inputs->lower), (List{5}));
+  EXPECT_TRUE(inputs->moved.empty());
+
+  limits_.level1_size = 20 * 1024;  // the same tables within the limit
+  EXPECT_FALSE(Pick().has_value());
+}
+
+// Tables that overlap nothing move: as many as bring the level to its limit.
+TEST_F(PickTest, MovesOnlyAsManyTablesAsItTakes) {
+  v_.files[1] = {Span(1, "a", "b", 6), Span(2, "c", "d", 6),
+                 Span(3, "e", "f", 6), Span(4, "g", "h", 6)};
+  v_.files[2] = {Span(5, "a", "a", 1)};
+  const auto inputs = Pick();
+  ASSERT_TRUE(inputs.has_value());
+  EXPECT_TRUE(inputs->upper.empty());
+  EXPECT_TRUE(inputs->lower.empty());
+  EXPECT_EQ(Numbers(inputs->moved), (List{2, 3, 4}));  // 24 - 18 <= 10
+  v_.files[1].pop_back();
+  v_.files[1].pop_back();
+  EXPECT_EQ(Numbers(Pick()->moved), (List{2}));  // 12 - 6
+}
+
+// A level of exactly its limit is not over it: nothing is compacted, and no
+// more tables move than it takes to get there.
+TEST_F(PickTest, ALevelMayBeExactlyAtItsLimit) {
+  v_.files[1] = {Span(1, "a", "b", 6), Span(2, "c", "d", 6)};
+  const uint64_t size = v_.files[1][0]->meta().file_size;
+  ASSERT_EQ(v_.files[1][1]->meta().file_size, size);
+  limits_.level1_size = 2 * size;
+  EXPECT_FALSE(Pick().has_value());
+  limits_.level1_size = size;
+  EXPECT_EQ(Numbers(Pick()->moved), (List{1}));
+}
+
+TEST_F(PickTest, TheLevelWithTheHighestScoreGoesFirst) {
+  v_.files[0] = {Span(9, "a", "z"), Span(8, "a", "z")};  // score 1
+  v_.files[1] = {Span(1, "a", "c", 15)};                 // 1.5
+  v_.files[2] = {Span(2, "a", "c", 120)};                // 1.2
+  v_.files[3] = {Span(3, "a", "c", 1)};
+  EXPECT_EQ(Pick()->level, 1);
+  v_.files[1] = {Span(4, "a", "c", 9)};
+  EXPECT_EQ(Pick()->level, 2);
+  v_.files[2].clear();
+  EXPECT_EQ(Pick()->level, 0);
+  v_.files[0].clear();
+  EXPECT_FALSE(Pick().has_value());
+}
+
+// The last level is never compacted, however large it is.
+TEST_F(PickTest, TheLastLevelStays) {
+  limits_ = {2, 1, 2};
+  v_.files[kNumLevels - 1] = {Span(1, "a", "c", 100)};
+  EXPECT_FALSE(Pick().has_value());
+  v_.files[kNumLevels - 2] = {Span(2, "a", "c", 100)};
+  EXPECT_EQ(Pick()->level, kNumLevels - 2);
+}
+
+// ------------------------------------------------ next to other compactions
+
+TEST_F(PickTest, TablesOfARunningCompactionAreNotTakenNorCounted) {
+  v_.files[1] = {Span(1, "a", "c", 9), Span(2, "d", "f", 8)};
+  v_.files[2] = {Span(3, "b", "b"), Span(4, "e", "e")};
+  const auto first = Pick();
+  ASSERT_TRUE(first.has_value());
+  EXPECT_EQ(Numbers(first->upper), (List{1}));
+  const uint64_t id = running_.Add(*first);
+  EXPECT_TRUE(running_.Uses(*v_.files[1][0]));
+  EXPECT_TRUE(running_.Uses(*v_.files[2][0]));
+  EXPECT_FALSE(running_.Uses(*v_.files[1][1]));
+  EXPECT_FALSE(Pick().has_value());  // 8 KiB are left: within the limit
+
+  limits_.level1_size = 4 * 1024;
+  const auto second = Pick();
+  ASSERT_TRUE(second.has_value());
+  EXPECT_EQ(Numbers(second->upper), (List{2}));
+  EXPECT_EQ(Numbers(second->lower), (List{4}));
+  running_.Remove(id);
+  EXPECT_FALSE(running_.Uses(*v_.files[1][0]));
+  EXPECT_TRUE(running_.empty());
+}
+
+// Two compactions that write to one level need disjoint ranges, also where
+// they share no table: the outputs of one may span the gap that the other
+// writes into.
+TEST_F(PickTest, OverlappingOutputRangesDoNotRunTogether) {
+  CompactionInputs wide;
+  wide.level = 1;
+  wide.upper = {Span(1, "d", "e")};
+  wide.lower = {Span(2, "a", "d"), Span(3, "e", "m")};
+  const uint64_t id = running_.Add(wide);
+  CompactionInputs inside;
+  inside.level = 1;
+  inside.upper = {Span(4, "f", "g")};
+  EXPECT_FALSE(running_.Allows(inside));
+  inside.level = 2;  // writes to another level
+  EXPECT_TRUE(running_.Allows(inside));
+  CompactionInputs touching;
+  touching.level = 1;
+  touching.moved = {Span(5, "m", "n")};
+  EXPECT_FALSE(running_.Allows(touching));
+  touching.moved = {Span(6, "m1", "n")};
+  EXPECT_TRUE(running_.Allows(touching));
+  touching.moved = {Span(7, "0", "a")};
+  EXPECT_FALSE(running_.Allows(touching));
+  running_.Remove(id);
+  EXPECT_TRUE(running_.Allows(inside));
+}
+
+// A move into a range that a running compaction writes has to wait too.
+TEST_F(PickTest, NoMoveIntoTheRangeOfARunningCompaction) {
+  CompactionInputs run;
+  run.level = 1;
+  run.upper = {Span(1, "c", "p", 1)};
+  run.lower = {Span(2, "d", "d", 1)};
+  v_.files[2] = run.lower;
+  v_.files[1] = {run.upper[0], Span(3, "q", "r", 12)};
+  running_.Add(run);
+  EXPECT_EQ(Numbers(Pick()->moved), (List{3}));
+  v_.files[1][1] = Span(4, "o", "r", 12);
+  EXPECT_FALSE(Pick().has_value());
+}
+
+TEST_F(PickTest, OneCompactionOfLevel0AtATime) {
+  v_.files[0] = {Span(9, "a", "b"), Span(8, "a", "b")};
+  const auto first = Pick();
+  running_.Add(*first);
+  EXPECT_TRUE(running_.RunsFrom(0));
+  EXPECT_FALSE(running_.RunsFrom(1));
+  v_.files[0].insert(v_.files[0].begin(),
+                     {Span(11, "x", "y"), Span(10, "x", "y")});
+  EXPECT_FALSE(Pick().has_value());
+}
+
+// Level 0 has to wait for a compaction of Level 1: no other one of Level 1
+// starts, or they could keep Level 0 waiting for good. A deeper one may.
+TEST_F(PickTest, Level0ThatWaitsHoldsLevel1Back) {
+  v_.files[1] = {Span(1, "a", "c", 12), Span(2, "x", "z", 12)};
+  v_.files[2] = {Span(3, "b", "b"), Span(4, "y", "y")};
+  running_.Add(*Pick());
+  const auto next = Pick();
+  ASSERT_TRUE(next.has_value());  // another one of Level 1, by itself
+  EXPECT_EQ(next->level, 1);
+  v_.files[0] = {Span(9, "a", "b"), Span(8, "a", "b")};
+  EXPECT_FALSE(Pick().has_value());
+  v_.files[2].push_back(Span(5, "zz", "zzz", 120));
+  v_.files[3] = {Span(6, "zz", "zz")};
+  ASSERT_TRUE(Pick().has_value());
+  EXPECT_EQ(Pick()->level, 2);
+  // Also when the score of Level 0 is the highest.
+  v_.files[0].push_back(Span(7, "a", "b"));
+  v_.files[0].push_back(Span(10, "a", "b"));
+  ASSERT_TRUE(Pick().has_value());
+  EXPECT_EQ(Pick()->level, 2);
+}
+
+// The level with the highest score has nothing that may run now: the next
+// one goes.
+TEST_F(PickTest, ALevelThatCannotRunDoesNotKeepOthersBack) {
+  CompactionInputs run;
+  run.level = 1;
+  run.upper = {Span(1, "a", "z")};
+  running_.Add(run);
+  v_.files[1] = {run.upper[0], Span(2, "c", "d", 50)};
+  v_.files[2] = {Span(3, "0", "1", 120)};
+  const auto inputs = Pick();
+  ASSERT_TRUE(inputs.has_value());
+  EXPECT_EQ(inputs->level, 2);
+}
+
+// ------------------------------------------------------------ trivial moves
 
 // Level-0 tables that overlap nothing move into Level 1 as they are.
-TEST_F(CompactionTest, TablesThatOverlapNothingMove) {
-  Version v;
-  v.files[0] = {Table(12, {PutEntry("x", 12, "v"), PutEntry("z", 12, "v")}),
-                Table(11, {PutEntry("c", 11, "v"), PutEntry("e", 11, "v")}),
-                Table(10, {PutEntry("a", 10, "v"), PutEntry("b", 10, "v")})};
-  v.files[1] = {Table(1, {PutEntry("f", 1, "v"), PutEntry("g", 1, "v")})};
-  auto inputs = PickCompaction(v, BytewiseComparator(), 1, true);
+TEST_F(PickTest, TablesThatOverlapNothingMove) {
+  v_.files[0] = {Span(12, "x", "z"), Span(11, "c", "e"), Span(10, "a", "b")};
+  v_.files[1] = {Span(1, "f", "g")};
+  const auto inputs = Pick(/*move_level0=*/true);
   ASSERT_TRUE(inputs.has_value());
-  const auto moved = TakeTrivialMoves(v, BytewiseComparator(), &*inputs);
-  EXPECT_EQ(Numbers(moved), (std::vector<uint64_t>{12, 11, 10}));
-  EXPECT_TRUE(inputs->level0.empty());
-  EXPECT_TRUE(inputs->level1.empty());
+  EXPECT_EQ(Numbers(inputs->moved), (List{12, 11, 10}));
+  EXPECT_TRUE(inputs->upper.empty());
+  EXPECT_TRUE(inputs->lower.empty());
 }
 
 // A table that overlaps another Level-0 table, or a Level-1 table, is
 // merged; so is one within the range of the merge, whose outputs may span
 // it. Level 1 stays disjoint.
-TEST_F(CompactionTest, TablesThatOverlapOrLieInTheMergeAreMerged) {
-  Version v;
-  v.files[0] = {
-      Table(15, {PutEntry("y", 15, "v"), PutEntry("z", 15, "v")}),  // 14
-      Table(14, {PutEntry("w", 14, "v"), PutEntry("y", 14, "v")}),  // 15
-      Table(13, {PutEntry("m", 13, "v"), PutEntry("n", 13, "v")}),  // inside
-      Table(12, {PutEntry("c", 12, "v"), PutEntry("d", 12, "v")}),  // 11
-      Table(11, {PutEntry("a", 11, "v"), PutEntry("c", 11, "v")}),  // 12
-      Table(10, {PutEntry("5", 10, "v"), PutEntry("7", 10, "v")}),  // Level 1
+TEST_F(PickTest, TablesThatOverlapOrLieInTheMergeAreMerged) {
+  v_.files[0] = {
+      Span(15, "y", "z"),  // 14
+      Span(14, "w", "y"),  // 15
+      Span(13, "m", "n"),  // inside
+      Span(12, "c", "d"),  // 11
+      Span(11, "a", "c"),  // 12
+      Span(10, "5", "7"),  // Level 1
   };
-  v.files[1] = {Table(1, {PutEntry("6", 1, "v"), PutEntry("8", 1, "v")})};
+  v_.files[1] = {Span(1, "6", "8")};
   // Nothing outside the merge of [a, z] and of [5, 8]: no move.
-  auto inputs = PickCompaction(v, BytewiseComparator(), 1, true);
+  auto inputs = Pick(/*move_level0=*/true);
   ASSERT_TRUE(inputs.has_value());
-  auto moved = TakeTrivialMoves(v, BytewiseComparator(), &*inputs);
-  EXPECT_TRUE(moved.empty());
-  EXPECT_EQ(Numbers(inputs->level0),
-            (std::vector<uint64_t>{15, 14, 13, 12, 11, 10}));
-  EXPECT_EQ(Numbers(inputs->level1), (std::vector<uint64_t>{1}));
+  EXPECT_TRUE(inputs->moved.empty());
+  EXPECT_EQ(Numbers(inputs->upper), (List{15, 14, 13, 12, 11, 10}));
+  EXPECT_EQ(Numbers(inputs->lower), (List{1}));
 
   // Without the tables of [w, z], table 13 lies outside [5, d]: it moves.
-  v.files[0].erase(v.files[0].begin(), v.files[0].begin() + 2);
-  inputs = PickCompaction(v, BytewiseComparator(), 1, true);
-  moved = TakeTrivialMoves(v, BytewiseComparator(), &*inputs);
-  EXPECT_EQ(Numbers(moved), (std::vector<uint64_t>{13}));
-  EXPECT_EQ(Numbers(inputs->level0), (std::vector<uint64_t>{12, 11, 10}));
-  EXPECT_EQ(Numbers(inputs->level1), (std::vector<uint64_t>{1}));
+  v_.files[0].erase(v_.files[0].begin(), v_.files[0].begin() + 2);
+  inputs = Pick(/*move_level0=*/true);
+  EXPECT_EQ(Numbers(inputs->moved), (List{13}));
+  EXPECT_EQ(Numbers(inputs->upper), (List{12, 11, 10}));
+  EXPECT_EQ(Numbers(inputs->lower), (List{1}));
+}
+
+// ---------------------------------------------------- what may be below
+
+TEST_F(PickTest, KeyMayBeBelowLooksAtEveryDeeperLevel) {
+  const auto below = [&](int level, const char* key) {
+    return KeyMayBeBelow(v_, BytewiseComparator(), level, key);
+  };
+  EXPECT_FALSE(below(1, "k"));
+  v_.files[0] = {Span(9, "a", "z")};
+  v_.files[1] = {Span(1, "a", "z")};
+  EXPECT_FALSE(below(1, "k"));  // the output level itself does not count
+  v_.files[3] = {Span(2, "b", "d"), Span(3, "k", "m")};
+  EXPECT_TRUE(below(1, "k"));
+  EXPECT_TRUE(below(2, "m"));
+  EXPECT_FALSE(below(3, "k"));
+  EXPECT_FALSE(below(1, "a"));
+  EXPECT_FALSE(below(1, "e"));  // between two tables
+  EXPECT_FALSE(below(1, "n"));
+  v_.files[kNumLevels - 1] = {Span(4, "n", "n")};
+  EXPECT_TRUE(below(1, "n"));
+}
+
+// A deleted key whose older version is two levels down stays deleted: the
+// compaction in between keeps the tombstone. Where nothing is below, it goes.
+TEST_F(PickTest, TombstoneStaysUntilNothingOlderIsBelow) {
+  CompactionInputs inputs;
+  inputs.upper = {Table(5, {DeleteEntry("a", 50), DeleteEntry("k", 51)})};
+  inputs.lower = {Table(4, {PutEntry("k", 40, "mid")})};
+  v_.files[3] = {Table(1, {PutEntry("k", 1, "old")})};
+  CompactionResult result;
+  ASSERT_OK(Run(env_.get(), inputs, 1 << 20, &result, v_));
+  ASSERT_EQ(result.outputs.size(), 1u);
+  EXPECT_EQ(result.outputs[0].num_entries, 1u);  // k@51; a had none below
+  EXPECT_EQ(result.outputs[0].smallest,
+            MakeInternalKey("k", 51, kTypeDeletion));
+
+  std::shared_ptr<TableFile> tombstone;
+  ASSERT_OK(TableFile::Open(env_.get(), kDb, *topts_, resources_,
+                            result.outputs[0], &tombstone));
+  inputs.level = 2;
+  inputs.upper = {tombstone};
+  inputs.lower = v_.files[3];
+  ASSERT_OK(Run(env_.get(), inputs, 1 << 20, &result, v_));
+  EXPECT_TRUE(result.outputs.empty());
+  EXPECT_EQ(result.stats.entries_dropped, 2u);
+}
+
+// Of a level below 0 the inputs are read as one sorted sequence.
+TEST_F(PickTest, MergesSeveralTablesOfALowerLevel) {
+  CompactionInputs inputs;
+  inputs.level = 1;
+  inputs.upper = {Table(5, {PutEntry("a", 50, "new"), PutEntry("c", 51, "c")}),
+                  Table(6, {PutEntry("d", 52, "d")})};
+  inputs.lower = {Table(4, {PutEntry("a", 1, "old"), PutEntry("b", 2, "b")})};
+  CompactionResult result;
+  ASSERT_OK(Run(env_.get(), inputs, 1 << 20, &result));
+  EXPECT_EQ(ReadOutputs(result),
+            (std::map<std::string, std::string>{
+                {"a", "new"}, {"b", "b"}, {"c", "c"}, {"d", "d"}}));
+}
+
+// Where a read is a request, a compaction reads each table in windows, not
+// block by block, from Level 0 and from the levels below.
+TEST_F(PickTest, ReadsTablesInWindowsInAnObjectStore) {
+  test::FaultInjectionEnv counting(env_.get());
+  const ReadResources resources(Options(), &counting);
+  const auto open = [&](uint64_t number, int first) {
+    std::vector<test::InternalEntry> in;
+    for (int i = 0; i < 100; ++i) {
+      in.push_back(
+          PutEntry(test::NumberKey(first + i), number, std::string(1000, 'v')));
+    }
+    const FileMetaData meta =
+        test::BuildInternalTable(env_.get(), kDb, *topts_, number, in);
+    std::shared_ptr<TableFile> f;
+    EXPECT_OK(TableFile::Open(&counting, kDb, *topts_, resources, meta, &f));
+    return f;
+  };
+  for (const size_t readahead : {size_t{0}, size_t{1} << 20}) {
+    topts_->readahead_size = readahead;
+    const uint64_t base = readahead == 0 ? 1 : 11;
+    for (const int level : {0, 1}) {
+      CompactionInputs inputs;
+      inputs.level = level;
+      const uint64_t n = base + 3 * static_cast<uint64_t>(level);
+      inputs.upper = {open(n, 0), open(n + 1, 200)};
+      inputs.lower = {open(n + 2, 100)};
+      counting.ResetCounters();
+      CompactionResult result;
+      ASSERT_OK(Run(env_.get(), inputs, 1 << 20, &result));
+      EXPECT_EQ(result.stats.entries_in, 300u);
+      if (readahead == 0) {
+        EXPECT_GT(counting.random_reads(), 50u);  // a block has five entries
+      } else {
+        EXPECT_EQ(counting.random_reads(), 3u);
+      }
+    }
+  }
+}
+
+// All sources together stay within the budget, two windows each.
+TEST_F(PickTest, WindowsShareTheBudget) {
+  EXPECT_EQ(CompactionWindow(2), kMaxCompactionWindow);
+  EXPECT_EQ(CompactionWindow(4), kMaxCompactionWindow);
+  EXPECT_EQ(CompactionWindow(16), kCompactionReadBudget / 32);
+  EXPECT_EQ(CompactionWindow(1000), kMinCompactionWindow);
 }
 
 TEST_F(CompactionTest, MergesLevelsKeepingTheNewestValues) {
   CompactionInputs inputs;
-  inputs.level0 = {
+  inputs.upper = {
       Table(5, {PutEntry("a", 50, "a-new"), DeleteEntry("b", 51)}),
       Table(4, {PutEntry("a", 40, "a-mid"), PutEntry("c", 41, "c-new")})};
-  inputs.level1 = {
+  inputs.lower = {
       Table(1, {PutEntry("a", 1, "a-old"), PutEntry("b", 2, "b-old"),
                 PutEntry("c", 3, "c-old"), PutEntry("d", 4, "d-old")})};
   CompactionResult result;
@@ -450,8 +802,8 @@ TEST_F(CompactionTest, SplitsOutputsAtTheTargetSize) {
     }
   }
   CompactionInputs inputs;
-  inputs.level0 = {Table(3, l0)};
-  inputs.level1 = {Table(2, l1)};
+  inputs.upper = {Table(3, l0)};
+  inputs.lower = {Table(2, l1)};
   CompactionResult result;
   ASSERT_OK(Run(env_.get(), inputs, 4096, &result));
   EXPECT_GT(result.outputs.size(), 3u);
@@ -465,8 +817,8 @@ TEST_F(CompactionTest, SplitsOutputsAtTheTargetSize) {
 // of 0 gives every entry a file of its own.
 TEST_F(CompactionTest, ZeroTargetSizeGivesOneEntryPerOutput) {
   CompactionInputs inputs;
-  inputs.level0 = {Table(3, {PutEntry("a", 3, "v"), PutEntry("b", 3, "v"),
-                             PutEntry("c", 3, "v")})};
+  inputs.upper = {Table(3, {PutEntry("a", 3, "v"), PutEntry("b", 3, "v"),
+                            PutEntry("c", 3, "v")})};
   CompactionResult result;
   ASSERT_OK(Run(env_.get(), inputs, 0, &result));
   ASSERT_EQ(result.outputs.size(), 3u);
@@ -477,8 +829,8 @@ TEST_F(CompactionTest, ZeroTargetSizeGivesOneEntryPerOutput) {
 
 TEST_F(CompactionTest, OnlyTombstonesWriteNoFile) {
   CompactionInputs inputs;
-  inputs.level0 = {Table(3, {DeleteEntry("a", 5), DeleteEntry("b", 6)})};
-  inputs.level1 = {Table(2, {PutEntry("a", 1, "v"), PutEntry("b", 1, "v")})};
+  inputs.upper = {Table(3, {DeleteEntry("a", 5), DeleteEntry("b", 6)})};
+  inputs.lower = {Table(2, {PutEntry("a", 1, "v"), PutEntry("b", 1, "v")})};
   const auto before = test::ListDir(env_.get(), kDb);
   CompactionResult result;
   ASSERT_OK(Run(env_.get(), inputs, 1 << 20, &result));
@@ -498,8 +850,8 @@ TEST_F(CompactionTest, EveryFailedCallLeavesNoOutput) {
     }
   }
   CompactionInputs inputs;
-  inputs.level0 = {Table(3, l0)};
-  inputs.level1 = {Table(2, l1)};
+  inputs.upper = {Table(3, l0)};
+  inputs.lower = {Table(2, l1)};
   const auto before = test::ListDir(env_.get(), kDb);
 
   test::FaultInjectionEnv faulty(env_.get());
@@ -541,8 +893,8 @@ TEST_F(CompactionTest, InputCorruptionFailsTheCompaction) {
       TableFile::Open(env_.get(), kDb, *topts_, resources_, meta, &damaged));
 
   CompactionInputs inputs;
-  inputs.level0 = {Table(3, {PutEntry("a", 2, std::string(100, 'v'))})};
-  inputs.level1 = {damaged};
+  inputs.upper = {Table(3, {PutEntry("a", 2, std::string(100, 'v'))})};
+  inputs.lower = {damaged};
   const auto before = test::ListDir(env_.get(), kDb);
 
   // The output that was begun is given up, not published and then deleted: a

@@ -71,8 +71,11 @@ class Table : public std::enable_shared_from_this<Table> {
   Table& operator=(const Table&) = delete;
   ~Table();
 
-  // Iterator over all entries, in key order.
-  std::unique_ptr<Iterator> NewIterator() const;
+  // Iterator over all entries, in key order. prefetch_window > 0: for a read
+  // of the whole table, it reads windows of this many bytes, and each while
+  // the one before it is used (sstable/prefetching_file.h), in place of the
+  // readahead of the options.
+  std::unique_ptr<Iterator> NewIterator(size_t prefetch_window = 0) const;
 
   // Finds the first entry with key >= `key` in the data block that may
   // contain `key` and passes it to handler. The handler is not called if

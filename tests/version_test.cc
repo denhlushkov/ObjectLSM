@@ -330,12 +330,14 @@ TEST(VersionEditTest, NewFileKeyWithAnUnknownTypeIsCorruption) {
 
 TEST(VersionEditTest, LevelOutOfRangeIsCorruption) {
   VersionEdit decoded;
-  EXPECT_CORRUPTION(decoded.DecodeFrom(std::string("\x05\x02\x01")));
+  EXPECT_CORRUPTION(decoded.DecodeFrom(std::string("\x05\x07\x01")));
   VersionEdit edit;
   edit.AddFile(1, Meta(4, "a", "b"));
   std::string encoded = Encode(edit);
-  encoded[1] = 2;  // the level byte of the new file
+  encoded[1] = kNumLevels;  // the level byte of the new file
   EXPECT_CORRUPTION(decoded.DecodeFrom(encoded));
+  encoded[1] = kNumLevels - 1;
+  EXPECT_OK(decoded.DecodeFrom(encoded));
 }
 
 TEST(VersionEditTest, NewFileWithKeyShorterThanTagIsCorruption) {

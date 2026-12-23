@@ -162,8 +162,11 @@ int Execute(lsm::StorageEngine* db, const std::vector<std::string>& args) {
   }
   if (cmd == "stats") {
     const lsm::EngineStats st = db->GetStats();
-    std::printf("level 0 files:        %zu\n", st.level0_files);
-    std::printf("level 1 files:        %zu\n", st.level1_files);
+    for (size_t level = 0; level < st.levels.size(); ++level) {
+      std::printf("level %zu files:        %zu (%llu bytes)\n", level,
+                  st.levels[level].files,
+                  static_cast<unsigned long long>(st.levels[level].bytes));
+    }
     std::printf("last sequence:        %llu\n",
                 static_cast<unsigned long long>(st.last_sequence));
     std::printf("flushes (this run):   %llu\n",

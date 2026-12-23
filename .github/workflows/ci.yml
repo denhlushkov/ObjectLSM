@@ -235,16 +235,16 @@ jobs:
             tests: "LRUCacheTest.*:TableBlockCacheTest.*:FileCacheTest.*"
           - module: sstable
             score: 85
-            tests: "Block*:CraftedBlockTest.*:TableTest.*:*CodecTest.*:Compress*:TableBlockCacheTest.*:*IteratorErrorTest.*:SearchKeyDeathTest.*"
+            tests: "Block*:BufferedFileTest.*:CraftedBlockTest.*:TableTest.*:PrefetchingFileTest.*:*CodecTest.*:Compress*:TableBlockCacheTest.*:*IteratorErrorTest.*:SearchKeyDeathTest.*"
           - module: compaction
             score: 85
-            tests: "CompactionIteratorTest.*:CompactionTest.*:MergingIteratorTest.*:*IteratorErrorTest.*:IteratorMalformedKeyTest.*"
+            tests: "CompactionIteratorTest.*:CompactionTest.*:PickTest.*:MergingIteratorTest.*:*IteratorErrorTest.*:IteratorMalformedKeyTest.*"
           - module: db
             score: 80
             # Without the exhaustive crash and fault loops, which take seconds
             # per run. A new suite of src/db has to be added here: its mutants
             # survive otherwise.
-            tests: "FileNameTest.*:BuilderTest.*:VerifyTableFileTest.*:WriteFileAtomicallyTest.*:Version*:LevelIteratorTest.*:*IteratorErrorTest.*:IteratorMalformedKeyTest.*:ChooseLogsTest.*:ReplayLogsTest.*:WriteBatchTest.*:ObjectLogTest.*:CreateObjectTest.*:ObjectKeyTest.*:ObjectPrefixTest.*:DatabaseIdTest.*:ClaimTest.*:TableStoreEnvTest.*:Engine*:Diskless*:*DisklessSyncTest.*:ObjectRequestTest.*:ReplicaTest.*:CheckpointTest.*:CloneTest.*-*EngineCrashTest.*:EngineFaultTest.*:EngineModelTest.*:EngineStdEnvTest.*:EngineConcurrencyTest.*:DisklessCrashTest.*"
+            tests: "FileNameTest.*:BuilderTest.*:VerifyTableFileTest.*:WriteFileAtomicallyTest.*:Version*:LevelIteratorTest.*:*IteratorErrorTest.*:IteratorMalformedKeyTest.*:ChooseLogsTest.*:ReplayLogsTest.*:WriteBatchTest.*:ObjectLogTest.*:CreateObjectTest.*:ObjectKeyTest.*:ObjectPrefixTest.*:DatabaseIdTest.*:ClaimTest.*:TableStoreEnvTest.*:Engine*:Diskless*:*DisklessSyncTest.*:ObjectRequestTest.*:ReplicaTest.*:CheckpointTest.*:CloneTest.*-*EngineCrashTest.*:EngineFaultTest.*:EngineModelTest.*:EngineStdEnvTest.*:EngineConcurrencyTest.*:DisklessCrashTest.*:EngineLevelsTest.WriteAmplification*"
     steps:
       - uses: actions/checkout@v4
       - name: Install Mull 0.34.2 and clang 15

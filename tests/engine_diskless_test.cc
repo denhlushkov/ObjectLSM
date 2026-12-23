@@ -89,8 +89,7 @@ std::set<uint64_t> TableObjects(ObjectStore* store) {
 }
 
 size_t LiveTables(StorageEngine* db) {
-  const EngineStats stats = db->GetStats();
-  return stats.level0_files + stats.level1_files;
+  return test::LiveTables(db->GetStats());
 }
 
 // The state that the newest manifest records.
@@ -510,6 +509,71 @@ TEST_F(DisklessTest, GarbageOfAManifestNotCheckedYetWaitsForACheck) {
   ASSERT_OK(db_->FlushMemTable());  // its check passes
   EXPECT_TRUE(
       Eventually([&] { return TableObjects(store_.get()).count(table) == 0; }));
+}
+
+// The listing of a compaction vouches for the manifests before it, not for one
+// that a flush writes while the compaction lists: the garbage of that one
+// waits for a check of its own.
+TEST_F(DisklessTest, GarbageOfAManifestWrittenDuringACheckWaits) {
+  test::TurnOffAutomaticCompaction(&options_);
+  OneTablePerFlush();
+  struct Gate {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool armed = false;
+    bool listed = false;
+    bool go_on = false;
+  };
+  // Shared: the threads of the engine list until the fixture closes it.
+  const auto gate = std::make_shared<Gate>();
+  faults_.SetAfterList([gate](const std::string& prefix) {
+    std::unique_lock<std::mutex> lock(gate->mu);
+    if (!gate->armed || prefix != ManifestObjectDir(kPrefix)) {
+      return;
+    }
+    gate->armed = false;
+    gate->listed = true;
+    gate->cv.notify_all();
+    gate->cv.wait(lock, [&] { return gate->go_on; });
+  });
+  Open();
+  Fill(200, 40);
+  ASSERT_OK(db_->FlushMemTable());
+  Overlap();
+  ASSERT_OK(db_->FlushMemTable());
+  {
+    std::lock_guard<std::mutex> lock(gate->mu);
+    gate->armed = true;
+  }
+  std::thread compactor([&] { EXPECT_OK(db_->CompactAll()); });
+  {
+    std::unique_lock<std::mutex> lock(gate->mu);
+    EXPECT_TRUE(gate->cv.wait_for(lock, std::chrono::seconds(30),
+                                  [&] { return gate->listed; }));
+  }
+  const uint64_t manifest =
+      LogObjects(store_.get(), ManifestObjectDir(kPrefix)).back();
+  faults_.SetFailing(ObjectOp::kList, true);
+  EXPECT_OK(db_->Put("a", "1"));
+  EXPECT_OK(db_->FlushMemTable());  // the next manifest; its check fails
+  {
+    std::lock_guard<std::mutex> lock(gate->mu);
+    gate->go_on = true;
+  }
+  gate->cv.notify_all();
+  compactor.join();
+  const auto exists = [&] {
+    const auto numbers = LogObjects(store_.get(), ManifestObjectDir(kPrefix));
+    return std::count(numbers.begin(), numbers.end(), manifest) > 0;
+  };
+  EXPECT_EQ(LogObjects(store_.get(), ManifestObjectDir(kPrefix)).back(),
+            manifest + 1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_TRUE(exists());
+  faults_.SetFailing(ObjectOp::kList, false);
+  ASSERT_OK(db_->Put("b", "2"));
+  ASSERT_OK(db_->FlushMemTable());  // its check passes
+  EXPECT_TRUE(Eventually([&] { return !exists(); }));
 }
 
 TEST_F(DisklessTest, FailedDeletionIsTriedAgain) {

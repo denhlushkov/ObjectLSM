@@ -42,6 +42,8 @@ inline constexpr size_t kMinWriteBufferSize = 1024;
 inline constexpr size_t kMaxBlockSize = size_t{1} << 30;  // 1 GiB
 inline constexpr int kMaxBloomBitsPerKey = 64;
 inline constexpr int kMaxCacheShardBits = 8;
+inline constexpr int kMaxLevelSizeMultiplier = 1000;
+inline constexpr int kMaxBackgroundCompactions = 64;
 inline constexpr int kMaxWalUploadIntervalMs = 60000;             // one minute
 inline constexpr int kMaxObjectGcDelayMs = 7 * 24 * 3600 * 1000;  // a week
 inline constexpr int kMaxReplicaRefreshMs = 3600 * 1000;          // an hour
@@ -104,6 +106,24 @@ struct Options {
   // Writes wait for the compaction when Level 0 holds this many files.
   // [level0_compaction_trigger + 1, INT_MAX]
   int level0_stop_writes_trigger = 12;
+  // The size of Level 1 in bytes above which it is compacted into Level 2, one
+  // table at a time, and how many times larger each level below may be than
+  // the one above it (docs/OBJECT_STORE.md 9). Not set: the larger of
+  // level0_compaction_trigger * write_buffer_size and target_file_size. Each
+  // may differ from one Open to the next. A larger multiplier means fewer
+  // levels to read, and more bytes rewritten by each compaction.
+  // [1, SIZE_MAX]
+  std::optional<size_t> level1_size;
+  // [2, kMaxLevelSizeMultiplier]
+  int level_size_multiplier = 10;
+  // Threads that compact. Several compactions run at once only where they do
+  // not touch the same keys (docs/OBJECT_STORE.md 9.4), so more threads help
+  // a database that is large enough to have tables on several levels. Each
+  // compaction of a diskless database holds a table of target_file_size in
+  // memory; with an object store each also buffers up to 32 MiB of its
+  // inputs. A flush has a thread of its own.
+  // [1, kMaxBackgroundCompactions]
+  int max_background_compactions = 2;
   // Size at which a compaction output file is closed and a new one started.
   // Not set: 2 MiB, and 64 MiB with an object store. A diskless database
   // holds each table in memory until it is uploaded, so a compaction needs
@@ -115,9 +135,10 @@ struct Options {
   int cache_shard_bits = 4;
   // Number of table files that may be open for reading at once. The engine
   // closes the least recently used one when it needs another. Besides these it
-  // has a few files open, at most six: LOCK, the MANIFEST, the old and the new
-  // log during a switch, the directory while it is synced, and the table that
-  // is being written or checked. Where the system limits the open files of the
+  // has a few files open: LOCK, the MANIFEST, the old and the new log during a
+  // switch, the directory while it is synced, and the tables that are being
+  // written or checked, one by the flush and one by each of
+  // max_background_compactions. Where the system limits the open files of the
   // process (Env::MaxOpenFiles, e.g. `ulimit -n`), the engine keeps at most
   // half of that limit open, also when this option allows more.
   // [1, INT_MAX]

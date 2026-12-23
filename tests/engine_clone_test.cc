@@ -171,8 +171,7 @@ TEST_F(CloneTest, SourceKeepsTheTablesForTheClone) {
   ASSERT_OK(clone->CompactAll());
   EXPECT_TRUE(Eventually([&] { return Anchors("p/") == 0; }));
   source = Open("p/");
-  const EngineStats stats = source->GetStats();
-  EXPECT_EQ(TableObjects("p/"), stats.level0_files + stats.level1_files);
+  EXPECT_EQ(TableObjects("p/"), test::LiveTables(source->GetStats()));
   EXPECT_EQ(ScanAll(source.get()), model);
 }
 

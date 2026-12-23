@@ -685,6 +685,19 @@ TEST_F(EngineTest, OptionsOutOfRangeAreInvalidArgument) {
              o->level0_stop_writes_trigger = 4;
            }},
           {"target file size", [](Options* o) { o->target_file_size = 0; }},
+          {"empty Level 1", [](Options* o) { o->level1_size = 0; }},
+          {"level multiplier",
+           [](Options* o) { o->level_size_multiplier = 1; }},
+          {"huge level multiplier",
+           [](Options* o) {
+             o->level_size_multiplier = kMaxLevelSizeMultiplier + 1;
+           }},
+          {"no compaction threads",
+           [](Options* o) { o->max_background_compactions = 0; }},
+          {"too many compaction threads",
+           [](Options* o) {
+             o->max_background_compactions = kMaxBackgroundCompactions + 1;
+           }},
           {"negative shard bits", [](Options* o) { o->cache_shard_bits = -1; }},
           {"too many shard bits", [](Options* o) { o->cache_shard_bits = 9; }},
           {"no open files", [](Options* o) { o->max_open_files = 0; }},
@@ -742,6 +755,9 @@ TEST_F(EngineOptionBoundsTest, EveryOptionAtItsSmallestValue) {
   options_.block_restart_interval = 1;
   options_.level0_compaction_trigger = 2;
   options_.level0_stop_writes_trigger = 3;
+  options_.level1_size = 1;
+  options_.level_size_multiplier = 2;
+  options_.max_background_compactions = 1;
   options_.target_file_size = 1;
   options_.block_cache_capacity = 0;
   options_.cache_shard_bits = 0;
@@ -756,6 +772,9 @@ TEST_F(EngineOptionBoundsTest, EveryOptionAtItsLargestValue) {
   options_.block_restart_interval = INT_MAX;
   options_.level0_compaction_trigger = INT_MAX - 1;
   options_.level0_stop_writes_trigger = INT_MAX;
+  options_.level1_size = SIZE_MAX;
+  options_.level_size_multiplier = kMaxLevelSizeMultiplier;
+  options_.max_background_compactions = kMaxBackgroundCompactions;
   options_.target_file_size = SIZE_MAX;
   options_.block_cache_capacity = SIZE_MAX;
   options_.cache_shard_bits = kMaxCacheShardBits;
@@ -1007,24 +1026,26 @@ TEST_F(EngineHeldCompactionTest, CloseEndsTheWaitOfFlushAndCompactAll) {
   }
 }
 
-// The same for a flush whose MemTable is already switched, but which did not
-// start: it is not done, so FlushMemTable must not say OK.
-TEST_F(EngineHeldCompactionTest, CloseEndsTheWaitForAFlushThatDidNotStart) {
+// A flush has a thread of its own: it does not wait for the compaction that
+// runs, and neither do the writes that need it.
+TEST_F(EngineHeldCompactionTest, FlushDoesNotWaitForACompaction) {
   OpenWithAHeldCompaction(/*stop_writes_trigger=*/10);
-  const int logs = CountFiles(FileType::kWalFile);
-  ASSERT_OK(db_->Put("d", "v"));
-  Status flushed;
-  std::thread flusher([&] { flushed = db_->FlushMemTable(); });
-  while (CountFiles(FileType::kWalFile) == logs) {  // until the switch
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  for (const char* key : {"d", "e"}) {
+    ASSERT_OK(db_->Put(key, "v"));
+    ASSERT_OK(db_->FlushMemTable());
   }
-  std::thread closer([&] { EXPECT_OK(db_->Close()); });
-  flusher.join();
+  EngineStats stats = db_->GetStats();
+  EXPECT_EQ(stats.flushes, 2u);
+  EXPECT_EQ(stats.compactions, 0u);
+  EXPECT_EQ(stats.level0_files, 5u);
   gate_->Open();
-  closer.join();
-  EXPECT_INVALID_ARGUMENT(flushed);
-  Open();
-  EXPECT_EQ(Get("d"), "v");  // from the log
+  ASSERT_OK(db_->CompactAll());
+  stats = db_->GetStats();
+  EXPECT_EQ(stats.level0_files, 0u);
+  for (const char* key : {"a", "b", "c", "d", "e"}) {
+    EXPECT_EQ(Get(key), "v") << key;
+  }
+  ASSERT_OK(db_->CheckInvariants());
 }
 
 // And for a compaction that did not start; the one that runs began before
@@ -1042,24 +1063,19 @@ TEST_F(EngineHeldCompactionTest,
   EXPECT_INVALID_ARGUMENT(compacted);
 }
 
-// When both are due, the flush comes first: writers may be waiting for it.
-TEST_F(EngineHeldCompactionTest, FlushComesBeforeACompaction) {
+// CompactAll takes along what was flushed before it was called, also while
+// another compaction runs that does not have it.
+TEST_F(EngineHeldCompactionTest, CompactAllComesAfterTheCompactionThatRuns) {
   OpenWithAHeldCompaction(/*stop_writes_trigger=*/10);
+  ASSERT_OK(db_->Put("d", "v"));
   std::thread compactor([&] { EXPECT_OK(db_->CompactAll()); });
-  // There is nothing to flush, so the request for the next compaction is in
-  // soon. If it is not, the test checks less, but does not fail.
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  const int logs = CountFiles(FileType::kWalFile);
-  for (int i = 0; CountFiles(FileType::kWalFile) == logs; ++i) {
-    ASSERT_LT(i, 1000);
-    EXPECT_OK(db_->Put(test::NumberKey(i), std::string(100, 'x')));
-  }
   gate_->Open();
   compactor.join();
-  // The compaction came after the flush, so it took the new table along.
   const EngineStats stats = db_->GetStats();
-  EXPECT_GE(stats.flushes, 1u);
+  EXPECT_EQ(stats.flushes, 1u);
   EXPECT_EQ(stats.level0_files, 0u);
+  EXPECT_EQ(Get("d"), "v");
 }
 
 // A compaction starts as soon as Level 0 holds level0_compaction_trigger

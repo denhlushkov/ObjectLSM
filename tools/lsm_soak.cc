@@ -52,6 +52,8 @@ lsm::Options EngineOptions() {
   o.write_buffer_size = 256 * 1024;  // frequent flushes and compactions
   o.block_cache_capacity = 4 * 1024 * 1024;
   o.target_file_size = 512 * 1024;
+  o.level1_size = 1024 * 1024;  // several levels
+  o.level_size_multiplier = 4;
   return o;
 }
 
@@ -233,13 +235,17 @@ class Soak {
     const double window =
         std::chrono::duration<double>(now - last_report_).count();
     const lsm::EngineStats st = db_->GetStats();
+    std::string levels;
+    for (const auto& level : st.levels) {
+      levels += (levels.empty() ? "" : "/") + std::to_string(level.files);
+    }
     std::printf(
         "[%6.0f s] %10llu ops, %7.0f ops/s (last %.0f s: %7.0f ops/s), "
-        "%zu keys, L0 %zu L1 %zu files, %.1f MB on disk\n",
+        "%zu keys, files by level %s, %.1f MB on disk\n",
         total, static_cast<ull>(done),
         total > 0 ? static_cast<double>(done) / total : 0, window,
         window > 0 ? static_cast<double>(done - reported_ops_) / window : 0,
-        model_.size(), st.level0_files, st.level1_files,
+        model_.size(), levels.c_str(),
         static_cast<double>(DirSize(cfg_.dir)) / 1e6);
     std::fflush(stdout);
     last_report_ = now;

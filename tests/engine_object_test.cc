@@ -66,8 +66,7 @@ std::set<uint64_t> TableObjects(ObjectStore* store,
 }
 
 size_t LiveTables(StorageEngine* db) {
-  const EngineStats stats = db->GetStats();
-  return stats.level0_files + stats.level1_files;
+  return test::LiveTables(db->GetStats());
 }
 
 Options ObjectOptions(Env* env, ObjectStore* store) {
@@ -371,6 +370,7 @@ class ObjectRequestTest : public EngineObjectTest {
   // A database of many small Level-1 tables, closed.
   void MakeManyTables() {
     options_.target_file_size = 8 << 10;
+    options_.level1_size = SIZE_MAX;  // by number in one level
     Open();
     Fill(3000, 100);
     ASSERT_OK(db_->FlushMemTable());

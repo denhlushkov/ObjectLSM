@@ -172,15 +172,22 @@ Status Version::Get(const LookupKey& key, const Comparator* ucmp,
       return s;
     }
   }
-  // Level 1: binary search for the one file that may hold the key.
-  const auto& l1 = files[1];
-  auto it = std::lower_bound(
-      l1.begin(), l1.end(), user_key,
-      [&](const std::shared_ptr<TableFile>& f, std::string_view k) {
-        return ucmp->Compare(f->largest_user_key(), k) < 0;
-      });
-  if (it != l1.end() && in_range(**it)) {
-    return TableGet((*it)->table(), key, ucmp, value, result);
+  // Below: binary search for the one file of each level that may hold the
+  // key.
+  for (int level = 1; level < kNumLevels; ++level) {
+    const auto& sorted = files[level];
+    const auto it = std::lower_bound(
+        sorted.begin(), sorted.end(), user_key,
+        [&](const std::shared_ptr<TableFile>& f, std::string_view k) {
+          return ucmp->Compare(f->largest_user_key(), k) < 0;
+        });
+    if (it == sorted.end() || !in_range(**it)) {
+      continue;
+    }
+    Status s = TableGet((*it)->table(), key, ucmp, value, result);
+    if (!s.ok() || *result != LookupResult::kNotPresent) {
+      return s;
+    }
   }
   return Status::OK();
 }
@@ -198,10 +205,14 @@ Status Version::CheckInvariants(const Comparator* ucmp) const {
       return Status::Corruption("level 0 is not ordered newest first");
     }
   }
-  for (size_t i = 1; i < files[1].size(); ++i) {
-    if (ucmp->Compare(files[1][i - 1]->largest_user_key(),
-                      files[1][i]->smallest_user_key()) >= 0) {
-      return Status::Corruption("level 1 files overlap or are unsorted");
+  for (int level = 1; level < kNumLevels; ++level) {
+    const auto& sorted = files[level];
+    for (size_t i = 1; i < sorted.size(); ++i) {
+      if (ucmp->Compare(sorted[i - 1]->largest_user_key(),
+                        sorted[i]->smallest_user_key()) >= 0) {
+        return Status::Corruption("level " + std::to_string(level) +
+                                  " files overlap or are unsorted");
+      }
     }
   }
   return Status::OK();
@@ -788,10 +799,13 @@ Status VersionSet::FinishVersion(Version* v) const {
             [](const auto& a, const auto& b) {
               return a->meta().number > b->meta().number;
             });
-  std::sort(v->files[1].begin(), v->files[1].end(),
-            [&](const auto& a, const auto& b) {
-              return icmp_.Compare(a->meta().smallest, b->meta().smallest) < 0;
-            });
+  for (int level = 1; level < kNumLevels; ++level) {
+    std::sort(v->files[level].begin(), v->files[level].end(),
+              [&](const auto& a, const auto& b) {
+                return icmp_.Compare(a->meta().smallest, b->meta().smallest) <
+                       0;
+              });
+  }
   return v->CheckInvariants(icmp_.user_comparator());
 }
 
@@ -941,9 +955,9 @@ VersionEdit VersionSet::Snapshot(const Version& v, FileNumber log_number,
     snapshot.writer = writer_;
     snapshot.wal_start = wal_start;
     snapshot.garbage = garbage_;
-    snapshot.garbage.insert(snapshot.garbage.end(),
-                            unconfirmed_garbage_.begin(),
-                            unconfirmed_garbage_.end());
+    for (const auto& [manifest, entry] : unconfirmed_garbage_) {
+      snapshot.garbage.push_back(entry);
+    }
     snapshot.garbage.insert(snapshot.garbage.end(), added.begin(), added.end());
     for (const auto& [id, origin] : origins_) {
       snapshot.origins.push_back(origin);
@@ -1005,8 +1019,9 @@ Status VersionSet::WriteManifestObject(VersionEdit* edit,
   if (!s.ok()) {
     return s;
   }
-  unconfirmed_garbage_.insert(unconfirmed_garbage_.end(), added.begin(),
-                              added.end());
+  for (const GarbageEntry& entry : added) {
+    unconfirmed_garbage_.emplace_back(number, entry);
+  }
   object_manifest_ = number;
   current_ = std::move(v);
   wal_start_ = wal_start;
@@ -1014,20 +1029,26 @@ Status VersionSet::WriteManifestObject(VersionEdit* edit,
   return Status::OK();
 }
 
-void VersionSet::ConfirmGarbage() {
-  garbage_.insert(garbage_.end(), unconfirmed_garbage_.begin(),
-                  unconfirmed_garbage_.end());
-  unconfirmed_garbage_.clear();
+void VersionSet::ConfirmGarbage(uint64_t manifest) {
+  auto it = unconfirmed_garbage_.begin();
+  for (; it != unconfirmed_garbage_.end() && it->first <= manifest; ++it) {
+    garbage_.push_back(it->second);
+  }
+  unconfirmed_garbage_.erase(unconfirmed_garbage_.begin(), it);
 }
 
 void VersionSet::RenewTableGarbage(const std::set<uint64_t>& tables,
                                    uint64_t now_ms) {
-  for (auto* list : {&garbage_, &unconfirmed_garbage_}) {
-    for (GarbageEntry& entry : *list) {
-      if (entry.kind == GarbageKind::kTable && tables.count(entry.first) > 0) {
-        entry.since_ms = std::max(entry.since_ms, now_ms);
-      }
+  const auto renew = [&](GarbageEntry& entry) {
+    if (entry.kind == GarbageKind::kTable && tables.count(entry.first) > 0) {
+      entry.since_ms = std::max(entry.since_ms, now_ms);
     }
+  };
+  for (GarbageEntry& entry : garbage_) {
+    renew(entry);
+  }
+  for (auto& unconfirmed : unconfirmed_garbage_) {
+    renew(unconfirmed.second);
   }
 }
 

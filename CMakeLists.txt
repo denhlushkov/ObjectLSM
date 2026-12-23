@@ -24,7 +24,7 @@ option(LSM_WITH_ROCKSDB "Compare scans with RocksDB (D-02; needs librocksdb-dev)
 option(LSM_BUILD_FUZZERS "Build the fuzz targets with their standalone driver"
   ${PROJECT_IS_TOP_LEVEL})
 option(LSM_LIBFUZZER "Also build libFuzzer binaries of the fuzz targets (clang)" OFF)
-option(LSM_BUILD_BENCHMARKS "Build the benchmark program (B-01..B-03)"
+option(LSM_BUILD_BENCHMARKS "Build the benchmark program (B-01..B-04)"
   ${PROJECT_IS_TOP_LEVEL})
 option(LSM_BUILD_TOOLS "Build lsm_cli, lsm_crashtest and lsm_soak"
   ${PROJECT_IS_TOP_LEVEL})
@@ -150,6 +150,7 @@ add_library(lsm STATIC
   src/sstable/table_builder.cc
   src/sstable/table.cc
   src/sstable/buffered_file.cc
+  src/sstable/prefetching_file.cc
 )
 # The name to link with, the same in a build tree and after find_package.
 add_library(objectlsm::lsm ALIAS lsm)

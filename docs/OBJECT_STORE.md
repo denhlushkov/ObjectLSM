@@ -851,8 +851,8 @@ first a letter or a digit; a name that is taken is `AlreadyExists`.
 - **A writer that was taken over** may write a checkpoint after the new
   writer listed them, which then does not keep its tables. So after the
   write, the writer checks that no newer manifest exists; if one does, it
-  deletes the checkpoint and returns `Fenced`. A manifest that its own
-  background thread wrote during the check does not count: it checks again
+  deletes the checkpoint and returns `Fenced`. A manifest that a
+  background thread of its own wrote during the check does not count: it checks again
   after that one.
 - A write whose answer was lost is read back. After a failed attempt the
   writer keeps the tables until an attempt succeeds, until
@@ -905,7 +905,8 @@ In an object store, a rewrite of a table costs a read and a write of all of
 it. So there a compaction moves a Level-0 table into Level 1 as it is, with
 no request, when it overlaps no other Level-0 table, no Level-1 table, and
 not the range that the merge of the other inputs covers
-([src/compaction/compaction.cc](../src/compaction/compaction.cc)). The
+([src/compaction/compaction.cc](../src/compaction/compaction.cc)). Tables
+of the levels below move by the rule of 9.2, also in a directory. The
 manifest records a move as a delete and an add of the same table, which is
 not garbage. `EngineStats::compaction_tables_moved` counts the moves, and
 `lsm_cli stats` prints them.
@@ -979,8 +980,6 @@ chunks of a disk cache hold the tables as they are stored.
 - The disk cache starts empty after every restart (8.6).
 - A clone lives in the store of its source: a clone into another store
   would have to copy the tables.
-- A compaction still merges all of Level 0 with the Level-1 tables that it
-  overlaps; it only moves the tables that overlap nothing.
 - Checkpoints, replicas and clones need a diskless database.
 
 ### 8.9. Tests
@@ -1059,7 +1058,188 @@ chunks of a disk cache hold the tables as they are stored.
   may now be set while the engine's threads make requests: TSan found a
   test that set it while the garbage collector deleted.
 
-## 9. Roadmap
+## 9. Levels and parallel compaction (phase 7, implemented)
+
+Until this phase the engine had two levels. A compaction took all of Level 0
+and every Level-1 table that it overlapped, so with random keys each one
+rewrote the whole database: with the default Level 0 of 16 MiB, a database
+of 10 GiB wrote every byte about 640 times. One thread did every flush and
+every compaction, so a flush waited for a long compaction, and writers with
+it. Now the cost of a write grows with the number of levels, not with the
+size of the database.
+
+### 9.1. Levels
+
+There are seven levels (`kNumLevels`). Level 0 holds flushed tables, which may overlap. In
+each level from 1 to 6 the tables are sorted and disjoint, and a user key
+appears at most once. For one key a lower level number means newer data; a
+read asks the levels in that order and stops at the first answer, so it
+probes at most one table (its filter first) in each level below 0.
+
+| Level | Target size |
+|---|---|
+| 0 | `level0_compaction_trigger` tables |
+| 1 | `level1_size` |
+| *n* + 1 | `level_size_multiplier` (10) times Level *n* |
+| 6 | none: it is the last |
+
+`level1_size` not set means the larger of what a compaction of Level 0
+brings, `level0_compaction_trigger * write_buffer_size`, and
+`target_file_size`: 16 MiB in a directory and 64 MiB in an object store. A
+Level 1 much larger than Level 0 would make that one step expensive again.
+
+**Expected cost.** A byte is written once by the flush, about
+1 + `level1_size` / (size of Level 0) times into Level 1, and at most about
+1 + multiplier times into each level below. That is a sum over the levels
+that hold data, whose number grows with the logarithm of the size, instead
+of a cost in proportion to the size.
+
+### 9.2. What a compaction takes
+
+Each level has a score: the number of its tables over the trigger (Level 0),
+or its size over its target. Tables that a running compaction reads do not
+count. The level with the highest score of 1 or more is compacted into the
+next one:
+
+- **From Level 0**: all of its tables, as before, with the Level-1 tables that
+  overlap them. One such compaction runs at a time. A flush may add newer
+  tables meanwhile; they stay.
+- **From Level *n* >= 1**: one table, with the tables of Level *n* + 1 that
+  overlap it. The one whose overlap is smallest in proportion to its size
+  is taken: that is the cheapest way to make room, and it needs no cursor in
+  the manifest.
+- **Moves**: a table of Level *n* >= 1 that overlaps nothing in the next
+  level moves there as it is, in a directory too: it costs an edit of the
+  manifest. All the moves that bring the level back to its target go into
+  one edit. From Level 0 the rules of 8.5 stay.
+
+`CompactAll` flushes, and then compacts each level into the next, down to
+the deepest one that holds data. If nothing is written meanwhile, every key
+has one version in the end. A tombstone may be left, which hides nothing: a
+table that moves keeps the ones it has. While `CompactAll` prepares a step,
+no other compaction starts; while it runs one, others may, by the rules of
+9.4.
+
+### 9.3. When a tombstone may go
+
+A compaction keeps the newest version of each key among its inputs. If that
+is a tombstone, an older version may be in a level below the output, and
+would come back to life without it. So a tombstone is dropped only if no
+table in the levels below the output level covers its key. It is enough to
+ask the Version that the compaction started from: data moves only
+downwards, and every table that could bring an older version of the key into
+those levels meanwhile overlaps the compaction, which has it as an input.
+
+Older versions among the inputs are dropped as before. A reader pins its tables
+before it takes its sequence number, so what a compaction drops is shadowed
+for it by a newer version (`DBImpl::PinSnapshot`); the number of levels does
+not matter to that.
+
+### 9.4. Threads
+
+One thread flushes, and `max_background_compactions` (2) threads compact. A
+flush never waits for a compaction any more, except at
+`level0_stop_writes_trigger`.
+
+Two compactions may run at once if
+
+1. they have no input table in common, and
+2. when they write to the same level, the key ranges that they may write
+   (from the smallest to the largest key of all their inputs) are disjoint.
+
+The second rule keeps every level disjoint. What runs is kept in memory under
+the engine's mutex; a crash leaves output tables that no manifest names,
+which the next `Open` deletes, as before.
+
+Level 0 goes first: while it has reached its trigger and has to wait for a
+compaction from Level 1, no other compaction from Level 1 starts, or a
+steady stream of them could keep it waiting until writers stop.
+
+Every change of the state still goes through `LogAndApply` under the mutex,
+one at a time. What several threads needed:
+
+- An edit deletes its inputs from the *current* Version, not from the one
+  that the compaction started with.
+- `ConfirmGarbage` releases the mutex while it lists the manifests. Another
+  thread may write a manifest meanwhile, and what that one made garbage is
+  not covered by the listing. So a check confirms only the garbage of the
+  manifests that existed when it began.
+- An error of any thread stops them all (`bg_error_`): the ones that are
+  still running change nothing any more. `Close` waits for all of them.
+
+What moves only is not a running compaction: it is done as soon as its edit
+is applied, without releasing the mutex.
+
+A diskless database holds a table in memory until it is uploaded: one
+`target_file_size` per running compaction.
+
+### 9.5. Reading ahead
+
+A compaction reads its inputs from start to end. In an object store it used
+to ask for 1 MiB at a time and wait for each answer. Now each input keeps two
+windows: while the merge consumes one, a thread fetches the next
+([src/sstable/prefetching_file.h](../src/sstable/prefetching_file.h)). The
+first windows of all Level-0 tables are fetched at the same time. A window
+is 4 MiB, or less with many inputs: all windows of a compaction share 32 MiB,
+so twelve tables of Level 0 do not take more memory than two of Level 1. In a
+directory the system reads ahead by itself, and nothing changes.
+
+### 9.6. Databases of earlier versions
+
+The manifest records the level of each table already, so its format does not
+change. A database with two levels opens as it is. Its Level 1 is probably
+far above its target; the tables move down without being rewritten, because
+the levels below are empty.
+
+The other way does not work: an earlier version reports a table in Level 2 or
+deeper as `Corruption` of the manifest. That includes replicas, so they are
+upgraded before the writer.
+
+### 9.7. Tests and the benchmark
+
+- [tests/compaction_test.cc](../tests/compaction_test.cc), `PickTest`: the
+  limits, the choice of the level and the table, moves, the rules of 9.4 and
+  the tombstone rule, each with the case that a wrong rule gets wrong.
+- [tests/engine_levels_test.cc](../tests/engine_levels_test.cc): random
+  writes and deletes with small levels, so that they reach Level 3 and
+  deeper, with one and four threads, in a directory and in a store; a
+  tombstone over a version five levels down; compactions held at their first
+  read, to see that three run at once, that `CompactAll` waits for them and
+  that an error of one stops the others; the requests of a compaction that
+  reads ahead; write amplification; and a database that the version before
+  this phase wrote
+  ([tests/two_level_database.h](../tests/two_level_database.h)).
+- `DisklessTest.GarbageOfAManifestWrittenDuringACheckWaits`: the garbage rule
+  of 9.4.
+- [tests/prefetching_file_test.cc](../tests/prefetching_file_test.cc): one
+  window ahead, reads of any size, errors.
+- The properties of the engine draw `level1_size`, the multiplier and one to
+  four threads; `lsm_crashtest` and `lsm_soak` run with small levels.
+
+`lsm_bench` measures the write amplification (B-04): the bytes that flushes
+and compactions write, per byte that the flushes write. The keys are random,
+and Level 0 is compacted at 1 MiB, so 256 MB here have as many levels as
+4 GB with the default options in a directory. "Two levels" is an estimate of
+what the engine wrote before: each compaction rewrites the data of half the
+final size on average.
+
+| Data | Amplification | Two levels | MB in Levels 1, 2, 3, 4 |
+|---|---|---|---|
+| 4 MB | 3.0 | 4 | 0.8, 3.2 |
+| 16 MB | 5.2 | 10 | 1.0, 10.3, 5.6 |
+| 64 MB | 7.5 | 35 | 0.8, 10.3, 56.6 |
+| 256 MB | 10.4 | 134 | 0.8, 10.4, 104.7, 153.7 |
+
+Four times the data adds two to three to the amplification, while with two
+levels it multiplies it by almost four.
+### 9.8. Not in this phase
+
+- Splitting one compaction among threads, by key ranges.
+- Slowing writers down before Level 0 stops them.
+- Manifests that hold only changes: each manifest object of a diskless
+  database still names every table, about 100 bytes each.
+
+## 10. Roadmap
 
 | Phase | Content | Status |
 |---|---|---|
@@ -1069,8 +1249,9 @@ chunks of a disk cache hold the tables as they are stored.
 | 4 | Manifests and WAL in the object store with epochs and fencing (3.4); the local disk becomes optional | **Done** (6) |
 | 5 | S3 store: HTTP client, Signature V4, conditional and multipart uploads, retries with backoff; libcurl as an optional dependency; CI against a fake S3 service over TCP, and against a real one when configured | **Done** (7) |
 | 6 | Disk cache, delayed garbage collection, read-only replicas, checkpoints and clones, compaction that weighs request costs | **Done** (8) |
+| 7 | Seven levels, compactions of one table that run in parallel, reading ahead | **Done** (9) |
 
-## 10. Open questions
+## 11. Open questions
 
 - Whether a WAL group should also be uploaded once it reaches a size, not
   only after `wal_upload_interval_ms`.
@@ -1082,5 +1263,3 @@ chunks of a disk cache hold the tables as they are stored.
 - How the disk cache could survive a restart (8.6). It would need keys that
   no object ever reuses, e.g. tables named by the database's id and a
   number, or a cheap way to tell that an object is still the one it cached.
-- Whether a compaction should take only part of Level 1, so that one table
-  written in a hot key range does not rewrite every table it overlaps.

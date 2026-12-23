@@ -33,9 +33,9 @@ All milestones **M0–M5** of the design are implemented:
 | `src/wal/` | Write-ahead log writer and reader: versioned file header, header and record CRCs, torn-tail detection, batch records |
 | `src/filter/` | Bloom filter: 10 bits/key and 7 probes using Kirsch–Mitzenmacher double hashing |
 | `src/cache/` | Sharded LRU block cache (hash table + intrusive doubly linked list); cache of open table files (`max_open_files`) |
-| `src/sstable/` | Prefix-compressed data blocks with restart points, optionally compressed with LZ4 or zstd; index, filter and a versioned footer; table builder and reader; buffered reads with readahead |
-| `src/compaction/` | K-way merging iterator, compaction iterator, Level 0 → Level 1 compaction; with an object store, tables that overlap nothing move instead of being rewritten |
-| `src/db/` | File names, flush, MANIFEST/CURRENT (`VersionSet`), WAL replay (`recovery`), the `StorageEngine` (`DBImpl`) with one background thread, snapshot iterators, `WriteBatch`, tables in an object store (`table_store`), the manifests and WAL objects of a diskless database (`object_log`), its garbage collection, read-only replicas (`db_replica`), checkpoints (`checkpoint`, `db_checkpoint`) and clones (`clone`) |
+| `src/sstable/` | Prefix-compressed data blocks with restart points, optionally compressed with LZ4 or zstd; index, filter and a versioned footer; table builder and reader; buffered reads with readahead, and windows fetched ahead for compactions |
+| `src/compaction/` | K-way merging iterator, compaction iterator, the choice of what to compact among seven levels, and which compactions may run at once; tables that overlap nothing move instead of being rewritten |
+| `src/db/` | File names, flush, MANIFEST/CURRENT (`VersionSet`), WAL replay (`recovery`), the `StorageEngine` (`DBImpl`) with a flush thread and compaction threads, snapshot iterators, `WriteBatch`, tables in an object store (`table_store`), the manifests and WAL objects of a diskless database (`object_log`), its garbage collection, read-only replicas (`db_replica`), checkpoints (`checkpoint`, `db_checkpoint`) and clones (`clone`) |
 
 The public API is in [include/lsm/db.h](include/lsm/db.h):
 
@@ -285,7 +285,7 @@ Options:
 | `LSM_WITH_ROCKSDB` | `OFF` | Also compare range scans with RocksDB (D-02); needs its headers and library, e.g. `apt install librocksdb-dev` |
 | `LSM_BUILD_FUZZERS` | `ON` * | Build the fuzz targets with a standalone driver (any compiler; runs in ctest) |
 | `LSM_LIBFUZZER` | `OFF` | Also build libFuzzer binaries of the fuzz targets (clang) |
-| `LSM_BUILD_BENCHMARKS` | `ON` * | Build `bench/lsm_bench` (B-01…B-03) |
+| `LSM_BUILD_BENCHMARKS` | `ON` * | Build `bench/lsm_bench` (B-01…B-04) |
 | `LSM_BUILD_TOOLS` | `ON` * | Build `lsm_cli`, `lsm_crashtest` and `lsm_soak` (`tools/`) |
 | `LSM_INSTALL` | `ON` * | Install the library, its headers and its CMake package |
 | `LSM_COVERAGE` | `OFF` | Instrument for coverage: `llvm-cov` with clang, `gcov` with GCC |

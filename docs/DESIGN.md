@@ -75,12 +75,12 @@ mutation testing of the boundary conditions with LLVM.
      rate < 1%.
    - **Block cache**: an LRU cache of uncompressed blocks in memory for
      frequent reads.
-4. **Compaction engine (two levels)**:
-   - Background compaction from Level 0 to Level 1 with a k-way merge (a
-     min-priority queue, `std::priority_queue`).
+4. **Compaction engine (leveled)**:
+   - Background compaction of each level into the next one with a k-way merge
+     (a min-priority queue, `std::priority_queue`): seven levels, each ten
+     times as large as the one above it (9.2, item 44).
    - Obsolete versions of keys are dropped; a tombstone is dropped only
-     where no older version of its key can remain below it (at the last
-     level, 9.2).
+     where no older version of its key can remain below it (9.2, item 44).
 5. **Public engine API**:
    - `Open(path, Options, &db)`, `Close()`, `Put(key, value)`,
      `Status Get(key, std::string* value)` (`NotFound` if the key is
@@ -122,11 +122,13 @@ mutation testing of the boundary conditions with LLVM.
     mutex under which it writes into it, so writes and freezing never
     overlap.
 - **Background threads of the engine:**
-  - One background thread runs both the flush (of the immutable MemTable
-    into an L0 SSTable) and the compaction (L0 → L1 by a k-way merge), one
-    at a time; the flush goes first. Readers and writers coordinate with it
-    through versions of the list of live files (a `Version` behind a
-    `shared_ptr`, and the MANIFEST log of changes).
+  - One background thread flushes the immutable MemTable into an L0 SSTable,
+    and `max_background_compactions` threads compact, each one part of a level
+    into the next. Two compactions run at once only if they share no table
+    and do not write into the same range of a level (9.2, item 44). Readers
+    and writers coordinate with them through versions of the list of live
+    files (a `Version` behind a `shared_ptr`, and the MANIFEST log of
+    changes).
   - A database without a directory also runs a thread that uploads the WAL
     and a thread that deletes garbage (9.2, items 30 and 32).
 
@@ -147,7 +149,7 @@ mutation testing of the boundary conditions with LLVM.
      The MANIFEST records the final size of the closed log and the number of
      the new one before the first write into it (9.2, item 21).
    - A new active `MemTable` is created.
-   - The background thread flushes the immutable MemTable into a new
+   - The flush thread writes the immutable MemTable into a new
      Level-0 `.sst` file, with its index block and Bloom filter, and records
      the new file in the MANIFEST; the old WAL is then deleted.
 
@@ -408,7 +410,7 @@ public:
     cannot be destroyed under it.)*
 - **Compaction:**
   - The SSTable files that an open iterator reads are held by
-    `std::shared_ptr`. Even when the background thread has merged them into
+    `std::shared_ptr`. Even when a compaction has merged them into
     new files, the old files are not deleted from disk until the iterator
     is destroyed (its destructor releases the reference).
 - **Lifetime:**
@@ -521,6 +523,8 @@ public:
   (p50, p99).
 - **B-03** (compaction overhead): how a background k-way merge slows reads
   down.
+- **B-04** (write amplification; added with item 44 of 9.2): bytes that the
+  engine writes per byte written to it, for databases of growing size.
 
 ---
 
@@ -815,14 +819,14 @@ Each decision is checked by the test named with it.
     `EveryCrashPointKeepsTheWritesBeforeSync`,
     `EngineDurabilityTest.SyncCoversWritesOfEarlierMemTables`,
     `BuilderTest.FlushedTableSurvivesPowerCut`, `WriteFileAtomicallyTest.*`.
-18. **Compaction.** Two levels: L0 (the outputs of flushes, whose ranges may
-    overlap) and L1 (sorted, without overlaps). A compaction takes every L0
-    file (when there are ≥ `level0_compaction_trigger` of them, or on
-    `CompactAll`) and every L1 file that overlaps the joint range of **all**
-    L0 files (`CompactionTest.PickUsesTheRangeOfEveryLevel0File`,
-    `PickTakesExactlyTheOverlappingLevel1Files`), keeps the newest version
-    of each key and drops tombstones: L1 is the last level, and every older
-    version of a key is among the inputs. A flush keeps tombstones. A
+18. **Compaction of Level 0.** L0 holds the outputs of flushes, whose ranges
+    may overlap; every level below is sorted and without overlaps (item 44
+    describes those). A compaction of L0 takes every L0 file (when there are
+    ≥ `level0_compaction_trigger` of them, or on `CompactAll`) and every L1
+    file that overlaps the joint range of **all** L0 files
+    (`PickTest.UsesTheRangeOfEveryLevel0File`,
+    `TakesExactlyTheOverlappingFilesOfTheNextLevel`) and keeps the newest
+    version of each key. A flush keeps tombstones. A
     compaction starts as soon as L0 has `level0_compaction_trigger` files;
     when it has `level0_stop_writes_trigger`, a write that needs a new
     MemTable waits for the compaction (`CompactionTest.*`,
@@ -881,7 +885,8 @@ Each decision is checked by the test named with it.
     (`ChooseLogsTest.ManifestsOfOlderVersionsNameNoLogs`,
     `EngineTest.ManifestThatNamesNoLogsIsAccepted`).
 22. **Open files.** At most `max_open_files` tables (256 by default) are
-    open at once, plus at most six other files. The `FileCache` closes the
+    open at once, plus a few other files: at most five, and one for the flush
+    and for each compaction that writes a table. The `FileCache` closes the
     file read least recently and opens it again when needed; the limit is
     strict: if all open files are being read, the next reader waits. The
     index and filter of every live table stay in memory (`FileCacheTest.*`,
@@ -1155,7 +1160,7 @@ Each decision is checked by the test named with it.
     taken over may write a checkpoint after the new writer has listed them,
     and then nobody keeps its tables; so after the write the writer checks
     that no newer manifest exists, and otherwise deletes the checkpoint and
-    returns `Fenced`. A manifest of its own that the background thread wrote
+    returns `Fenced`. A manifest of its own that a background thread wrote
     during this check does not count: the check is repeated after it. At
     first the check took it for another writer's, and a healthy writer was
     left `Fenced` (`CheckpointTest.FlushDuringTheCheckForANewerWriterDoesNotFence`,
@@ -1208,7 +1213,7 @@ Each decision is checked by the test named with it.
     the merge of the other inputs covers. The manifest records a move as the
     deletion and addition of the same table, and it does not become garbage.
     `EngineStats::compaction_tables_moved` counts the moves, and
-    `lsm_cli stats` prints them (`CompactionTest.TablesThatOverlapNothingMove`,
+    `lsm_cli stats` prints them (`PickTest.TablesThatOverlapNothingMove`,
     `…TablesThatOverlapOrLieInTheMergeAreMerged`,
     `DisklessTest.CompactionMovesTablesThatOverlapNothing`).
 37. **A disk cache (`NewCachedObjectStore`,
@@ -1385,6 +1390,51 @@ Each decision is checked by the test named with it.
     and `LayoutKnownAnswer`; `CompressedEngineTest.*`; the table and engine
     properties and the fuzz targets `block` and `table` use every codec of
     the build, and `lsm_crashtest` uses zstd with an object store).
+44. **Seven levels and parallel compactions (`Options::level1_size`,
+    `level_size_multiplier`, `max_background_compactions`, extension;
+    [OBJECT_STORE.md](OBJECT_STORE.md), 9).** With two levels every
+    compaction of random keys rewrote the whole database, so the cost of a
+    write grew with its size. Now a level that exceeds its limit is
+    compacted one table at a time into the next one, which is
+    `level_size_multiplier` times as large. *Choice*: the level with the
+    highest score, and in it the table whose overlap is the smallest in
+    proportion to its size. A cursor that goes round the keys, as LevelDB
+    has, was refused: it would have to be in the manifest, and rewrites more
+    (`PickTest.TakesTheTableWithTheSmallestOverlapRatio`,
+    `TheLevelWithTheHighestScoreGoesFirst`). *Moves*: a table that overlaps
+    nothing goes down without a rewrite
+    (`PickTest.MovesOnlyAsManyTablesAsItTakes`). *Tombstones*: one is
+    dropped only if no table in the levels below the output covers its key
+    (`PickTest.TombstoneStaysUntilNothingOlderIsBelow`,
+    `KeyMayBeBelowLooksAtEveryDeeperLevel`,
+    `CompactionIteratorTest.TombstoneOverAnOlderVersionBelowIsKept`,
+    `EngineLevelsTest.TombstoneHidesAnOlderVersionInADeeperLevel`). A moved
+    table keeps its tombstones, so `CompactAll` leaves one version of each
+    key (`EngineLevelsTest.CompactAllMergesEveryLevel`), but may leave a
+    tombstone that hides nothing. *Threads*: a flush no longer waits for a
+    compaction (`EngineHeldCompactionTest.FlushDoesNotWaitForACompaction`),
+    and compactions that share no table and no range of their output level
+    run at once (`PickTest.OverlappingOutputRangesDoNotRunTogether`,
+    `NoMoveIntoTheRangeOfARunningCompaction`,
+    `Level0ThatWaitsHoldsLevel1Back`, `EngineParallelCompactionTest.*`).
+    After an error of one thread the others change nothing any more
+    (`…AnErrorStopsEveryThread`). *Garbage*: the check for a newer writer
+    releases the mutex, and now other threads write manifests meanwhile; it
+    vouches only for the manifests that existed when it began
+    (`DisklessTest.GarbageOfAManifestWrittenDuringACheckWaits`). *Reading
+    ahead*: in an object store each input of a compaction fetches its next
+    window in a thread while the merge uses the last one
+    (`PrefetchingFileTest.*`,
+    `EngineLevelsTest.CompactionReadsAheadInAnObjectStore`).
+    *Compatibility*: the format of the manifest is the same. A database of
+    two levels opens as it is
+    (`EngineLevelsTest.OpensADatabaseWrittenWithTwoLevels` has one that the
+    version before wrote); an earlier version reports a table in Level 2 or
+    deeper as `Corruption`, so replicas are upgraded before the writer
+    (`EngineLevelsTest.DataGoesDownTheLevelsAndStaysCorrect`,
+    `…WriteAmplificationGrowsByLevelsNotWithTheSize`,
+    `…DisklessDatabaseGoesDownTheLevels`; the properties of the engine and
+    the crash tests run with small levels and several threads).
 
 ### 9.3. Binary formats
 
@@ -1471,7 +1521,7 @@ details they lack.
 | M-01…M-04 | Mull in CI (jobs `mutation-<module>`), the results in 9.5, the surviving mutants in 9.9 | — |
 | S-01, S-03 | the whole suite under `-DLSM_SANITIZE=address,undefined`; every test program under Valgrind (memcheck), `scripts/valgrind.sh`, in CI the job `valgrind` | under Valgrind, which slows code down 20–50 times, RapidCheck properties check 10 cases each, and the fuzz targets their seeds and 200 mutations |
 | S-02 | `EngineConcurrencyTest.S02_SixteenThreadsMixed` under TSan: 16 threads (6 writers of Put/Delete, 7 readers of Get, 2 threads of Scan, 1 thread of flushes and compactions) behind a start barrier; `NotFound` is allowed only for keys that a writer really deletes. `KeyThatIsNeverDeletedIsAlwaysFound` (one key is overwritten during compactions; `NotFound` is an error), `EngineTest.TwoThreadsWriteTheSameKeys`, `CloseWhileOtherThreadsUseTheEngine`; also `LockFreeSharedPtrTest.ManyReadersOneWriter`, `FileCacheTest.ConcurrentReadersStayUnderTheLimit`, `SkipListTest.ConcurrentReadersWithSingleWriter`, `LRUCacheTest.ShardedCacheUnderConcurrentAccess`, `TableTest.ConcurrentReadersWithSmallCacheSeeCorrectValues` | — |
-| B-01…B-03 | `bench/lsm_bench` (9.6) | an own program instead of Google Benchmark (9.7) |
+| B-01…B-04 | `bench/lsm_bench` (9.6) | an own program instead of Google Benchmark (9.7) |
 
 ### 9.5. Quality gates: results
 
@@ -1523,7 +1573,7 @@ The newer Mull 0.39.1 (clang 18, Ubuntu 24.04) with the same settings gives
 as well; `compaction/` 87.9%. An independent run of the same version at
 commit `33f8965` gave 90.2% (1,833 mutants), and 79.2% for `compaction/`.
 
-### 9.6. Benchmarks B-01…B-03
+### 9.6. Benchmarks B-01…B-04
 
 `build/bench/lsm_bench` with its default parameters: 200,000 keys of 15
 bytes, values of 100 bytes, 100,000 random `Get`s; the default engine
@@ -1541,6 +1591,11 @@ empty block cache; the page cache of the OS is not dropped.
 | B-03 | `Get` without background work: p50 / p99 / p99.9 | 2.9 / 5.2 / 9.2 µs | 1.8 / 4.1 / 7.4 µs |
 | B-03 | `Get` during a compaction: p50 / p99 / p99.9 | 2.6 / 5.4 / 16.7 µs | 1.9 / 4.9 / 8.1 µs |
 | B-03 | duration of a compaction (L0 of 4 files + all of L1) | 0.40 s | 0.12 s |
+| B-04 | write amplification of 4 / 16 / 64 / 256 MB of random keys | | 3.0 / 5.2 / 7.5 / 10.4 |
+
+B-04 came with item 44 of 9.2 (GCC 13, WSL; it counts bytes, so the machine
+matters little); [OBJECT_STORE.md](OBJECT_STORE.md), 9.7, compares it with
+two levels. The other rows are older than that item.
 
 The median of B-01 exceeds the target of ≥ 150,000 ops/s. The spread
 between runs on a laptop is large: from 128,294 to 221,319 ops/s, and 3 of
@@ -1569,8 +1624,9 @@ be compared with one another, so it does not track regressions.
 - **Mull (G-02):** the mutants of each module are checked only by its unit
   tests (9.5). Mutants that differ only on Windows, or that only the program
   that intercepts system calls kills, are explained in 9.9.
-- **One background thread** runs both flushes and compactions (2.3); the
-  plan had two.
+- **Threads:** the plan had one background thread for flushes and one for
+  compactions. Until item 44 of 9.2 one thread did both; now one flushes and
+  `max_background_compactions` compact (2.3).
 
 ### 9.8. Defects fixed
 

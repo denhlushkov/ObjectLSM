@@ -116,6 +116,9 @@ lsm::Options EngineOptions(bool sync) {
   o.level0_compaction_trigger = 2;
   o.level0_stop_writes_trigger = 6;
   o.target_file_size = 128 * 1024;
+  o.level1_size = 128 * 1024;  // short runs reach several levels
+  o.level_size_multiplier = 2;
+  o.max_background_compactions = 3;
   o.sync_wal = sync;
   return o;
 }
@@ -334,8 +337,7 @@ void ReportDifference(const Model& state, const Model& expected,
 
 struct CheckResult {
   uint64_t recovered = 0;  // operations reflected by the recovered state
-  size_t level0_files = 0;
-  size_t level1_files = 0;
+  std::string levels;      // files of each level
 };
 
 // Opens the database and checks it against the model after `acked`
@@ -399,8 +401,11 @@ bool CheckRecovery(const Config& cfg, uint64_t acked, Model* model,
     return false;
   }
   const lsm::EngineStats stats = db->GetStats();
-  out->level0_files = stats.level0_files;
-  out->level1_files = stats.level1_files;
+  out->levels.clear();
+  for (const auto& level : stats.levels) {
+    out->levels +=
+        (out->levels.empty() ? "" : "/") + std::to_string(level.files);
+  }
   s = db->Close();
   if (!s.ok()) {
     std::fprintf(stderr, "check: close: %s\n", s.to_string().c_str());
@@ -624,10 +629,10 @@ int RunLoop(Config cfg) {
     }
     std::printf(
         "round %3llu: killed after %4d ms, %8llu acknowledged (+%llu), "
-        "recovered %llu, files L0 %zu L1 %zu\n",
+        "recovered %llu, files by level %s\n",
         static_cast<ull>(round), delay, static_cast<ull>(acked),
         static_cast<ull>(acked - next), static_cast<ull>(r.recovered),
-        r.level0_files, r.level1_files);
+        r.levels.c_str());
     std::fflush(stdout);
     next = r.recovered;
   }
@@ -747,8 +752,8 @@ int main(int argc, char** argv) {
     if (!CheckRecovery(cfg, cfg.acked, &model, &model_n, &r)) {
       return 1;
     }
-    std::printf("recovered %llu operations; L0 %zu, L1 %zu files\n",
-                static_cast<ull>(r.recovered), r.level0_files, r.level1_files);
+    std::printf("recovered %llu operations; files by level %s\n",
+                static_cast<ull>(r.recovered), r.levels.c_str());
     return 0;
   }
   return Usage();
