@@ -401,6 +401,8 @@ TEST_F(CheckpointTest, FailedAttemptKeepsItsTablesUntilOneSucceeds) {
   OpenWriter();
   Write(300, 1);
   ASSERT_OK(writer_->FlushMemTable());
+  // No WAL object may be on its way: its failure would stop the writer.
+  ASSERT_OK(writer_->Sync());
   writer_store_.SetFailing(ObjectOp::kWrite, true);
   writer_store_.SetFailing(ObjectOp::kRead, true);  // nobody can tell
   EXPECT_IO_ERROR(writer_->CreateCheckpoint("a"));
@@ -430,6 +432,7 @@ TEST_F(CheckpointTest, FailedAttemptOutlivesTheListingsUntilItIsDeleted) {
   ASSERT_OK(writer_->CreateCheckpoint("other"));
   Write(300, 2);
   ASSERT_OK(writer_->FlushMemTable());
+  ASSERT_OK(writer_->Sync());  // as above
   writer_store_.SetFailing(ObjectOp::kWrite, true);
   writer_store_.SetFailing(ObjectOp::kRead, true);
   EXPECT_IO_ERROR(writer_->CreateCheckpoint("a"));

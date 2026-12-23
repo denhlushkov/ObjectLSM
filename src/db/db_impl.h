@@ -257,12 +257,16 @@ class DBImpl final : public StorageEngine {
   Status RecoverReplica();
   // REQUIRES: mutex_ held, also while it reads objects (only readers run
   // meanwhile, and they take no lock). Follows the newest manifest, then
-  // reads the WAL objects after it.
-  Status CatchUp();
+  // reads the WAL objects after it. list_wal: lists them, which finds a lost
+  // one; else asks for the next ones by key, which costs less.
+  Status CatchUp(bool list_wal);
   // Both REQUIRE mutex_ held. *retry: the writer moved on meanwhile (a
   // newer manifest replaced what the replica was reading).
   Status FollowNewestManifest(bool* retry);
-  Status FollowWal(bool* retry);
+  Status FollowWal(bool list, bool* retry);
+  // REQUIRES: mutex_ held. Reads WAL object replica_wal_next_ and adds its
+  // writes. *found = false, and OK, if it does not exist.
+  Status ReadNextWalObject(bool* found);
   void ReplicaThread();
   // REQUIRES: mutex_ held; released while it lists. OK if no manifest is
   // newer than the last one of this writer, Fenced if one is: another writer

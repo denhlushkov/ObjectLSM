@@ -334,8 +334,8 @@ struct Options {
     // Stores: NewMemObjectStore, NewLocalObjectStore and NewS3ObjectStore
     // (include/lsm/s3_object_store.h; 9.2, item 31).
     // object_gc_delay_ms: how long garbage waits before it is deleted (9.2,
-    // item 32); read_only, replica_refresh_ms, checkpoint: replicas (9.2,
-    // items 33, 34). A disk cache is a wrapper of a store,
+    // item 32); read_only, replica_refresh_ms, replica_min_refresh_ms,
+    // checkpoint: replicas (9.2, items 33, 34, 42). A disk cache is a wrapper of a store,
     // NewCachedObjectStore (9.2, item 37).
 };
 
@@ -1106,7 +1106,7 @@ Each decision is checked by the test named with it.
     run beside the writer. `Open` reads the newest manifest, opens its
     tables and builds a MemTable from the WAL objects from the start of the
     WAL. Every `replica_refresh_ms` (1,000 by default, up to an hour; 0:
-    only on `Refresh`) the replica lists `manifest/` after its own: if there
+    only on `Refresh`; item 42 made the interval variable) the replica lists `manifest/` after its own: if there
     is a newer one, it moves to the newest, opens the new tables, keeps the
     shared ones open and builds the MemTable again from the WAL objects it
     has already read; then it reads the WAL objects after the last one read.
@@ -1328,6 +1328,28 @@ Each decision is checked by the test named with it.
     `…FailedPartCancelsTheRetriesOfTheOthers`,
     `…UploadIsAbortedOnlyOnceNoPartIsUnderWay`, `Md5Test.*`,
     `Base64EncodeTest.*`, `S3XmlTest.*`).
+42. **Cheaper polling by replicas (`Options::replica_min_refresh_ms`,
+    extension; [OBJECT_STORE.md](OBJECT_STORE.md), 8.2).** A catch-up in the
+    background made two listings, `manifest/` and `wal/`, also when nothing
+    was new. Now it lists `manifest/` and asks for the next WAL object by its
+    key: ids have no gaps, so NotFound means that there is none yet. After
+    16 objects it lists the rest, since a catch-up holds the mutex and must
+    end even if the writer uploads as fast as the replica reads. The other
+    choice, to list `wal/` and ask for the next manifest by key, was refused:
+    a late replica may find that manifest deleted, and would then take its
+    old state for the newest one. A GET cannot tell a lost WAL object from
+    one that is not written, so `Open` and `Refresh` list `wal/` as before
+    and report `Corruption`; the background thread ignored that error
+    already. The interval starts at `replica_min_refresh_ms`, doubles with
+    each catch-up that finds nothing or fails, and starts over after a
+    change. `replica_refresh_ms` is its upper bound, because the writer's
+    `object_gc_delay_ms` must exceed the interval. Both are 1,000 by default,
+    so nothing gets staler unless the application asks for it
+    (`ReplicaTest.CatchUpInTheBackgroundListsOnlyManifests`,
+    `…ManyNewWalObjectsAreListedInTheBackground`,
+    `…IntervalGrowsWhileNothingChanges`,
+    `…IntervalStaysWithinReplicaRefreshMs`,
+    `…LostWalObjectIsCorruptionAndTheStateStays`).
 
 ### 9.3. Binary formats
 

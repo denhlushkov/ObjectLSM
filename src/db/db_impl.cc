@@ -112,6 +112,11 @@ Status ValidateOptions(const Options& o) {
     return Status::InvalidArgument(
         "replica_refresh_ms must be in [0, 3600000]");
   }
+  if (o.replica_min_refresh_ms < 1 ||
+      o.replica_min_refresh_ms > kMaxReplicaRefreshMs) {
+    return Status::InvalidArgument(
+        "replica_min_refresh_ms must be in [1, 3600000]");
+  }
   if (o.read_only && o.error_if_exists) {
     return Status::InvalidArgument(
         "read_only opens a database that exists: error_if_exists is off");

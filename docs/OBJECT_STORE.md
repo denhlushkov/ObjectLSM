@@ -769,6 +769,7 @@ options.object_store = store.get();
 options.object_prefix = "databases/orders/";
 options.read_only = true;
 options.replica_refresh_ms = 1000;  // the default; 0: only on Refresh()
+options.replica_min_refresh_ms = 1000;  // the default
 std::unique_ptr<lsm::StorageEngine> replica;
 s = lsm::StorageEngine::Open("", options, &replica);
 ```
@@ -779,11 +780,26 @@ run beside the writer, on any machine
 
 - **`Open`** reads the newest manifest, opens its tables, and builds a
   MemTable from the WAL objects from the manifest's WAL start on.
-- **It catches up** every `replica_refresh_ms`, and on `Refresh`. It lists
+- **It catches up** in the background, and on `Refresh`. It lists
   `manifest/` after its own; if there is a newer one, it follows the newest:
   it opens the new tables, keeps open those it shares with the old state,
   and builds its MemTable again from the WAL objects it has read. Then it
   reads the WAL objects after the last one it read.
+- **One listing.** At S3 a listing costs about as much as twelve GETs. The ids
+  of WAL objects have no gaps, so in the background the replica does not list
+  `wal/`: it asks for the next object by its key, until there is none. After
+  16 objects it lists the rest, so that a catch-up ends however fast the
+  writer uploads. A GET that finds nothing cannot tell a lost object from one
+  not written yet, so `Open` and `Refresh` still list `wal/`, and report a
+  lost object as `Corruption`. `manifest/` is always listed: a late replica
+  may find the manifest after its own deleted already.
+- **The interval** is `replica_min_refresh_ms` after a catch-up that found
+  something new, and doubles after each one that did not, up to
+  `replica_refresh_ms`. The two are equal by default, so the interval is
+  fixed until the application raises `replica_refresh_ms`: say 30 s for a
+  database that is quiet for hours. A write after a quiet period may then
+  stay unseen that long, and the writer's `object_gc_delay_ms` must exceed
+  it.
 - **Sequence numbers** are not in the WAL: a write gets the next number
   after the last write of its manifest, at the replica as at the writer. A
   replica publishes a new last number only with the state that holds it, so
@@ -795,7 +811,7 @@ run beside the writer, on any machine
   Iterators keep their state across catch-ups.
 - **A late replica** finds a WAL object or a table deleted. Then a newer
   manifest exists, and it follows that one instead. The writer's
-  `object_gc_delay_ms` must be longer than the refresh interval and than
+  `object_gc_delay_ms` must be longer than `replica_refresh_ms` and than
   the longest read of a replica; a read that still finds a table gone fails
   with `Corruption`, naming it.
 - After a takeover, a replica follows the new writer. Writes,
@@ -941,7 +957,8 @@ options.object_store = cached.get();
 | Operation | Requests |
 |---|---|
 | Garbage collection | a DELETE per table and per manifest; for a range of WAL objects, a listing and a DELETE per object with writes |
-| A replica catching up | two listings (`manifest/`, `wal/`) every `replica_refresh_ms`; a GET per new WAL object; for a new manifest, a GET, and one GET per new table (5.3) |
+| A replica catching up in the background | a listing of `manifest/` and a GET that finds no WAL object, every `replica_min_refresh_ms` to `replica_refresh_ms`; a GET per new WAL object, and a listing of `wal/` if there are 16 or more; for a new manifest, a GET, and one GET per new table (5.3) |
+| `Refresh` | the same, but always a listing of `wal/`, and no GET that finds nothing |
 | `CreateCheckpoint` | a flush, a PUT, a listing of `manifest/` |
 | `DeleteCheckpoint` | a DELETE; through the writer, a listing of `checkpoint/` and a GET of each checkpoint it does not know |
 | `ListCheckpoints` | a listing of `checkpoint/` |
@@ -953,7 +970,7 @@ options.object_store = cached.get();
 ### 8.8. Limits of this phase
 
 - A replica learns of new writes by polling; a refresh interval of a
-  second costs two listings a second for each replica.
+  second costs a listing and a GET a second for each replica.
 - The delay of garbage collection counts on the clocks of the writers.
 - The disk cache starts empty after every restart (8.6).
 - A clone lives in the store of its source: a clone into another store

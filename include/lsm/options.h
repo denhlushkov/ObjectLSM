@@ -171,17 +171,25 @@ struct Options {
   // Opens a diskless database read-only, as a replica: Open takes nothing
   // over and writes nothing, and the writer goes on. The replica reads the
   // newest manifest and the WAL objects after it, and catches up with the
-  // writer every replica_refresh_ms, and on Refresh. It sees the writes
+  // writer at least every replica_refresh_ms, and on Refresh. It sees the writes
   // that the writer has uploaded: with sync_wal on the writer, every write
   // that returned. Put, Delete, Write, FlushMemTable and CompactAll return
   // NotSupported. Needs a diskless database: InvalidArgument otherwise, and
   // with error_if_exists.
   bool read_only = false;
-  // Of a replica: how often it catches up, in milliseconds. 0: only on
-  // Refresh. The writer's object_gc_delay_ms must be longer than this and
+  // Of a replica: the longest time, in milliseconds, between two catch-ups in
+  // the background. 0: only on Refresh. The writer's object_gc_delay_ms must be longer than this and
   // than the longest read of the replica, or a read may find a table gone.
   // [0, kMaxReplicaRefreshMs]
   int replica_refresh_ms = 1000;
+  // Of a replica: the time to the next catch-up after one that found
+  // something new. Each one that finds nothing (or fails) doubles it, up to
+  // replica_refresh_ms, so a replica of a quiet database costs few requests:
+  // one listing and one GET per catch-up. With the defaults the two are equal
+  // and the interval is fixed; to save requests raise replica_refresh_ms, the
+  // longest time that a write after a quiet period stays unseen. A value above
+  // replica_refresh_ms counts as that one. [1, kMaxReplicaRefreshMs]
+  int replica_min_refresh_ms = 1000;
   // Of a replica: opens this checkpoint (StorageEngine::CreateCheckpoint)
   // instead of the newest state: a state that never changes, whose tables
   // the writer keeps; Refresh does nothing. Empty: the newest state. Needs

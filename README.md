@@ -215,7 +215,8 @@ goes on, and objects that no state needs any more are deleted only
 them.
 
 ```cpp
-// A read-only replica: it follows the writer every replica_refresh_ms.
+// A read-only replica: it looks for changes at least every
+// replica_refresh_ms (1 s by default; 0: only on Refresh).
 lsm::Options replica = options;
 replica.read_only = true;
 s = lsm::StorageEngine::Open("", replica, &reader);

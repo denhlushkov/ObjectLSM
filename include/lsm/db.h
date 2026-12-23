@@ -147,7 +147,7 @@ class StorageEngine {
   virtual Status Close() = 0;
 
   // Of a read-only replica (Options::read_only): catches up with the writer
-  // now, as it does every replica_refresh_ms: reads the newest manifest and
+  // now, as it does in the background (Options::replica_refresh_ms): reads the newest manifest and
   // the WAL objects after the ones it has. A read that starts after Refresh
   // returned sees every write that the writer had uploaded when Refresh
   // started. Errors of the object store, and Corruption for a damaged or
