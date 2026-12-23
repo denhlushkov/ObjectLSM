@@ -1,7 +1,8 @@
 // An object store for fault injection and request accounting.
 //
 // FaultInjectionObjectStore wraps another store. Every request can fail:
-// a writer's Close (the write), GetRange, GetSize, List and Delete. A failed
+// a writer's Close (the write), GetRange, GetSize, List, Delete and
+// DeleteMany, which counts as one kDelete. A failed
 // write or delete either never reached the store (the default) or reached
 // it and lost its answer (SetLoseAnswers), the two outcomes the contract in
 // lsm/object_store.h allows for an IOError. Every request is counted, so a
@@ -28,7 +29,7 @@ enum class ObjectOp {
   kRead,   // GetRange (and so Get)
   kGetSize,
   kList,
-  kDelete,
+  kDelete,  // Delete, or a whole DeleteMany
 };
 inline constexpr size_t kObjectOpCount = 5;
 
@@ -66,8 +67,14 @@ class FaultInjectionObjectStore final : public ObjectStore {
     std::lock_guard<std::mutex> l(mu_);
     lose_answers_ = on;
   }
+  // DeleteMany deletes all objects but this one, which it names as failed;
+  // Delete fails for it. "" for none.
+  void SetUndeletable(const std::string& key) {
+    std::lock_guard<std::mutex> l(mu_);
+    undeletable_ = key;
+  }
   // Called before every request with its kind and key (the prefix for
-  // kList), e.g. to let another writer in first; outside the lock, on the
+  // kList, the first key for DeleteMany), e.g. to let another writer in first; outside the lock, on the
   // thread of the request. It may be set while requests run, on threads of
   // an engine for instance: a request under way then may still call the
   // hook it replaces.
@@ -84,6 +91,7 @@ class FaultInjectionObjectStore final : public ObjectStore {
     std::lock_guard<std::mutex> l(mu_);
     failing_.fill(false);
     lose_answers_ = false;
+    undeletable_.clear();
   }
 
   // --- Accounting -----------------------------------------------------------
@@ -150,7 +158,7 @@ class FaultInjectionObjectStore final : public ObjectStore {
 
   Status Delete(const std::string& key) override {
     const Fault fault = Begin(ObjectOp::kDelete, key);
-    if (fault == Fault::kDrop) {
+    if (fault == Fault::kDrop || (!key.empty() && key == Undeletable())) {
       return Status::IOError(key + ": injected delete fault");
     }
     Status s = target_->Delete(key);
@@ -159,6 +167,34 @@ class FaultInjectionObjectStore final : public ObjectStore {
       return Status::IOError(key + ": injected delete fault, answer lost");
     }
     return s;
+  }
+
+  Status DeleteMany(const std::vector<std::string>& keys,
+                    std::vector<std::string>* failed) override {
+    if (keys.empty()) {
+      return target_->DeleteMany(keys, failed);  // no request
+    }
+    const Fault fault = Begin(ObjectOp::kDelete, keys.front());
+    if (fault == Fault::kNone) {
+      const std::string undeletable = Undeletable();
+      std::vector<std::string> others = keys;
+      const bool refused =
+          !undeletable.empty() && std::erase(others, undeletable) > 0;
+      Status s = target_->DeleteMany(others, failed);
+      if (refused && failed != nullptr) {
+        failed->push_back(undeletable);
+      }
+      return s.ok() && refused
+                 ? Status::IOError(undeletable + ": injected delete fault")
+                 : s;
+    }
+    if (fault == Fault::kLoseAnswer) {
+      target_->DeleteMany(keys, nullptr).IgnoreError();
+    }
+    if (failed != nullptr) {
+      *failed = keys;
+    }
+    return Status::IOError(keys.front() + ": injected delete fault");
   }
 
  private:
@@ -232,6 +268,11 @@ class FaultInjectionObjectStore final : public ObjectStore {
     return lose_answers_ && changes ? Fault::kLoseAnswer : Fault::kDrop;
   }
 
+  std::string Undeletable() const {
+    std::lock_guard<std::mutex> l(mu_);
+    return undeletable_;
+  }
+
   using Hook = std::function<void(ObjectOp, const std::string&)>;
 
   ObjectStore* const target_;
@@ -242,6 +283,7 @@ class FaultInjectionObjectStore final : public ObjectStore {
   uint64_t fail_at_ = 0;
   bool injected_ = false;
   bool lose_answers_ = false;
+  std::string undeletable_;
   std::array<bool, kObjectOpCount> failing_{};
   std::array<uint64_t, kObjectOpCount> requests_{};
   uint64_t bytes_written_ = 0;

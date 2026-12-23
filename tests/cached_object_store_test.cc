@@ -264,6 +264,34 @@ TEST_F(DiskCacheTest, WriteAndDeleteDropTheChunksOfTheKey) {
   EXPECT_EQ(Reads(), 3u);  // k.sst, other.sst, and k.sst once deleted
 }
 
+TEST_F(DiskCacheTest, DeleteManyIsOneRequestAndDropsTheChunks) {
+  for (const char* key : {"a.sst", "b.sst", "other.sst", "plain"}) {
+    ASSERT_OK(base_->Put(key, Pattern(150)));
+  }
+  Open();
+  GetOrDie("a.sst");
+  GetOrDie("b.sst");
+  GetOrDie("other.sst");
+  EXPECT_EQ(ChunkFiles().size(), 6u);
+  std::vector<std::string> failed;
+  ASSERT_OK(cache_->DeleteMany({"a.sst", "plain", "b.sst"}, &failed));
+  EXPECT_TRUE(failed.empty());
+  EXPECT_EQ(store_->requests(ObjectOp::kDelete), 1u);
+  EXPECT_EQ(ChunkFiles().size(), 2u);
+  std::string data;
+  for (const char* key : {"a.sst", "b.sst", "plain"}) {
+    EXPECT_NOT_FOUND(cache_->Get(key, &data)) << key;
+  }
+
+  // A deletion that failed may have taken effect: the chunks go as well.
+  store_->SetFailing(ObjectOp::kDelete, true);
+  EXPECT_IO_ERROR(cache_->DeleteMany({"other.sst"}, &failed));
+  EXPECT_EQ(failed, std::vector<std::string>{"other.sst"});
+  EXPECT_TRUE(ChunkFiles().empty());
+  EXPECT_EQ(GetOrDie("other.sst"), Pattern(150));
+  EXPECT_EQ(ChunkFiles().size(), 2u);  // and it is cached again
+}
+
 TEST_F(DiskCacheTest, FailedWriteDropsTheChunksAndKeepsNone) {
   ASSERT_OK(base_->Put("k.sst", Pattern(250)));
   Open();

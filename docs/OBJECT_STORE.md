@@ -123,6 +123,9 @@ class ObjectStore {
   Status List(const std::string& prefix, const std::string& start_after,
               std::vector<ObjectInfo>* result);
   Status Delete(const std::string& key);
+  // by default a Delete for each key; S3 takes 1000 at once
+  Status DeleteMany(const std::vector<std::string>& keys,
+                    std::vector<std::string>* failed);
   // helpers: Put (a whole object), Get (a whole object)
 };
 ```
@@ -147,7 +150,8 @@ The header states it in full; the points that shape the engine are:
   taken effect. Over a network this cannot be avoided, so the interface says
   it, and the fault-injecting store in the tests produces it.
 - **Idempotent deletes.** Deleting a missing object succeeds, so a retry is
-  harmless.
+  harmless. `DeleteMany` is not atomic: after an error it goes on with the
+  other objects, and names those that failed.
 - **Keys** are 1 to 1024 bytes of valid UTF-8 without control characters,
   as in S3. `List` returns keys in byte order.
 
@@ -581,11 +585,12 @@ s = lsm::CheckConditionalWrites(*store, "databases/orders/.check");
 | Call | Requests |
 |---|---|
 | A write of up to `part_size` bytes (16 MiB) | `PUT`; with `If-None-Match: *` for `kIfAbsent` |
-| A larger write | `POST ?uploads`, then a `PUT ?partNumber&uploadId` for each part as the writer streams, then `POST ?uploadId` that completes it (with `If-None-Match: *` for `kIfAbsent`); `DELETE ?uploadId` if it fails or the writer is abandoned |
+| A larger write | `POST ?uploads`, then a `PUT ?partNumber&uploadId` for each part as the writer streams, up to `upload_parallelism` (4) at a time, then `POST ?uploadId` that completes it (with `If-None-Match: *` for `kIfAbsent`); `DELETE ?uploadId` if it fails or the writer is abandoned |
 | `GetRange` | `GET` with `Range`; `HEAD` for 0 bytes; a range past the end is empty |
 | `GetSize` | `HEAD` |
 | `List` | `ListObjectsV2` with `start-after` and `encoding-type=url`, one request per 1000 keys |
 | `Delete` | `DELETE` |
+| `DeleteMany` | `POST ?delete` (`DeleteObjects`), one request per 1000 keys; `DELETE` for a single key |
 
 Answers map to statuses: 404 of a read is `NotFound` (unless the bucket is
 missing), 412 is `AlreadyExists`, 501 is `NotSupported`, and the rest is
@@ -594,6 +599,30 @@ S3's `<Error>` document. Keys go into the path percent-encoded as they are,
 so `a/../b` is a key of its own. Answers are not trusted: a range longer
 than asked for, a listing out of order or that does not advance, a missing
 `Content-Length`, `UploadId` or `ETag` are `IOError`.
+
+**Parallel parts.** Each part under way has a thread of its writer, and an
+`Append` that has another part ready waits for room. The first part that
+fails cancels the retries of the others and fails the writer: a later
+`Append`, or `Close`. An upload is aborted only once no request for a part
+is under way, because S3 may keep a part that arrives after the abort. With
+`upload_parallelism` = 1 the parts go one after another on the caller's
+thread.
+
+**Deleting many objects.** S3 demands the `Content-MD5` of a `DeleteObjects`
+request ([src/util/md5.cc](../src/util/md5.cc)). It answers 200 and names
+the objects that it did not delete, each with a code: the store tries those
+with a code of 7.3 again, in a smaller request after a wait, and reports the
+others. A service without the request (405 or 501) gets a `DELETE` for each
+key, and the store asks it no more. XML cannot hold U+FFFE and U+FFFF, so an
+object with one of them in its key is deleted by itself.
+
+**Unsigned bodies.** By default the signature covers the SHA-256 of the
+body, so S3 refuses a body that was damaged on the way. With `sign_payload`
+off a request names `UNSIGNED-PAYLOAD` instead, which saves hashing every
+byte that is uploaded. TLS alone protects the body then, so
+`NewS3ObjectStore` takes the option only for an `https` endpoint; that is a
+rule of this library. Whatever damages a body before TLS does shows later,
+by the checksums of the engine's formats.
 
 ### 7.3. Retries
 
@@ -629,8 +658,9 @@ than asked for, a listing out of order or that does not advance, a missing
 
 ### 7.5. Limits of this phase
 
-- At most 10,000 parts: 156 GiB with the default parts. A writer holds one
-  part in memory.
+- At most 10,000 parts: 156 GiB with the default parts. A writer holds the
+  parts under way in memory, and the one it fills: 80 MiB with the defaults,
+  for an object that large.
 - A read returns its range in memory; there is no streaming read.
 - Credentials are static or come from `credentials_provider` before each
   request; reading them from the environment, files or instance metadata is
@@ -638,23 +668,28 @@ than asked for, a listing out of order or that does not advance, a missing
 - No server-side encryption options and no checksums of downloads beyond
   those of the engine's own formats (every table block, manifest and WAL
   record has a CRC32). Uploads are protected by the SHA-256 of the body
-  that the signature covers.
+  that the signature covers, unless `sign_payload` is off.
 
 ### 7.6. Tests
 
-- [tests/s3_protocol_test.cc](../tests/s3_protocol_test.cc): SHA-256 and
-  HMAC with known answers (RFC 4231), the Signature V4 examples of the S3
+- [tests/s3_protocol_test.cc](../tests/s3_protocol_test.cc): SHA-256,
+  HMAC (RFC 4231), MD5 (RFC 1321) and Base64 (RFC 4648) with known answers,
+  the Signature V4 examples of the S3
   documentation, the canonical request, URL encoding, dates, the XML
   parser and each S3 document.
 - [tests/fake_s3.h](../tests/fake_s3.h): a fake S3 service in memory. It
-  checks the signature and body hash of every request and the clock skew,
-  and keeps the rules the store relies on: conditional writes, multipart
-  uploads (part sizes and order), ranges, listing pages, missing buckets.
+  checks the signature of every request, the hash of its body or that an
+  unsigned one came over `https`, and the clock skew, and keeps the rules the
+  store relies on: conditional writes, multipart uploads (part sizes and
+  order), ranges, listing pages, `DeleteObjects` (its `Content-MD5`, the
+  limit of 1000 keys, objects it refuses to delete), missing buckets.
   It can refuse a request, lose its answer, or answer 500, 503 `SlowDown`
   or an `<Error>` in a 200.
 - [tests/s3_object_store_test.cc](../tests/s3_object_store_test.cc): the
   requests of each call, multipart uploads (abandoned, failed, completed
-  twice), retries and their waits, lost answers, a clock that is off,
+  twice, their parts in parallel), deletions of many objects (in batches,
+  partly refused, on a service without them), signed and unsigned bodies,
+  retries and their waits, lost answers, a clock that is off,
   credentials that change, the statuses of error answers, answers that
   cannot be trusted, the part limit, `CheckConditionalWrites`. With
   libcurl, the same service over TCP
@@ -707,6 +742,8 @@ process reads it):
   writer recorded.
 - **A thread deletes** what is due, outside the mutex, and sleeps until the
   next entry is due, at most a minute. `Close` deletes what is due as well.
+  All that is due goes in one `DeleteMany`, which on S3 is one request per
+  1000 objects.
 - **Not before the check.** The garbage that a manifest adds waits until
   the writer has listed `manifest/` after it and found no newer one (6.3):
   until then another writer may have taken over, and use it.
@@ -715,7 +752,8 @@ process reads it):
   again every 100 ms.
 - **Not while uploaded.** A WAL object whose upload is in flight is not
   deleted: the upload would create it again.
-- A failed delete is tried again a second later. An entry that names what
+- A failed delete is tried again a second later; an object that cannot be
+  deleted keeps no other one. An entry that names what
   the state uses (the engine never writes one) is dropped, and nothing is
   deleted for it.
 - The clocks of the writers that follow one another should agree to well

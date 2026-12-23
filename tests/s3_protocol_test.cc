@@ -1,5 +1,5 @@
 // The protocol pieces of the S3 store, against published answers: SHA-256
-// (FIPS 180-4 examples), HMAC-SHA256 (RFC 4231), Signature Version 4 (the
+// (FIPS 180-4 examples), HMAC-SHA256 (RFC 4231), MD5 (RFC 1321), Signature Version 4 (the
 // examples of the S3 documentation), the URI encoding and dates around it,
 // and the XML of S3's answers.
 #include <gtest/gtest.h>
@@ -11,6 +11,7 @@
 #include "objstore/s3_signer.h"
 #include "objstore/s3_xml.h"
 #include "test_util.h"
+#include "util/md5.h"
 #include "util/random.h"
 #include "util/sha256.h"
 
@@ -83,6 +84,56 @@ TEST(HmacSha256Test, KeysAtTheBlockSize) {
 TEST(HexEncodeTest, LowerCaseTwoDigitsPerByte) {
   EXPECT_EQ(HexEncode(std::string("\x00\x0f\xa0\xff", 4)), "000fa0ff");
   EXPECT_EQ(HexEncode(""), "");
+}
+
+std::string Md5Hex(std::string_view data) {
+  const Md5Digest digest = Md5Of(data);
+  return HexEncode(
+      {reinterpret_cast<const char*>(digest.data()), digest.size()});
+}
+
+TEST(Md5Test, KnownAnswers) {
+  // RFC 1321, appendix A.5.
+  EXPECT_EQ(Md5Hex(""), "d41d8cd98f00b204e9800998ecf8427e");
+  EXPECT_EQ(Md5Hex("a"), "0cc175b9c0f1b6a831c399e269772661");
+  EXPECT_EQ(Md5Hex("abc"), "900150983cd24fb0d6963f7d28e17f72");
+  EXPECT_EQ(Md5Hex("message digest"), "f96b697d7cb7938d525a2f31aaf161d0");
+  EXPECT_EQ(Md5Hex("abcdefghijklmnopqrstuvwxyz"),
+            "c3fcd3d76192e4007dfb496cca67e13b");
+  EXPECT_EQ(
+      Md5Hex("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"),
+      "d174ab98d277d9f5a5611c2c9f419d9f");
+  EXPECT_EQ(Md5Hex("1234567890123456789012345678901234567890123456789012345678"
+                   "9012345678901234567890"),
+            "57edf4a22be3c955ac49da2e2107b67a");
+}
+
+TEST(Md5Test, LengthsAroundABlock) {
+  // Known answers from Python's hashlib, of bytes 0, 1, 2, ...
+  std::string data;
+  for (int i = 0; i < 128; ++i) {
+    data.push_back(static_cast<char>(i));
+  }
+  EXPECT_EQ(Md5Hex(data.substr(0, 55)), "6912ee65fff2d9f9ce2508cddf8bcda0");
+  EXPECT_EQ(Md5Hex(data.substr(0, 56)), "51fdd1acda72405dfdfa03fcb85896d7");
+  EXPECT_EQ(Md5Hex(data.substr(0, 63)), "48a6295221902e8e0938f773a7185e72");
+  EXPECT_EQ(Md5Hex(data.substr(0, 64)), "b2d3f56bc197fd985d5965079b5e7148");
+  EXPECT_EQ(Md5Hex(data.substr(0, 65)), "8bd7053801c768420faf816fadba971c");
+  EXPECT_EQ(Md5Hex(data.substr(0, 119)), "1c772251899a7ff007400b888d6b2042");
+  EXPECT_EQ(Md5Hex(data.substr(0, 120)), "b7ba1efc6022e9ed272f00b8831e26e6");
+  EXPECT_EQ(Md5Hex(data.substr(0, 128)), "37eff01866ba3f538421b30b7cbefcac");
+}
+
+TEST(Base64EncodeTest, KnownAnswers) {
+  // RFC 4648, section 10.
+  EXPECT_EQ(s3::Base64Encode(""), "");
+  EXPECT_EQ(s3::Base64Encode("f"), "Zg==");
+  EXPECT_EQ(s3::Base64Encode("fo"), "Zm8=");
+  EXPECT_EQ(s3::Base64Encode("foo"), "Zm9v");
+  EXPECT_EQ(s3::Base64Encode("foob"), "Zm9vYg==");
+  EXPECT_EQ(s3::Base64Encode("fooba"), "Zm9vYmE=");
+  EXPECT_EQ(s3::Base64Encode("foobar"), "Zm9vYmFy");
+  EXPECT_EQ(s3::Base64Encode("\xfb\xff\xbf"), "+/+/");
 }
 
 // ------------------------------------------------- encodings and dates
@@ -462,6 +513,49 @@ TEST(S3XmlTest, CompleteMultipartUploadBodyListsThePartsInOrder) {
             "<Part><PartNumber>1</PartNumber><ETag>&quot;a&quot;</ETag></Part>"
             "<Part><PartNumber>2</PartNumber><ETag>b&amp;</ETag></Part>"
             "</CompleteMultipartUpload>");
+}
+
+TEST(S3XmlTest, DeleteObjectsBodyIsQuietAndEscapesTheKeys) {
+  EXPECT_EQ(s3::DeleteObjectsBody({"a/1", "b&<"}),
+            "<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+            "<Quiet>true</Quiet>"
+            "<Object><Key>a/1</Key></Object>"
+            "<Object><Key>b&amp;&lt;</Key></Object></Delete>");
+}
+
+TEST(S3XmlTest, XmlHasNoPlaceForTwoCharacters) {
+  EXPECT_TRUE(s3::XmlCanHoldKey("a&<\xe6\x97\xa5"));
+  EXPECT_TRUE(s3::XmlCanHoldKey("\xef\xbf\xbd"));    // U+FFFD
+  EXPECT_FALSE(s3::XmlCanHoldKey("x\xef\xbf\xbe"));  // U+FFFE
+  EXPECT_FALSE(s3::XmlCanHoldKey("\xef\xbf\xbfx"));  // U+FFFF
+}
+
+TEST(S3XmlTest, DeleteResult) {
+  std::vector<s3::DeleteError> errors = {{"stale", "", ""}};
+  ASSERT_OK(s3::ParseDeleteResult("<DeleteResult/>", &errors));
+  EXPECT_TRUE(errors.empty());
+  ASSERT_OK(s3::ParseDeleteResult(
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+      "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+      "<Deleted><Key>a</Key></Deleted>"
+      "<Error><Key>b&amp;</Key><Code>AccessDenied</Code>"
+      "<Message>Access Denied</Message></Error>"
+      "<Error><Key>c</Key></Error></DeleteResult>",
+      &errors));
+  ASSERT_EQ(errors.size(), 2u);
+  EXPECT_EQ(errors[0].key, "b&");
+  EXPECT_EQ(errors[0].code, "AccessDenied");
+  EXPECT_EQ(errors[0].message, "Access Denied");
+  EXPECT_EQ(errors[1].key, "c");
+  EXPECT_EQ(errors[1].code, "");
+  for (const char* bad :
+       {"", "<Error><Code>x</Code></Error>", "<DeleteResult>",
+        "<DeleteResult><Error><Code>x</Code></Error></DeleteResult>",
+        "<DeleteResult><Error><Key></Key></Error></DeleteResult>"}) {
+    errors = {{"stale", "", ""}};
+    EXPECT_CORRUPTION(s3::ParseDeleteResult(bad, &errors)) << bad;
+    EXPECT_TRUE(errors.empty());
+  }
 }
 
 }  // namespace

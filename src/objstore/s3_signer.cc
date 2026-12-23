@@ -174,6 +174,25 @@ bool UriDecode(std::string_view text, bool plus_is_space, std::string* out) {
   return true;
 }
 
+std::string Base64Encode(std::string_view bytes) {
+  static constexpr std::string_view kDigits =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve((bytes.size() + 2) / 3 * 4);
+  for (size_t i = 0; i < bytes.size(); i += 3) {
+    const size_t n = std::min<size_t>(3, bytes.size() - i);
+    uint32_t group = 0;
+    for (size_t k = 0; k < 3; ++k) {
+      group = group << 8 | (k < n ? static_cast<uint8_t>(bytes[i + k]) : 0u);
+    }
+    // n bytes fill n + 1 digits.
+    for (size_t k = 0; k < 4; ++k) {
+      out.push_back(k <= n ? kDigits[group >> (18 - 6 * k) & 63] : '=');
+    }
+  }
+  return out;
+}
+
 std::string AmzDate(int64_t seconds) {
   const int64_t days =
       seconds >= 0 ? seconds / 86400 : (seconds - 86399) / 86400;

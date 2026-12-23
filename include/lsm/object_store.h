@@ -26,8 +26,8 @@
 //    for one key, at most one succeeds; the others fail with AlreadyExists
 //    and change nothing. A write in kIfAbsent mode to a key that names an
 //    object when it closes fails the same way.
-//  * A missing object: GetRange and GetSize fail with NotFound. Delete
-//    succeeds: deleting is idempotent, so a retried delete is harmless.
+//  * A missing object: GetRange and GetSize fail with NotFound. Delete and
+//    DeleteMany succeed: deleting is idempotent, so a retried delete is harmless.
 //  * Lost answers. A write or delete that fails with IOError may still have
 //    taken effect: the request may have reached the store while its answer
 //    was lost. A caller that must know reads back. In particular, a retried
@@ -106,6 +106,18 @@ class ObjectStore {
                       std::vector<ObjectInfo>* result) = 0;
 
   virtual Status Delete(const std::string& key) = 0;
+
+  // Deletes several objects, in fewer requests where the store can: S3 takes
+  // 1000 keys at once. Here it calls Delete for each key; a store that
+  // passes its calls on to another should pass this one on too.
+  //
+  // Not atomic. OK if every object is gone. InvalidArgument if a key is
+  // invalid by the rules above; nothing is deleted then. After any other
+  // error the first one is returned, and the rest of the objects are deleted
+  // all the same. *failed, if not null, is replaced with the keys whose
+  // deletion failed; as with Delete, such an object may be gone or not.
+  virtual Status DeleteMany(const std::vector<std::string>& keys,
+                            std::vector<std::string>* failed);
 
   // Helpers built on the calls above.
   //

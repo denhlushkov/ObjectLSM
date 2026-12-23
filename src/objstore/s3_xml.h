@@ -1,6 +1,7 @@
 // The XML of S3: a small parser for the documents S3 answers with (a
-// listing, an error, the start of a multipart upload), and the one document
-// the store sends (the parts of a multipart upload). The answers come over
+// listing, an error, the start of a multipart upload, the errors of a
+// deletion), and the documents the store sends (the parts of a multipart
+// upload, the keys to delete). The answers come over
 // the network, so the parser takes any bytes: a document it cannot read is
 // Corruption (fuzz/s3_xml_fuzzer.cc).
 #pragma once
@@ -67,5 +68,25 @@ Status ParseInitiateMultipartUpload(std::string_view body,
 
 // The body of CompleteMultipartUpload: parts 1, 2, ... with these ETags.
 std::string CompleteMultipartUploadBody(const std::vector<std::string>& etags);
+
+// Whether an XML document can hold a valid object key as text: XML has no
+// U+FFFE and no U+FFFF, not even as a character reference.
+bool XmlCanHoldKey(std::string_view key);
+
+// The body of DeleteObjects for these keys, which XmlCanHoldKey allows. It
+// asks for a quiet answer, which names only the keys that were not deleted.
+std::string DeleteObjectsBody(const std::vector<std::string>& keys);
+
+// An object that DeleteObjects did not delete.
+struct DeleteError {
+  std::string key;
+  std::string code;
+  std::string message;
+};
+
+// The errors of a DeleteResult; Corruption if body is none, or if an error
+// names no key.
+Status ParseDeleteResult(std::string_view body,
+                         std::vector<DeleteError>* errors);
 
 }  // namespace lsm::s3

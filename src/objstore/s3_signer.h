@@ -14,6 +14,10 @@
 
 namespace lsm::s3 {
 
+// What a request names instead of the hash of its body if the signature does
+// not cover the body.
+inline constexpr std::string_view kUnsignedPayload = "UNSIGNED-PAYLOAD";
+
 // The payload hash of a request without a body.
 inline constexpr std::string_view kEmptyPayloadHash =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -26,6 +30,9 @@ std::string UriEncode(std::string_view text, bool keep_slash);
 // Decodes "%XX" escapes, and "+" as a space if plus_is_space. False if an
 // escape is malformed.
 bool UriDecode(std::string_view text, bool plus_is_space, std::string* out);
+
+// Base64 with padding (RFC 4648, section 4).
+std::string Base64Encode(std::string_view bytes);
 
 // "20130524T000000Z" for a time in seconds since the Unix epoch, in UTC.
 std::string AmzDate(int64_t seconds);
@@ -59,9 +66,9 @@ std::string Signature(std::string_view secret_access_key,
                       std::string_view canonical_request);
 
 // Signs the request: adds x-amz-date, x-amz-content-sha256 (payload_hash,
-// the hexadecimal SHA-256 of the body), x-amz-security-token if the
-// credentials have a session token, and Authorization, which covers every
-// header of the request. The request must have a "host" header and an
+// the hexadecimal SHA-256 of the body, or kUnsignedPayload),
+// x-amz-security-token if the credentials have a session token, and
+// Authorization, which covers every header of the request. The request must have a "host" header and an
 // absolute URL.
 void SignRequest(const S3Credentials& credentials, std::string_view region,
                  int64_t now, std::string_view payload_hash,

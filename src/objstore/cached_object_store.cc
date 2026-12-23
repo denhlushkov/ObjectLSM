@@ -184,6 +184,21 @@ class CachedStore final : public CachedObjectStore {
     return s;
   }
 
+  Status DeleteMany(const std::vector<std::string>& keys,
+                    std::vector<std::string>* failed) override {
+    std::vector<std::pair<const std::string*, uint64_t>> changes;
+    for (const std::string& key : keys) {
+      if (cacheable_(key)) {
+        changes.emplace_back(&key, BeginChange(key));
+      }
+    }
+    const Status s = store_->DeleteMany(keys, failed);
+    for (const auto& [key, generation] : changes) {
+      EndChange(*key, generation, nullptr, 0);
+    }
+    return s;
+  }
+
   DiskCacheStats GetStats() const override {
     std::lock_guard<std::mutex> l(mu_);
     DiskCacheStats stats = stats_;

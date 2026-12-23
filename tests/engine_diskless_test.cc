@@ -22,6 +22,7 @@
 #include "crash_workload.h"
 #include "db/filename.h"
 #include "db/object_log.h"
+#include "db/table_store.h"
 #include "db/version_edit.h"
 #include "engine_fixtures.h"
 #include "fault_env.h"
@@ -526,6 +527,54 @@ TEST_F(DisklessTest, FailedDeletionIsTriedAgain) {
   faults_.SetFailing(ObjectOp::kDelete, false);
   EXPECT_TRUE(
       Eventually([&] { return TableObjects(store_.get()).count(table) == 0; }));
+  EXPECT_EQ(ScanAll(db_.get()), model_);
+}
+
+// All that is due goes in one call of the store, and an object that cannot
+// be deleted keeps no other one.
+TEST_F(DisklessTest, GarbageIsDeletedTogether) {
+  test::TurnOffAutomaticCompaction(&options_);
+  OneTablePerFlush();
+  options_.object_gc_delay_ms = 3600000;
+  Open();
+  constexpr int kFlushes = 6;
+  for (int i = 0; i < kFlushes; ++i) {
+    Fill(100, 40, static_cast<uint64_t>(i) + 1);
+    ASSERT_OK(db_->FlushMemTable());
+  }
+  const std::set<uint64_t> tables = TableObjects(store_.get());
+  ASSERT_EQ(tables.size(), static_cast<size_t>(kFlushes));
+  ASSERT_OK(db_->CompactAll());
+  EXPECT_EQ(faults_.requests(ObjectOp::kDelete), 0u);
+  ASSERT_OK(db_->Close());
+  const size_t before = SaveObjects(store_.get()).size();
+
+  const uint64_t stuck = *tables.begin();
+  const auto old_tables = [&] {
+    std::set<uint64_t> left;
+    for (const uint64_t table : TableObjects(store_.get())) {
+      if (tables.count(table) > 0) {
+        left.insert(table);
+      }
+    }
+    return left;
+  };
+  faults_.SetUndeletable(TableObjectKey(kPrefix, FileNumber(stuck)));
+  faults_.ResetCounters();
+  options_.object_gc_delay_ms = 0;
+  Open();
+  EXPECT_TRUE(
+      Eventually([&] { return old_tables() == std::set<uint64_t>{stuck}; }));
+  // The tables, and a manifest and WAL objects for each flush: one request
+  // for what the first session left, one for the manifest before this one,
+  // and a retry of the stuck table a second later.
+  EXPECT_GE(before - SaveObjects(store_.get()).size(),
+            static_cast<size_t>(2 * kFlushes));
+  EXPECT_LE(faults_.requests(ObjectOp::kDelete), 4u);
+  EXPECT_EQ(ScanAll(db_.get()), model_);
+
+  faults_.SetUndeletable("");
+  EXPECT_TRUE(Eventually([&] { return old_tables().empty(); }));
   EXPECT_EQ(ScanAll(db_.get()), model_);
 }
 

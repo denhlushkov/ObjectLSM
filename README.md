@@ -183,7 +183,10 @@ options.object_store = store.get();
 ```
 
 The store signs its requests with Signature V4, uploads large objects in
-parts, and retries what S3 asks it to retry, after random, growing waits.
+parts (four at a time, `S3Options::upload_parallelism`), deletes up to 1000
+objects per request, and retries what S3 asks it to retry, after random,
+growing waits. Over `https`, `S3Options::sign_payload = false` saves hashing
+the bodies.
 It sends them through libcurl when the build has it (`LSM_WITH_CURL`), or
 through any `lsm::HttpClient` passed in `S3Options::http`. A diskless
 database needs conditional writes (`If-None-Match: *`), which some

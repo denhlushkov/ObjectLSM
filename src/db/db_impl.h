@@ -206,10 +206,12 @@ class DBImpl final : public StorageEngine {
   // of the entry: a table that a read uses, WAL objects whose upload may be
   // running.
   bool GarbageEntryUsed(const GarbageEntry& entry);
-  // REQUIRES: mutex_ held; released while it deletes. False if an error
-  // left an object behind.
-  bool DeleteGarbage(std::unique_lock<std::mutex>& lock,
-                     const GarbageEntry& entry);
+  // REQUIRES: mutex_ held; released while it deletes. Deletes the objects of
+  // the entries, all in one call of the store, and returns the entries of
+  // which an error left an object behind.
+  std::vector<GarbageEntry> DeleteGarbage(
+      std::unique_lock<std::mutex>& lock,
+      const std::vector<GarbageEntry>& entries);
   void GarbageThread();
 
   // --- Checkpoints (db_checkpoint.cc) ---------------------------------------

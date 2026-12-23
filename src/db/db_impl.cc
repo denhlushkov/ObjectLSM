@@ -528,19 +528,20 @@ std::optional<std::chrono::milliseconds> DBImpl::CollectGarbage(
     }
   }
   versions_->SetGarbage(std::move(keep));
+  std::erase_if(due, [this](const GarbageEntry& entry) {
+    if (entry.kind != GarbageKind::kTable ||
+        !versions_->IsExternal(entry.first)) {
+      return false;
+    }
+    // Another database's table, which its origin keeps: a clone only
+    // forgets it.
+    versions_->ForgetExternalTable(FileNumber(entry.first));
+    return true;
+  });
   bool failed = false;
-  for (const GarbageEntry& entry : due) {
-    if (entry.kind == GarbageKind::kTable &&
-        versions_->IsExternal(entry.first)) {
-      // Another database's table, which its origin keeps: a clone only
-      // forgets it.
-      versions_->ForgetExternalTable(FileNumber(entry.first));
-      continue;
-    }
-    if (!DeleteGarbage(lock, entry)) {
-      versions_->AddGarbage(entry);  // tried again later
-      failed = true;
-    }
+  for (const GarbageEntry& entry : DeleteGarbage(lock, due)) {
+    versions_->AddGarbage(entry);  // tried again later
+    failed = true;
   }
   if (!ReleaseOrigins(lock)) {
     failed = true;
@@ -616,38 +617,69 @@ bool DBImpl::GarbageEntryUsed(const GarbageEntry& entry) {
   return false;
 }
 
-bool DBImpl::DeleteGarbage(std::unique_lock<std::mutex>& lock,
-                           const GarbageEntry& entry) {
+std::vector<GarbageEntry> DBImpl::DeleteGarbage(
+    std::unique_lock<std::mutex>& lock,
+    const std::vector<GarbageEntry>& entries) {
+  if (entries.empty()) {
+    return {};
+  }
   ObjectStore& store = *options_.object_store;
   const std::string& prefix = options_.object_prefix;
   lock.unlock();
-  Status s;
-  switch (entry.kind) {
-    case GarbageKind::kTable:
-      s = store.Delete(TableObjectKey(prefix, FileNumber(entry.first)));
-      break;
-    case GarbageKind::kManifest:
-      s = store.Delete(ManifestObjectKey(prefix, entry.first));
-      break;
-    case GarbageKind::kWal: {
-      // The objects with writes: fences stay, so that a writer that took
-      // the database over before this one fails to write their numbers.
-      std::vector<uint64_t> ids;
-      std::vector<uint64_t> sizes;
-      s = ListLogObjects(store, WalObjectDir(prefix),
-                         entry.first == 0 ? 0 : entry.first - 1, &ids, &sizes);
-      const uint64_t fence = FenceSize();
-      for (size_t i = 0; s.ok() && i < ids.size() && ids[i] <= entry.last;
-           ++i) {
-        if (sizes[i] != fence) {
-          s = store.Delete(WalObjectKey(prefix, ids[i]));
+  std::vector<std::string> keys;
+  std::vector<size_t> entry_of;            // of each key
+  std::vector<bool> left(entries.size());  // of each entry
+  const auto add = [&](size_t entry, std::string key) {
+    keys.push_back(std::move(key));
+    entry_of.push_back(entry);
+  };
+  for (size_t e = 0; e < entries.size(); ++e) {
+    const GarbageEntry& entry = entries[e];
+    switch (entry.kind) {
+      case GarbageKind::kTable:
+        add(e, TableObjectKey(prefix, FileNumber(entry.first)));
+        break;
+      case GarbageKind::kManifest:
+        add(e, ManifestObjectKey(prefix, entry.first));
+        break;
+      case GarbageKind::kWal: {
+        // The objects with writes: fences stay, so that a writer that took
+        // the database over before this one fails to write their numbers.
+        std::vector<uint64_t> ids;
+        std::vector<uint64_t> sizes;
+        const Status s = ListLogObjects(store, WalObjectDir(prefix),
+                                        entry.first == 0 ? 0 : entry.first - 1,
+                                        &ids, &sizes);
+        left[e] = !s.ok();
+        const uint64_t fence = FenceSize();
+        for (size_t i = 0; s.ok() && i < ids.size() && ids[i] <= entry.last;
+             ++i) {
+          if (sizes[i] != fence) {
+            add(e, WalObjectKey(prefix, ids[i]));
+          }
         }
+        break;
       }
-      break;
+    }
+  }
+  if (!keys.empty()) {
+    std::vector<std::string> failed_keys;
+    store.DeleteMany(keys, &failed_keys).IgnoreError();  // they tell it all
+    const std::set<std::string> failed(failed_keys.begin(), failed_keys.end());
+    for (size_t k = 0; k < keys.size(); ++k) {
+      if (failed.count(keys[k]) > 0) {
+        left[entry_of[k]] = true;
+      }
+    }
+  }
+  std::vector<GarbageEntry> result;
+  for (size_t e = 0; e < entries.size(); ++e) {
+    if (left[e]) {
+      result.push_back(entries[e]);
     }
   }
   lock.lock();
-  return s.ok();
+  return result;
 }
 
 void DBImpl::RemoveObsoleteFiles(bool at_open) {

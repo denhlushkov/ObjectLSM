@@ -1296,6 +1296,38 @@ Each decision is checked by the test named with it.
     needs 64 MiB; an application short of memory sets the option
     (`EngineObjectTest.UnsetSizesDependOnWhereTheTablesAre`,
     `…CompactionMakesLargeTablesByDefault`).
+41. **Fewer and faster requests to S3 (extension;
+    [OBJECT_STORE.md](OBJECT_STORE.md), 7.2 and 8.1).** Three changes.
+    *Deletions*: `ObjectStore::DeleteMany` deletes many objects and names
+    those that failed. It is virtual but not pure, and calls `Delete` for each
+    key by default, so a store that an application wrote still compiles and
+    works; the S3 store sends `DeleteObjects`, 1,000 keys a request, with the
+    `Content-MD5` that S3 demands (hence `src/util/md5.cc`). Objects that S3
+    asks to try again are asked for again, without the others; a service
+    without the request gets a `DELETE` for each key. The garbage collector
+    deletes all that is due in one call, and an entry stays in the garbage
+    list only if one of its own objects failed. *Bodies*:
+    `S3Options::sign_payload` = false sends `UNSIGNED-PAYLOAD` instead of
+    hashing each body; only for an `https` endpoint, else `InvalidArgument`,
+    since nothing else would protect the body. It is on by default, because
+    it also finds what TLS cannot: damage before the encryption. *Parts*: a
+    writer uploads up to `S3Options::upload_parallelism` (4) parts of an
+    object at a time, on threads of its own, and keeps them in memory; so an
+    `Append` may return OK although its part fails later, and the error comes
+    from a later `Append` or from `Close`, as the contract allows. A failed
+    part cancels the retries of the others, and the upload is aborted only
+    after the last request for a part has ended, because S3 may keep a part
+    that arrives later (`ObjectStoreContractTest.DeleteMany…`,
+    `FaultObjectStoreTest.DeleteMany…`,
+    `DiskCacheTest.DeleteManyIsOneRequestAndDropsTheChunks`,
+    `DisklessTest.GarbageIsDeletedTogether`, `S3StoreTest.DeleteMany…`,
+    `…ServiceWithoutDeleteObjectsDeletesOneByOne`,
+    `…BodiesAreSignedUnlessToldOtherwise`,
+    `…OnlyASignedBodyIsCheckedByTheService`,
+    `…PartsAreUploadedInParallel`, `…NoMorePartsAtATimeThanAsked`,
+    `…FailedPartCancelsTheRetriesOfTheOthers`,
+    `…UploadIsAbortedOnlyOnceNoPartIsUnderWay`, `Md5Test.*`,
+    `Base64EncodeTest.*`, `S3XmlTest.*`).
 
 ### 9.3. Binary formats
 

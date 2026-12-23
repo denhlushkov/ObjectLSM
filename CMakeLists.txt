@@ -97,6 +97,7 @@ add_library(lsm STATIC
   src/util/comparator.cc
   src/util/crc32.cc
   src/util/hash.cc
+  src/util/md5.cc
   src/util/iterator.cc
   src/util/status.cc
   src/util/sha256.cc
