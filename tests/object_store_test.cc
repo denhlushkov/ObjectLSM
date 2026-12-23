@@ -288,6 +288,26 @@ TEST_P(ObjectStoreContractTest, IfAbsentIsDecidedWhenTheWriterCloses) {
   EXPECT_EQ(GetOrDie("k"), "early");
 }
 
+// The same for objects that a real S3 service takes in parts, of 5 MiB at
+// least: the complete of the upload decides, not its start.
+TEST_P(ObjectStoreContractTest, IfAbsentIsDecidedForLargeObjectsToo) {
+  constexpr size_t kSize = size_t{6} << 20;
+  std::unique_ptr<ObjectWriter> writers[3];
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_OK(store_->NewWriter(i < 2 ? "large" : "small", WriteMode::kIfAbsent,
+                                &writers[i]));
+    ASSERT_OK(
+        writers[i]->Append(std::string(kSize, static_cast<char>('a' + i))));
+  }
+  ASSERT_OK(store_->Put("small", "early", WriteMode::kIfAbsent));
+  EXPECT_ALREADY_EXISTS(writers[2]->Close());
+  EXPECT_EQ(GetOrDie("small"), "early");
+  ASSERT_OK(writers[1]->Close());
+  EXPECT_ALREADY_EXISTS(writers[0]->Close());
+  EXPECT_TRUE(GetOrDie("large") == std::string(kSize, 'b'));
+  EXPECT_ALREADY_EXISTS(store_->Put("large", "x", WriteMode::kIfAbsent));
+}
+
 TEST_P(ObjectStoreContractTest, OverwriteIgnoresAnObjectAnIfAbsentWriteMade) {
   ASSERT_OK(store_->Put("k", "a", WriteMode::kIfAbsent));
   ASSERT_OK(store_->Put("k", "b", WriteMode::kOverwrite));

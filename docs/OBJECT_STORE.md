@@ -653,8 +653,41 @@ by the checksums of the engine's formats.
   the header and replace the object; on them two writers of a diskless
   database would not fence each other. `CheckConditionalWrites` writes one
   object twice and tells (`NotSupported` if the second write succeeded).
+  It writes a small object, so it checks `PUT` alone. The table below is
+  what the services document.
 - Range reads. A service that ignores `Range` and sends the whole object
   still works, but each read then costs the whole object.
+
+What the documentation of each service says about `If-None-Match: *`, read
+in December 2026. None of it has been tested with this library yet: the
+tests against a real service (7.6) decide, and `CheckConditionalWrites`
+before the first use.
+
+| Service | `PUT` | Complete of a multipart upload | Notes |
+|---|---|---|---|
+| [Amazon S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) | yes | yes | 412 if the object exists |
+| [Cloudflare R2](https://developers.cloudflare.com/r2/api/s3/conditional-operations/) | yes | yes | a complete that fails with 412 ends the upload |
+| [OVHcloud](https://docs.ovhcloud.com/en/guides/storage-and-backup/object-storage/s3-conditional-writes) | yes | yes | not for objects encrypted with SSE-C |
+| [CoreWeave](https://docs.coreweave.com/products/storage/object-storage/buckets/conditional-requests.md) | yes | yes | |
+| [Tigris](https://www.tigrisdata.com/docs/objects/conditionals/) | yes | not mentioned | global and dual-region buckets are strongly consistent within one region only |
+| [Google Cloud Storage](https://docs.cloud.google.com/storage/docs/request-preconditions), XML API | not mentioned: its own header is `x-goog-if-generation-match: 0` | **no**: 400 | not usable without a directory |
+| [Apache Ozone](https://ozone.apache.org/blog/2026/07/08/ozone-s3-conditional-request) | announced for 2.2 | announced for 2.2 | |
+| [MinIO](https://www.min.io/blog/leading-the-way-minios-conditional-write-feature-for-modern-data-workloads) | yes, by its blog | not mentioned | |
+| [Ceph RGW](https://docs.ceph.com/en/latest/radosgw/s3/objectops/), [Garage](https://garagehq.deuxfleurs.fr/documentation/reference-manual/s3-compatibility/), [Backblaze B2](https://www.backblaze.com/docs/cloud-storage-s3-compatible-api) | not mentioned | not mentioned | test before use |
+
+What it means for a database without a directory:
+
+- Manifests and WAL objects decide who the writer is, and nearly always
+  fit into one `PUT` (up to `part_size`, 16 MiB).
+- A table is larger than a part by default (64 MiB), so it is completed as a
+  multipart upload in `kIfAbsent` mode too. A service that refuses the
+  header there fails every flush or compaction that writes such a table; one
+  that ignores it would replace a table of the same number, which no other
+  writer uses (each epoch has numbers of its own, 6.2).
+- Amazon S3 may answer a complete with 409 `ConditionalRequestConflict` if
+  the key is deleted at that moment, and then asks for a new upload. The
+  store repeats only the complete, so the write fails, with an error and
+  never as a success. The engine does not delete a key that it is writing.
 
 ### 7.5. Limits of this phase
 
@@ -696,6 +729,9 @@ by the checksums of the engine's formats.
   ([tests/http_test_server.h](../tests/http_test_server.h)): connections
   closed before the request is read, before the answer and in the middle of
   it, concurrent requests, every client option.
+- `ObjectStoreContractTest.IfAbsentIsDecidedForLargeObjectsToo` completes
+  conditional uploads of 6 MiB, which are multipart uploads on every
+  service: a smaller part than 5 MiB is refused.
 - The contract tests (4.3) and
   [tests/engine_s3_test.cc](../tests/engine_s3_test.cc) run on S3 stores of
   three kinds: `s3`, the fake in process; `s3-curl`, the fake over TCP
@@ -1255,9 +1291,9 @@ levels it multiplies it by almost four.
 
 - Whether a WAL group should also be uploaded once it reaches a size, not
   only after `wal_upload_interval_ms`.
-- Which S3-compatible services honour `If-None-Match: *` on both `PUT` and
-  the complete of a multipart upload. `CheckConditionalWrites` tells for
-  one service; a list needs each of them tested.
+- Which S3-compatible services honour `If-None-Match: *` in fact, on both
+  `PUT` and the complete of a multipart upload. 7.4 lists what they
+  document; the job `s3-service` has to confirm it for each of them.
 - How a reader learns about new manifests: by polling `List`, or by a
   notification the writer publishes.
 - How the disk cache could survive a restart (8.6). It would need keys that
