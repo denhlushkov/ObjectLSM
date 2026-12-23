@@ -507,6 +507,18 @@ TEST_P(EnvContractTest, LockKeepsTheFileContents) {
   EXPECT_EQ(data, "contents");
 }
 
+// Windows drops a last byte 0x1A (Ctrl-Z) from a file opened as text.
+TEST_P(EnvContractTest, LockKeepsALastCtrlZ) {
+  const std::string contents = "a\r\n\x1a";
+  ASSERT_OK(WriteStringToFile(env_, contents, Path("LOCK")));
+  std::unique_ptr<FileLock> lock;
+  ASSERT_OK(env_->LockFile(Path("LOCK"), &lock));
+  lock.reset();
+  std::string data;
+  ASSERT_OK(ReadFileToString(env_, Path("LOCK"), &data));
+  EXPECT_EQ(data, contents);
+}
+
 TEST_P(EnvContractTest, EmptyNameIsTheCurrentDirectory) {
   std::vector<std::string> names;
   EXPECT_OK(env_->GetChildren("", &names));
