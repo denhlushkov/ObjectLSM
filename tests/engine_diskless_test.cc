@@ -1826,6 +1826,7 @@ TEST_F(DisklessTest, CompactionMovesTablesThatOverlapNothing) {
     ASSERT_OK(db_->FlushMemTable());
   }
   const std::set<uint64_t> before = TableObjects(store_.get());
+  ASSERT_OK(db_->Sync());  // a flush does not wait for its WAL objects
   faults_.ResetCounters();
   ASSERT_OK(db_->CompactAll());
   EngineStats stats = db_->GetStats();
