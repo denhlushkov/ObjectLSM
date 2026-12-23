@@ -1,0 +1,11 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+if(@LSM_HAVE_CURL@)
+  # The library was built with the libcurl client of the S3 store.
+  find_dependency(CURL)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/objectlsmTargets.cmake")
+check_required_components(objectlsm)

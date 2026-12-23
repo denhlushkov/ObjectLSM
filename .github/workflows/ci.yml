@@ -83,6 +83,9 @@ jobs:
           for i in $(seq 100); do [ -s s3.env ] && break; sleep 0.1; done
           set -a; . ./s3.env; set +a
           setarch "$(uname -m)" -R build/tests/lsm_tests --gtest_filter="*s3_remote*"
+      - name: Use it from another project (FetchContent and find_package)
+        if: matrix.name == 'gcc-release'
+        run: cmake -DGENERATOR=Ninja -DARGS=-DLSM_WITH_CURL=ON -P scripts/consumer_test.cmake
       - name: Benchmarks (B-01..B-03)
         if: matrix.name == 'gcc-release'
         run: build/bench/lsm_bench --num=200000 --reads=100000
@@ -293,3 +296,7 @@ jobs:
         run: cmake --build build --parallel
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Use it from another project (FetchContent and find_package)
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: "4"
+        run: cmake "-DGENERATOR=MinGW Makefiles" -P scripts/consumer_test.cmake

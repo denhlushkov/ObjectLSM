@@ -1235,6 +1235,24 @@ Each decision is checked by the test named with it.
     now the crash is marked before the copy (`DiskCacheTest.*`,
     `DiskCacheRaceTest.*`, `DiskCacheFileTest.*`, the contract tests on the
     `cached` store).
+38. **The library as a dependency of another project (extension).** The
+    target to link with is `objectlsm::lsm`, an alias in a build tree and an
+    imported target after `find_package(objectlsm)`. The defaults of
+    `LSM_BUILD_TESTS`, `LSM_BUILD_FUZZERS`, `LSM_BUILD_BENCHMARKS`,
+    `LSM_BUILD_TOOLS` and `LSM_INSTALL` are `PROJECT_IS_TOP_LEVEL` (hence
+    CMake 3.21): a project that takes the sources in gets the library only.
+    The default build type is set only at the top level too, because
+    `CMAKE_BUILD_TYPE` in the cache is one for the whole build. The
+    installed package holds the static library, the headers, LICENSE and
+    NOTICE; it looks for libcurl only if the library was built with it. The
+    warning flags of the project are not part of it. Its version is
+    compatible within one minor version, because before 1.0 a minor version
+    may change the API. The names `lsm` (target, namespace, headers) and
+    `LSM_*` stay. `scripts/consumer_test.cmake` builds and runs
+    `examples/consumer` through `FetchContent` and through `find_package`,
+    and checks that no test, tool or build type came along; CI runs it on
+    Linux with libcurl and on Windows without. The first run found that
+    `lsm/db.h` used `std::vector` without including `<vector>`.
 
 ### 9.3. Binary formats
 

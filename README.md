@@ -72,6 +72,44 @@ records of write batches. This version reads databases of the version before
 it; that one refuses a database once this version has opened it, with
 `NotSupported`.
 
+## Using it in your project
+
+You need CMake ≥ 3.21 and a C++20 compiler. Let CMake download and build
+the library with your project:
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(objectlsm
+  GIT_REPOSITORY https://github.com/denhlushkov/lsm-hdv.git
+  GIT_TAG        <a tag or a commit>)
+FetchContent_MakeAvailable(objectlsm)
+
+target_link_libraries(my_program PRIVATE objectlsm::lsm)
+```
+
+Your project gets the library only: its tests, fuzz targets, benchmarks,
+tools and install rules are off, and the build type stays yours. To install
+the library with your project, set `LSM_INSTALL` to `ON`.
+
+Or install it once, and find it:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/objectlsm
+cmake --build build --target lsm
+cmake --install build --component objectlsm
+```
+
+```cmake
+find_package(objectlsm 0.2 REQUIRED)  # with CMAKE_PREFIX_PATH=/opt/objectlsm
+target_link_libraries(my_program PRIVATE objectlsm::lsm)
+```
+
+Before 1.0, `find_package` takes only the minor version it asks for. A
+library built with libcurl (`LSM_WITH_CURL`) needs libcurl in the project
+that uses it too. [examples/consumer/](examples/consumer/) is a small
+project that does both; `cmake -P scripts/consumer_test.cmake` builds and
+runs it both ways, and so does CI.
+
 ## Tables in an object store
 
 With `Options::object_store` set, every table is an object of that store,
@@ -209,7 +247,7 @@ The rules, the costs and the limits are in
 
 ## Building and testing
 
-You need CMake ≥ 3.20 and a C++20 compiler (tested with GCC 16 / MinGW-w64
+You need CMake ≥ 3.21 and a C++20 compiler (tested with GCC 16 / MinGW-w64
 on Windows, and with GCC 11 and Clang 14 on Linux). The build fetches
 GoogleTest and RapidCheck with git. Ninja is optional; any CMake generator
 works.
@@ -236,18 +274,22 @@ Options:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `LSM_BUILD_TESTS` | `ON` | Build the GoogleTest suite |
+| `LSM_BUILD_TESTS` | `ON` * | Build the GoogleTest suite |
 | `LSM_WITH_RAPIDCHECK` | `ON` | Build the property-based tests |
 | `LSM_WITH_ROCKSDB` | `OFF` | Also compare range scans with RocksDB (D-02); needs its headers and library, e.g. `apt install librocksdb-dev` |
-| `LSM_BUILD_FUZZERS` | `ON` | Build the fuzz targets with a standalone driver (any compiler; runs in ctest) |
+| `LSM_BUILD_FUZZERS` | `ON` * | Build the fuzz targets with a standalone driver (any compiler; runs in ctest) |
 | `LSM_LIBFUZZER` | `OFF` | Also build libFuzzer binaries of the fuzz targets (clang) |
-| `LSM_BUILD_BENCHMARKS` | `ON` | Build `bench/lsm_bench` (B-01…B-03) |
-| `LSM_BUILD_TOOLS` | `ON` | Build `lsm_cli`, `lsm_crashtest` and `lsm_soak` (`tools/`) |
+| `LSM_BUILD_BENCHMARKS` | `ON` * | Build `bench/lsm_bench` (B-01…B-03) |
+| `LSM_BUILD_TOOLS` | `ON` * | Build `lsm_cli`, `lsm_crashtest` and `lsm_soak` (`tools/`) |
+| `LSM_INSTALL` | `ON` * | Install the library, its headers and its CMake package |
 | `LSM_COVERAGE` | `OFF` | Instrument for coverage: `llvm-cov` with clang, `gcov` with GCC |
 | `LSM_MULL` | `OFF` | Mutation testing of the core library with Mull (clang); set `LSM_MULL_PLUGIN` to the Mull IR frontend |
 | `LSM_SANITIZE` | empty | Sanitizers to enable, e.g. `address,undefined` or `thread` (GCC/Clang) |
 | `LSM_WERROR` | `OFF` | Treat warnings as errors |
 | `LSM_WITH_CURL` | `AUTO` | The libcurl client of the S3 store: `AUTO` builds it if CMake finds libcurl (e.g. `apt install libcurl4-openssl-dev`), `ON` requires it, `OFF` leaves it out |
+
+\* `OFF` in a project that takes the library in with `FetchContent` or
+`add_subdirectory`.
 
 On Linux, sanitizer runs may need address-space randomization turned off:
 `setarch "$(uname -m)" -R ctest --test-dir build`. `scripts/valgrind.sh build`
