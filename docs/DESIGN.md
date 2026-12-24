@@ -1917,6 +1917,17 @@ local run of Mull 0.34.2 on the module `util`: 317 mutants, 17 survived,
   `<=` in loops over a `std::array`), 141:53 (42 bytes of a 32-byte hash are
   copied).
 
+**`src/util/md5.cc`.** The filter of the job `mutation-util` at first lacked
+`Md5Test.*`, so in CI 66 mutants of this file survived and the score of the
+module fell to 78%, below its gate. With the suite, a local run of Mull
+0.39.1 gives 449 mutants, 24 survived, **94%**. Four of them are in `md5.cc`:
+
+- *equivalent:* 83:15: a full last block goes through the buffer of the rest,
+  with the same result; 88:12: 0 bytes are copied;
+- *the mutant writes beyond what is used, or beyond an array (undefined
+  behavior), and the result happens to be right:* 95:24, 102:24 (`<` → `<=`
+  in loops over the length and the digest).
+
 **`src/db/` (phases 2–7).** The filter of the job `mutation-db` at first
 lacked the tests of a database in an object store, so in CI the score of
 the module fell to 49%. With the suites added (`Diskless*`, `ReplicaTest.*`,

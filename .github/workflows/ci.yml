@@ -211,10 +211,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # A new test suite has to be added to the filter of its module: the
+        # mutants that only it kills survive otherwise.
         include:
           - module: util
             score: 80
-            tests: "ArenaTest.*:CodingTest.*:ComparatorTest.*:Crc32Test.*:HexEncodeTest.*:HmacSha256Test.*:LockFreeSharedPtrTest.*:MurmurHashTest.*:RandomTest.*:Sha256Test.*:StatusTest.*"
+            tests: "ArenaTest.*:CodingTest.*:ComparatorTest.*:Crc32Test.*:HexEncodeTest.*:HmacSha256Test.*:LockFreeSharedPtrTest.*:Md5Test.*:MurmurHashTest.*:RandomTest.*:Sha256Test.*:StatusTest.*"
           - module: env
             score: 80
             tests: "DirNameTest.*:*EnvContractTest.*:MemEnvTest.*:StdEnvTest.*:WriteStringToFileTest.*"
