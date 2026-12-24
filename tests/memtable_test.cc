@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Tests for the MemTable (design doc, 2.1.2).
 #include "memtable/memtable.h"
 

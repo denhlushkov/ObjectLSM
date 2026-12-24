@@ -1,3 +1,6 @@
+# Copyright 2026 Denys Hlushkov
+# SPDX-License-Identifier: Apache-2.0
+
 # Tools for the real file system and real processes (README, "Testing in a
 # real environment"). They use only the public API.
 #   lsm_cli        look at and change a database by hand

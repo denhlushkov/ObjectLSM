@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Helpers that build and open SSTables for the table, builder and property
 // tests.
 #pragma once

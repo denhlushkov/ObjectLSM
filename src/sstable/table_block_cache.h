@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // One table's view of the shared block cache.
 //
 // The view draws a fresh id from the cache when it is constructed and keeps

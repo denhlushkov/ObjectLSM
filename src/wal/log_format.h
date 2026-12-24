@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Write-Ahead Log format (design doc, sections 4.1 and 9.2).
 //
 // A log file starts with an 8-byte file header, followed by records:

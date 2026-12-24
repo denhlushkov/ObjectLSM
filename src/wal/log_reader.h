@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Sequential WAL reader used for crash recovery.
 //
 // Reading stops at the first record that cannot be trusted, and end()

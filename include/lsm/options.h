@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Engine options (design doc, section 5).
 //
 // The options are validated once, by StorageEngine::Open, which returns
@@ -7,9 +10,11 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <string>
 
 #include "lsm/comparator.h"
+#include "lsm/compression.h"
 
 namespace lsm {
 
@@ -27,11 +32,21 @@ inline constexpr size_t kMaxValueSize = (size_t{64} << 20) - kMaxKeySize;
 // one WAL record, which recovery reads into memory whole.
 inline constexpr size_t kMaxBatchSize = size_t{256} << 20;  // 256 MiB
 
+// What the options below that are not set mean: a table on a local disk is
+// read by blocks of the page size; in an object store every read is a request
+// and every table an object, so both are larger there.
+inline constexpr size_t kDefaultBlockSize = size_t{4} << 10;
+inline constexpr size_t kDefaultObjectBlockSize = size_t{16} << 10;
+inline constexpr size_t kDefaultTargetFileSize = size_t{2} << 20;
+inline constexpr size_t kDefaultObjectTargetFileSize = size_t{64} << 20;
+
 // Bounds of the options below.
 inline constexpr size_t kMinWriteBufferSize = 1024;
 inline constexpr size_t kMaxBlockSize = size_t{1} << 30;  // 1 GiB
 inline constexpr int kMaxBloomBitsPerKey = 64;
 inline constexpr int kMaxCacheShardBits = 8;
+inline constexpr int kMaxLevelSizeMultiplier = 1000;
+inline constexpr int kMaxBackgroundCompactions = 64;
 inline constexpr int kMaxWalUploadIntervalMs = 60000;             // one minute
 inline constexpr int kMaxObjectGcDelayMs = 7 * 24 * 3600 * 1000;  // a week
 inline constexpr int kMaxReplicaRefreshMs = 3600 * 1000;          // an hour
@@ -40,11 +55,13 @@ struct Options {
   // MemTable size after which it becomes immutable and is flushed (4 MB).
   // [kMinWriteBufferSize, SIZE_MAX]
   size_t write_buffer_size = 4 * 1024 * 1024;
-  // Target size of an uncompressed SSTable data block (4 KB). A block is cut
-  // once its size reaches the target, so blocks can be somewhat larger; the
-  // offsets inside a block have 32 bits.
+  // Target size of an uncompressed SSTable data block. A block is cut once
+  // its size reaches the target, so blocks can be somewhat larger; the
+  // offsets inside a block have 32 bits. Not set: 4 KiB, and 16 KiB with an
+  // object store. It may differ from one Open to the next: every table is
+  // read with the blocks it was written with.
   // [1, kMaxBlockSize]
-  size_t block_size = 4 * 1024;
+  std::optional<size_t> block_size;
   // Capacity of the LRU block cache in bytes (32 MB). 0 disables the cache.
   // [0, SIZE_MAX]
   size_t block_cache_capacity = 32 * 1024 * 1024;
@@ -61,6 +78,15 @@ struct Options {
   // Number of keys between restart points for prefix (delta) compression.
   // [1, INT_MAX]
   int block_restart_interval = 16;
+  // How the data blocks of new tables are compressed. A block that does not
+  // get an eighth smaller is stored as it is. block_size counts the bytes
+  // before compression, as does the block cache; target_file_size those after
+  // it. It may differ from one Open to the next: a table is read with the
+  // codecs it was written with, and rewritten by a compaction with this one.
+  // InvalidArgument if this build has no such codec (CompressionSupported).
+  // Tables written with kNone can be read by versions of the library older
+  // than this option, the others cannot.
+  Compression compression = Compression::kNone;
   // Verify CRC32 of every data block read from an SSTable (meta blocks are
   // always verified).
   bool verify_checksums = true;
@@ -83,17 +109,39 @@ struct Options {
   // Writes wait for the compaction when Level 0 holds this many files.
   // [level0_compaction_trigger + 1, INT_MAX]
   int level0_stop_writes_trigger = 12;
-  // Size at which a compaction output file is closed and a new one started.
+  // The size of Level 1 in bytes above which it is compacted into Level 2, one
+  // table at a time, and how many times larger each level below may be than
+  // the one above it (docs/OBJECT_STORE.md 9). Not set: the larger of
+  // level0_compaction_trigger * write_buffer_size and target_file_size. Each
+  // may differ from one Open to the next. A larger multiplier means fewer
+  // levels to read, and more bytes rewritten by each compaction.
   // [1, SIZE_MAX]
-  size_t target_file_size = 2 * 1024 * 1024;
+  std::optional<size_t> level1_size;
+  // [2, kMaxLevelSizeMultiplier]
+  int level_size_multiplier = 10;
+  // Threads that compact. Several compactions run at once only where they do
+  // not touch the same keys (docs/OBJECT_STORE.md 9.4), so more threads help
+  // a database that is large enough to have tables on several levels. Each
+  // compaction of a diskless database holds a table of target_file_size in
+  // memory; with an object store each also buffers up to 32 MiB of its
+  // inputs. A flush has a thread of its own.
+  // [1, kMaxBackgroundCompactions]
+  int max_background_compactions = 2;
+  // Size at which a compaction output file is closed and a new one started.
+  // Not set: 2 MiB, and 64 MiB with an object store. A diskless database
+  // holds each table in memory until it is uploaded, so a compaction needs
+  // this much memory there.
+  // [1, SIZE_MAX]
+  std::optional<size_t> target_file_size;
   // Number of block cache shards = 2^cache_shard_bits.
   // [0, kMaxCacheShardBits]
   int cache_shard_bits = 4;
   // Number of table files that may be open for reading at once. The engine
   // closes the least recently used one when it needs another. Besides these it
-  // has a few files open, at most six: LOCK, the MANIFEST, the old and the new
-  // log during a switch, the directory while it is synced, and the table that
-  // is being written or checked. Where the system limits the open files of the
+  // has a few files open: LOCK, the MANIFEST, the old and the new log during a
+  // switch, the directory while it is synced, and the tables that are being
+  // written or checked, one by the flush and one by each of
+  // max_background_compactions. Where the system limits the open files of the
   // process (Env::MaxOpenFiles, e.g. `ulimit -n`), the engine keeps at most
   // half of that limit open, also when this option allows more.
   // [1, INT_MAX]
@@ -157,17 +205,25 @@ struct Options {
   // Opens a diskless database read-only, as a replica: Open takes nothing
   // over and writes nothing, and the writer goes on. The replica reads the
   // newest manifest and the WAL objects after it, and catches up with the
-  // writer every replica_refresh_ms, and on Refresh. It sees the writes
+  // writer at least every replica_refresh_ms, and on Refresh. It sees the writes
   // that the writer has uploaded: with sync_wal on the writer, every write
   // that returned. Put, Delete, Write, FlushMemTable and CompactAll return
   // NotSupported. Needs a diskless database: InvalidArgument otherwise, and
   // with error_if_exists.
   bool read_only = false;
-  // Of a replica: how often it catches up, in milliseconds. 0: only on
-  // Refresh. The writer's object_gc_delay_ms must be longer than this and
+  // Of a replica: the longest time, in milliseconds, between two catch-ups in
+  // the background. 0: only on Refresh. The writer's object_gc_delay_ms must be longer than this and
   // than the longest read of the replica, or a read may find a table gone.
   // [0, kMaxReplicaRefreshMs]
   int replica_refresh_ms = 1000;
+  // Of a replica: the time to the next catch-up after one that found
+  // something new. Each one that finds nothing (or fails) doubles it, up to
+  // replica_refresh_ms, so a replica of a quiet database costs few requests:
+  // one listing and one GET per catch-up. With the defaults the two are equal
+  // and the interval is fixed; to save requests raise replica_refresh_ms, the
+  // longest time that a write after a quiet period stays unseen. A value above
+  // replica_refresh_ms counts as that one. [1, kMaxReplicaRefreshMs]
+  int replica_min_refresh_ms = 1000;
   // Of a replica: opens this checkpoint (StorageEngine::CreateCheckpoint)
   // instead of the newest state: a state that never changes, whose tables
   // the writer keeps; Refresh does nothing. Empty: the newest state. Needs

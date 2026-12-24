@@ -1,6 +1,10 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 #include "sstable/buffered_file.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace lsm {
 
@@ -25,6 +29,23 @@ Status BufferedFile::Fill(uint64_t offset, size_t n) const {
 Status BufferedFile::Prefetch(uint64_t offset, size_t n) {
   readahead_ = 0;
   return Fill(offset, n);
+}
+
+Status BufferedFile::ExtendBack(uint64_t offset) {
+  if (offset >= buffer_offset_) {
+    return Status::OK();
+  }
+  const std::string tail = std::move(buffer_);
+  const auto missing = static_cast<size_t>(buffer_offset_ - offset);
+  Status s = Prefetch(offset, missing);
+  if (s.ok() && buffer_.size() != missing) {
+    buffer_.clear();
+    return Status::Corruption("the file is shorter than it was");
+  }
+  if (s.ok()) {
+    buffer_ += tail;
+  }
+  return s;
 }
 
 Status BufferedFile::Read(uint64_t offset, size_t n, std::string_view* result,

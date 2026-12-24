@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 #include "db/builder.h"
 
 #include <memory>
@@ -52,7 +55,7 @@ Status WriteFileAtomically(Env& env, const std::string& dbname,
 
 Status VerifyTableFile(Env& env, const std::string& fname,
                        const TableOptions& table_options, uint64_t file_size,
-                       const FileMetaData& expected) {
+                       const FileMetaData& expected, TableIndexes* indexes) {
   std::unique_ptr<RandomAccessFile> file;
   Status s = env.NewRandomAccessFile(fname, &file);
   if (!s.ok()) {
@@ -89,12 +92,16 @@ Status VerifyTableFile(Env& env, const std::string& fname,
   if (count > 0 && (first != expected.smallest || last != expected.largest)) {
     return Status::Corruption("table key range differs from its metadata");
   }
+  if (indexes != nullptr) {
+    indexes->insert_or_assign(expected.number, table->index());
+  }
   return Status::OK();
 }
 
 Status BuildTable(Env& env, const std::string& dbname,
                   const TableOptions& table_options, Iterator* iter,
-                  FileNumber number, std::optional<FileMetaData>* meta) {
+                  FileNumber number, std::optional<FileMetaData>* meta,
+                  TableIndexes* indexes) {
   meta->reset();
   iter->SeekToFirst();
   if (!iter->Valid()) {
@@ -134,7 +141,7 @@ Status BuildTable(Env& env, const std::string& dbname,
     return s;
   };
   auto verify = [&](const std::string& fname, uint64_t size) {
-    return VerifyTableFile(env, fname, table_options, size, result);
+    return VerifyTableFile(env, fname, table_options, size, result, indexes);
   };
   Status s = WriteFileAtomically(env, dbname, number,
                                  TableFileName(dbname, number), write, verify);
@@ -146,11 +153,12 @@ Status BuildTable(Env& env, const std::string& dbname,
 
 Status FlushMemTable(Env& env, const std::string& dbname,
                      const Options& options, const MemTable& mem,
-                     FileNumber number, std::optional<FileMetaData>* meta) {
+                     FileNumber number, std::optional<FileMetaData>* meta,
+                     TableIndexes* indexes) {
   auto iter = mem.NewIterator();
   return BuildTable(
       env, dbname, TableOptions::ForEngine(options, &mem.internal_comparator()),
-      iter.get(), number, meta);
+      iter.get(), number, meta, indexes);
 }
 
 }  // namespace lsm

@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // DBImpl: the StorageEngine implementation (design doc, sections 2.3, 3).
 //
 // Write path (3.1): under mutex_, assign the next sequence numbers (one for
@@ -52,6 +55,7 @@
 #include <thread>
 #include <vector>
 
+#include "compaction/compaction.h"
 #include "db/version_set.h"
 #include "format/dbformat.h"
 #include "lsm/db.h"
@@ -61,6 +65,8 @@
 #include "wal/log_writer.h"
 
 namespace lsm {
+
+struct ReplayResult;  // db/recovery.h
 
 // Checks the options alone (InvalidArgument names the first bad one).
 Status ValidateOptions(const Options& options);
@@ -124,7 +130,7 @@ class DBImpl final : public StorageEngine {
   // if there is none, as the options allow.
   Status PrepareDirectory();
   // Starts the first log and the first manifest of this session.
-  Status StartSession(const std::vector<FileMetaData>& replayed_tables);
+  Status StartSession(const ReplayResult& replayed);
   // Recover of a diskless database, up to the threads.
   Status RecoverDiskless(std::unique_lock<std::mutex>& lock);
 
@@ -204,10 +210,12 @@ class DBImpl final : public StorageEngine {
   // of the entry: a table that a read uses, WAL objects whose upload may be
   // running.
   bool GarbageEntryUsed(const GarbageEntry& entry);
-  // REQUIRES: mutex_ held; released while it deletes. False if an error
-  // left an object behind.
-  bool DeleteGarbage(std::unique_lock<std::mutex>& lock,
-                     const GarbageEntry& entry);
+  // REQUIRES: mutex_ held; released while it deletes. Deletes the objects of
+  // the entries, all in one call of the store, and returns the entries of
+  // which an error left an object behind.
+  std::vector<GarbageEntry> DeleteGarbage(
+      std::unique_lock<std::mutex>& lock,
+      const std::vector<GarbageEntry>& entries);
   void GarbageThread();
 
   // --- Checkpoints (db_checkpoint.cc) ---------------------------------------
@@ -253,17 +261,24 @@ class DBImpl final : public StorageEngine {
   Status RecoverReplica();
   // REQUIRES: mutex_ held, also while it reads objects (only readers run
   // meanwhile, and they take no lock). Follows the newest manifest, then
-  // reads the WAL objects after it.
-  Status CatchUp();
+  // reads the WAL objects after it. list_wal: lists them, which finds a lost
+  // one; else asks for the next ones by key, which costs less.
+  Status CatchUp(bool list_wal);
   // Both REQUIRE mutex_ held. *retry: the writer moved on meanwhile (a
   // newer manifest replaced what the replica was reading).
   Status FollowNewestManifest(bool* retry);
-  Status FollowWal(bool* retry);
+  Status FollowWal(bool list, bool* retry);
+  // REQUIRES: mutex_ held. Reads WAL object replica_wal_next_ and adds its
+  // writes. *found = false, and OK, if it does not exist.
+  Status ReadNextWalObject(bool* found);
   void ReplicaThread();
   // REQUIRES: mutex_ held; released while it lists. OK if no manifest is
   // newer than the last one of this writer, Fenced if one is: another writer
-  // has taken the database over. Or the error of the listing.
-  Status CheckNoNewerWriter(std::unique_lock<std::mutex>& lock);
+  // has taken the database over. Or the error of the listing. *checked (if not
+  // null): with OK, the manifest of this writer that was the last one when the
+  // listing began. Another thread may have written the next one since.
+  Status CheckNoNewerWriter(std::unique_lock<std::mutex>& lock,
+                            uint64_t* checked = nullptr);
 
   // --- Reads ----------------------------------------------------------------
   void InstallSuperVersion();  // REQUIRES: mutex_ held
@@ -273,14 +288,23 @@ class DBImpl final : public StorageEngine {
                                                 const KeyRange* range) const;
 
   // --- Background work ------------------------------------------------------
-  void BackgroundThread();
-  bool HasBackgroundWork() const;  // REQUIRES: mutex_ held
+  // One thread flushes, and max_background_compactions threads compact. Each
+  // changes the state only through LogAndApply, under mutex_.
+  void StartBackgroundThreads();
+  void FlushThread();
+  void CompactionThread();
   // REQUIRES: mutex_ held; released while the files are written.
   void BackgroundFlush(std::unique_lock<std::mutex>& lock);
-  void BackgroundCompaction(std::unique_lock<std::mutex>& lock);
-  // Compacts Level 0 into Level 1 if it reached the trigger (with force: if
-  // it holds any file). REQUIRES: mutex_ held; released while it runs.
-  void CompactLevel0(std::unique_lock<std::mutex>& lock, bool force);
+  // Runs one compaction (or only moves tables). REQUIRES: mutex_ held, inputs
+  // picked from the current Version, and allowed by running_; mutex_ is
+  // released while it runs. manual: of CompactAll, which lets others start
+  // only while it runs.
+  void Compact(std::unique_lock<std::mutex>& lock,
+               const CompactionInputs& inputs, bool manual);
+  // Serves the CompactAll requests made so far: compacts each level into the
+  // next, down to the deepest that holds data. REQUIRES: mutex_ held;
+  // released while it runs.
+  void ManualCompaction(std::unique_lock<std::mutex>& lock);
   // Deletes WAL files below the log number and manifests other than the
   // live one; at_open also deletes temporary files and tables that are not
   // live (leftovers of a crash). REQUIRES: mutex_ held.
@@ -314,6 +338,9 @@ class DBImpl final : public StorageEngine {
   // the mutex released.
   uint64_t manual_requested_ = 0;
   uint64_t manual_done_ = 0;
+  bool manual_running_ = false;    // a thread is in ManualCompaction
+  bool compactions_held_ = false;  // by it: no other compaction may start
+  RunningCompactions running_;
   EngineStats stats_;
   std::atomic<bool> closed_{false};
 
@@ -321,7 +348,8 @@ class DBImpl final : public StorageEngine {
   std::atomic<SequenceNumber> visible_sequence_{0};
   LockFreeSharedPtr<const SuperVersion> sv_;  // stored under mutex_
 
-  std::thread bg_thread_;
+  std::thread flush_thread_;
+  std::vector<std::thread> compaction_threads_;
 
   // --- Diskless: the WAL (under mutex_) -------------------------------------
   WriterTag writer_;              // set by Open, then constant

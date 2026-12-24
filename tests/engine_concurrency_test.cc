@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Many threads on one engine (design doc 2.3 and 6.2, S-02). CI runs these
 // tests under ThreadSanitizer too.
 //

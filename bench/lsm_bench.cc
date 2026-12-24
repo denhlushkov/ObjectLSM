@@ -1,10 +1,19 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Benchmarks of design doc 6.2, L8:
 //   B-01  sequential write throughput (ops/s; target >= 150,000 ops/s)
 //   B-02  random read latency, cold and hot block cache (p50, p99, p99.9)
 //   B-03  read latency while a compaction runs, against a quiet engine
 //         (both from the same warm block cache)
+//   B-04  write amplification of random writes, for databases of growing size
 //
-//   lsm_bench [--num=N] [--value_size=B] [--reads=R] [--dir=PATH] [--mem]
+//   lsm_bench [--num=N] [--value_size=B] [--reads=R] [--max_mb=M] [--dir=PATH]
+//             [--mem]
+//
+// B-04 writes 4, 16, 64, ... MB, up to --max_mb, with a write buffer and tables
+// of 256 KiB, so that a small database has as many levels as one 16 times as
+// large with the default options.
 //
 // --mem runs on the in-memory file system (the engine without disk cost).
 // The real file system run uses a fresh directory under --dir (default: the
@@ -35,6 +44,7 @@ struct Config {
   int num = 200000;
   size_t value_size = 100;
   int reads = 100000;
+  int max_mb = 64;
   std::string dir;
   bool mem = false;
 };
@@ -123,10 +133,14 @@ void Run(const Config& cfg, lsm::Env* env, const std::string& path) {
                 cfg.num / secs, mb / secs, secs);
     Check(db->CompactAll(), "compact");
     const lsm::EngineStats stats = db->GetStats();
-    std::printf(
-        "  %-34s %llu flushes, %llu compactions, %zu L1 files\n",
-        "background work", static_cast<unsigned long long>(stats.flushes),
-        static_cast<unsigned long long>(stats.compactions), stats.level1_files);
+    size_t files = 0;
+    for (const auto& level : stats.levels) {
+      files += level.files;
+    }
+    std::printf("  %-34s %llu flushes, %llu compactions, %zu files\n",
+                "background work",
+                static_cast<unsigned long long>(stats.flushes),
+                static_cast<unsigned long long>(stats.compactions), files);
     Check(db->Close(), "close");
   }
 
@@ -200,6 +214,58 @@ void Run(const Config& cfg, lsm::Env* env, const std::string& path) {
   }
 }
 
+// B-04: what the engine writes per byte that is written to it. The tables are
+// always in memory: only bytes are counted.
+void RunWriteAmplification(const Config& cfg) {
+  const std::string value(cfg.value_size, 'v');
+  std::printf("B-04 write amplification (random keys, Level 0 of 1 MiB)\n");
+  std::printf("  %8s %10s %14s   %s\n", "data", "amplif.", "two levels",
+              "MB by level");
+  for (int mb = 4; mb <= cfg.max_mb; mb *= 4) {
+    const auto env = lsm::NewMemEnv();
+    lsm::Options options;
+    options.env = env.get();
+    options.write_buffer_size = 256 * 1024;
+    options.target_file_size = 256 * 1024;
+    auto db = OpenEngine("/bench4", options);
+    const size_t entry = Key(0).size() + cfg.value_size;
+    const size_t n = static_cast<size_t>(mb) * 1000 * 1000 / entry;
+    std::mt19937_64 rng(4);
+    for (size_t i = 0; i < n; ++i) {
+      Check(db->Put(Key(rng() % 1000000000000), value), "put");
+    }
+    Check(db->FlushMemTable(), "flush");
+    // The compactions that are still due count too: until none has ended for
+    // a while.
+    lsm::EngineStats stats = db->GetStats();
+    for (uint64_t before = 0; stats.compactions != before;) {
+      before = stats.compactions;
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      stats = db->GetStats();
+    }
+    const double flushed = static_cast<double>(stats.flush_bytes_written);
+    // Each compaction of Level 0 (four tables) rewrites the whole Level 1,
+    // which is half of the final size on average.
+    const double two_levels =
+        2 +
+        flushed / 2 / (4.0 * static_cast<double>(options.write_buffer_size));
+    std::string levels;
+    for (const auto& level : stats.levels) {
+      char buf[32];
+      std::snprintf(buf, sizeof(buf), "%.1f ",
+                    static_cast<double>(level.bytes) / 1e6);
+      levels += buf;
+    }
+    std::printf(
+        "  %5d MB %10.1f %14.1f   %s\n", mb,
+        (flushed + static_cast<double>(stats.compaction_bytes_written)) /
+            flushed,
+        two_levels, levels.c_str());
+    std::fflush(stdout);
+    Check(db->Close(), "close");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -212,6 +278,8 @@ int main(int argc, char** argv) {
       cfg.value_size = static_cast<size_t>(std::atoi(a + 13));
     } else if (std::strncmp(a, "--reads=", 8) == 0) {
       cfg.reads = std::atoi(a + 8);
+    } else if (std::strncmp(a, "--max_mb=", 9) == 0) {
+      cfg.max_mb = std::atoi(a + 9);
     } else if (std::strncmp(a, "--dir=", 6) == 0) {
       cfg.dir = a + 6;
     } else if (std::strcmp(a, "--mem") == 0) {
@@ -219,7 +287,7 @@ int main(int argc, char** argv) {
     } else {
       std::fprintf(stderr,
                    "usage: %s [--num=N] [--value_size=B] [--reads=R] "
-                   "[--dir=PATH] [--mem]\n",
+                   "[--max_mb=M] [--dir=PATH] [--mem]\n",
                    argv[0]);
       return 2;
     }
@@ -232,6 +300,7 @@ int main(int argc, char** argv) {
     auto env = lsm::NewMemEnv();
     std::printf("file system: in memory\n");
     Run(cfg, env.get(), "/bench");
+    RunWriteAmplification(cfg);
     return 0;
   }
   const auto base = cfg.dir.empty() ? std::filesystem::temp_directory_path()
@@ -241,6 +310,7 @@ int main(int argc, char** argv) {
       ("lsm_bench_" + std::to_string(Clock::now().time_since_epoch().count()));
   std::printf("file system: %s\n", path.string().c_str());
   Run(cfg, lsm::Env::Default(), path.generic_string());
+  RunWriteAmplification(cfg);
   std::error_code ec;
   std::filesystem::remove_all(path, ec);
   return 0;

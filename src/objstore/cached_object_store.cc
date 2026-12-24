@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // A disk cache in front of an object store (lsm/cached_object_store.h).
 //
 // Index. In memory, under one mutex: for each cached key its chunks (index
@@ -181,6 +184,21 @@ class CachedStore final : public CachedObjectStore {
     const uint64_t generation = BeginChange(key);
     const Status s = store_->Delete(key);
     EndChange(key, generation, nullptr, 0);
+    return s;
+  }
+
+  Status DeleteMany(const std::vector<std::string>& keys,
+                    std::vector<std::string>* failed) override {
+    std::vector<std::pair<const std::string*, uint64_t>> changes;
+    for (const std::string& key : keys) {
+      if (cacheable_(key)) {
+        changes.emplace_back(&key, BeginChange(key));
+      }
+    }
+    const Status s = store_->DeleteMany(keys, failed);
+    for (const auto& [key, generation] : changes) {
+      EndChange(*key, generation, nullptr, 0);
+    }
     return s;
   }
 

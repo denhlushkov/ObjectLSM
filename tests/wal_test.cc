@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Tests for the Write-Ahead Log (design doc: 4.1, 9.2, U-05, FI-01, F-02).
 #include <gtest/gtest.h>
 

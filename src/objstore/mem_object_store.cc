@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Object store in memory: a sorted map from key to an immutable value. A
 // read takes a reference to the value under the lock and copies outside it,
 // so a write that replaces the object meanwhile does not disturb it.

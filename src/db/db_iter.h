@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The engine's user-facing iterator: turns a merged stream of internal keys
 // into user keys at one snapshot sequence number.
 //

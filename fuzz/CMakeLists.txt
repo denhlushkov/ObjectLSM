@@ -1,3 +1,6 @@
+# Copyright 2026 Denys Hlushkov
+# SPDX-License-Identifier: Apache-2.0
+
 # Fuzz targets (design doc 6.2, L4: F-01 and F-02). Each target is built as
 #  * fuzz_<name>_standalone: a driver that runs the target on its seed
 #    inputs and on deterministic random mutations of them. It builds with

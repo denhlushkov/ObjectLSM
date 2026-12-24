@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Tables in an object store (Options::object_store; docs/OBJECT_STORE.md,
 // phase 3).
 //
@@ -14,8 +17,7 @@
 //                         (AlreadyExists)
 //   NewRandomAccessFile   a file that reads ranges of the object. Opening it
 //                         makes no request, so a missing object shows up as
-//                         Corruption at the first read; the engine asks for
-//                         the size first (TableFile::Open)
+//                         Corruption at the first read
 //   GetFileSize           GetSize
 //   FileExists            GetSize succeeds
 //   RemoveFile            Delete: OK also for a missing object

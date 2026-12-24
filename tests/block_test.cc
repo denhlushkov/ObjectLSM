@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Tests for data block encoding (design doc: 4.3, 9.2, U-04).
 #include "sstable/block.h"
 

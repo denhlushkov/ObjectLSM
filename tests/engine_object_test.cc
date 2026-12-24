@@ -1,11 +1,18 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The engine with its tables in an object store (Options::object_store;
 // docs/OBJECT_STORE.md, phase 3): where the files go, which prefix a
 // database may use, how many requests reads cost, and what survives a
 // failed request or a power cut.
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -14,11 +21,13 @@
 #include "crash_workload.h"
 #include "db/filename.h"
 #include "db/table_store.h"
+#include "db/version_set.h"
 #include "engine_fixtures.h"
 #include "fault_env.h"
 #include "fault_object_store.h"
 #include "lsm/db.h"
 #include "lsm/object_store.h"
+#include "sstable/table_options.h"
 #include "test_util.h"
 #include "util/random.h"
 
@@ -60,8 +69,7 @@ std::set<uint64_t> TableObjects(ObjectStore* store,
 }
 
 size_t LiveTables(StorageEngine* db) {
-  const EngineStats stats = db->GetStats();
-  return stats.level0_files + stats.level1_files;
+  return test::LiveTables(db->GetStats());
 }
 
 Options ObjectOptions(Env* env, ObjectStore* store) {
@@ -159,6 +167,54 @@ TEST_F(EngineObjectTest, OptionsAreChecked) {
   ASSERT_OK(db_->Put("k", "v"));
   ASSERT_OK(db_->FlushMemTable());
   EXPECT_EQ(TableObjects(store_.get(), "").size(), 1u);
+}
+
+TEST_F(EngineObjectTest, UnsetSizesDependOnWhereTheTablesAre) {
+  Options options;
+  EXPECT_EQ(BlockSize(options), 4096u);
+  EXPECT_EQ(TargetFileSize(options), 2u << 20);
+  options.object_store = store_.get();
+  EXPECT_EQ(BlockSize(options), 16u << 10);
+  EXPECT_EQ(TargetFileSize(options), 64u << 20);
+  EXPECT_EQ(TableOptions::ForEngine(options, BytewiseComparator()).block_size,
+            16u << 10);
+  // Set, they count as they are, also with the value of a default.
+  options.block_size = 4096;
+  options.target_file_size = 2 << 20;
+  EXPECT_EQ(BlockSize(options), 4096u);
+  EXPECT_EQ(TargetFileSize(options), 2u << 20);
+  options.object_store = nullptr;
+  options.block_size = 16 << 10;
+  options.target_file_size = 64 << 20;
+  EXPECT_EQ(BlockSize(options), 16u << 10);
+  EXPECT_EQ(TargetFileSize(options), 64u << 20);
+}
+
+// 5 MiB of tables, compacted: one table by default, three of 2 MiB if the
+// options say so. The size of the blocks shows in the number of requests.
+TEST_F(EngineObjectTest, CompactionMakesLargeTablesByDefault) {
+  options_ = Options();
+  options_.env = env_.get();
+  options_.object_store = &faults_;
+  options_.object_prefix = kPrefix;
+  test::TurnOffAutomaticCompaction(&options_);
+  Open();
+  Fill(4000, 1000);
+  ASSERT_OK(db_->FlushMemTable());
+  Fill(4000, 1000, 2);
+  ASSERT_OK(db_->CompactAll());
+  EXPECT_EQ(LiveTables(db_.get()), 1u);
+  EXPECT_EQ(ScanAll(db_.get()), model_);
+
+  options_.target_file_size = 2 << 20;
+  Reopen();
+  ASSERT_OK(db_->Put(test::NumberKey(0), "first"));
+  ASSERT_OK(db_->Put(test::NumberKey(8000), "last"));
+  model_[test::NumberKey(0)] = "first";
+  model_[test::NumberKey(8000)] = "last";
+  ASSERT_OK(db_->CompactAll());
+  EXPECT_GE(LiveTables(db_.get()), 3u);
+  EXPECT_EQ(ScanAll(db_.get()), model_);
 }
 
 TEST_F(EngineObjectTest, DatabaseKeepsItsTablesWhereItWasCreated) {
@@ -313,6 +369,20 @@ class ObjectRequestTest : public EngineObjectTest {
   }
 
   uint64_t Reads() { return faults_.requests(ObjectOp::kRead); }
+
+  // A database of many small Level-1 tables, closed.
+  void MakeManyTables() {
+    options_.target_file_size = 8 << 10;
+    options_.level1_size = SIZE_MAX;  // by number in one level
+    Open();
+    Fill(3000, 100);
+    ASSERT_OK(db_->FlushMemTable());
+    Fill(3000, 100, 2);  // overlaps: one table alone would only move
+    ASSERT_OK(db_->CompactAll());
+    ASSERT_GT(LiveTables(db_.get()), 20u);
+    ASSERT_OK(db_->Close());
+    db_.reset();
+  }
 };
 
 TEST_F(ObjectRequestTest, OpenReadsEachTableOnceAndClaimsThePrefixOnce) {
@@ -325,14 +395,160 @@ TEST_F(ObjectRequestTest, OpenReadsEachTableOnceAndClaimsThePrefixOnce) {
   db_.reset();
   faults_.ResetCounters();
   Open();
-  // Per table: its size, then the footer, then the filter and the index in
-  // one read. Then the IDENTITY object, and two listings (Open's own and the
-  // one that removes leftovers).
-  EXPECT_EQ(faults_.requests(ObjectOp::kGetSize), 3u);
-  EXPECT_EQ(Reads(), 3u * 2 + 1);
+  // One read per table: its end, with the filter, the index and the footer.
+  // Then the IDENTITY object, and two listings (Open's own and the one that
+  // removes leftovers).
+  EXPECT_EQ(faults_.requests(ObjectOp::kGetSize), 0u);
+  EXPECT_EQ(Reads(), 3u + 1);
   EXPECT_EQ(faults_.requests(ObjectOp::kList), 2u);
   EXPECT_EQ(faults_.requests(ObjectOp::kWrite), 0u);
   EXPECT_EQ(faults_.requests(ObjectOp::kDelete), 0u);
+}
+
+TEST_F(ObjectRequestTest, LargeIndexIsReadWithTheRestOfTheEnd) {
+  options_.block_size = 256;
+  Open();
+  Fill(10000, 100);  // an index of ~8000 entries
+  ASSERT_OK(db_->FlushMemTable());
+  Reopen();
+  faults_.ResetCounters();
+  Reopen();
+  EXPECT_EQ(Reads(), 1u + 1);
+  EXPECT_GT(faults_.bytes_read(), kMinTableTail);
+  // An estimate that is too low, because the table was written with smaller
+  // blocks than the options say: one read more.
+  options_.block_size = 1 << 20;
+  faults_.ResetCounters();
+  Reopen();
+  EXPECT_EQ(Reads(), 2u + 1);
+  EXPECT_EQ(ScanAll(db_.get()), model_);
+}
+
+TEST_F(ObjectRequestTest, NewTablesAreNotReadBack) {
+  std::mutex mu;
+  std::set<std::string> read;
+  faults_.SetHook([&](ObjectOp op, const std::string& key) {
+    if (op == ObjectOp::kRead) {
+      std::lock_guard<std::mutex> l(mu);
+      read.insert(key);
+    }
+  });
+  Open();
+  Fill(500, 100);
+  read.clear();
+  ASSERT_OK(db_->FlushMemTable());
+  EXPECT_TRUE(read.empty());
+  Fill(500, 100, 2);
+  ASSERT_OK(db_->FlushMemTable());
+  EXPECT_TRUE(read.empty());
+  ASSERT_OK(db_->CompactAll());
+  EXPECT_EQ(read.size(), 2u);  // the inputs
+  const std::set<uint64_t> tables = TableObjects(store_.get());
+  ASSERT_EQ(tables.size(), 1u);
+  EXPECT_EQ(read.count(TableObjectKey(kPrefix, FileNumber(*tables.begin()))),
+            0u);
+  EXPECT_EQ(ScanAll(db_.get()), model_);
+
+  // The tables that a replay of the WAL writes are not read either.
+  Fill(100, 100, 3);
+  ASSERT_OK(db_->Close());
+  db_.reset();
+  read.clear();
+  Open();
+  EXPECT_EQ(LiveTables(db_.get()), 2u);
+  EXPECT_EQ(read, (std::set<std::string>{
+                      "p/IDENTITY",
+                      TableObjectKey(kPrefix, FileNumber(*tables.begin()))}));
+  EXPECT_EQ(ScanAll(db_.get()), model_);
+  faults_.SetHook(nullptr);
+}
+
+TEST_F(ObjectRequestTest, TablesAreOpenedInParallel) {
+  ASSERT_NO_FATAL_FAILURE(MakeManyTables());
+  std::mutex mu;
+  std::condition_variable cv;
+  int running = 0;
+  int peak = 0;
+  faults_.SetHook([&](ObjectOp op, const std::string& key) {
+    if (op != ObjectOp::kRead || !key.ends_with(".sst")) {
+      return;
+    }
+    std::unique_lock<std::mutex> lock(mu);
+    peak = std::max(peak, ++running);
+    cv.notify_all();
+    // The first requests wait for each other; one at a time would time out.
+    cv.wait_for(lock, std::chrono::seconds(20), [&] { return peak >= 16; });
+    --running;
+  });
+  faults_.ResetCounters();
+  Open();
+  faults_.SetHook(nullptr);
+  EXPECT_EQ(peak, 16);
+  EXPECT_EQ(Reads(), LiveTables(db_.get()) + 1);
+  EXPECT_EQ(faults_.requests(ObjectOp::kGetSize), 0u);
+  EXPECT_EQ(ScanAll(db_.get()), model_);
+  ASSERT_OK(db_->CheckInvariants());
+}
+
+TEST_F(ObjectRequestTest, ErrorOfAParallelOpenIsTheFirstTables) {
+  ASSERT_NO_FATAL_FAILURE(MakeManyTables());
+  const std::set<uint64_t> tables = TableObjects(store_.get());
+  const std::vector<uint64_t> numbers(tables.begin(), tables.end());
+  const Objects saved = SaveObjects(store_.get());
+  for (const size_t first : {size_t{0}, size_t{7}, numbers.size() - 2}) {
+    for (size_t i = first; i < numbers.size(); ++i) {
+      ASSERT_OK(
+          store_->Delete(TableObjectKey(kPrefix, FileNumber(numbers[i]))));
+    }
+    for (int round = 0; round < 10; ++round) {
+      const Status s = TryOpen();
+      EXPECT_CORRUPTION(s);
+      EXPECT_NE(
+          s.message().find(TableObjectKey(kPrefix, FileNumber(numbers[first]))),
+          std::string::npos)
+          << s;
+      EXPECT_EQ(db_, nullptr);
+    }
+    for (const auto& [key, data] : saved) {
+      ASSERT_OK(store_->Put(key, data));
+    }
+  }
+  Open();
+  EXPECT_EQ(ScanAll(db_.get()), model_);
+}
+
+TEST_F(ObjectRequestTest, DamagedOrResizedTableIsCorruptionAtOpen) {
+  Open();
+  Fill(500, 100);
+  ASSERT_OK(db_->FlushMemTable());
+  ASSERT_OK(db_->Close());
+  db_.reset();
+  const std::string key =
+      TableObjectKey(kPrefix, FileNumber(*TableObjects(store_.get()).begin()));
+  std::string data;
+  ASSERT_OK(store_->Get(key, &data));
+  auto flipped = [&](size_t from_end) {
+    std::string bad = data;
+    bad[bad.size() - from_end] ^= 1;
+    return bad;
+  };
+  const std::vector<std::string> damaged = {
+      data + "x",   data.substr(0, data.size() - 1),
+      "",           data.substr(0, data.size() / 2),
+      flipped(1),   flipped(30),  // the footer
+      flipped(100),               // the index
+  };
+  for (size_t i = 0; i < damaged.size(); ++i) {
+    ASSERT_OK(store_->Put(key, damaged[i]));
+    const Status s = TryOpen();
+    EXPECT_CORRUPTION(s) << i;
+    EXPECT_NE(s.message().find(key.substr(key.rfind('/') + 1)),
+              std::string::npos)
+        << i << ": " << s;
+  }
+  ASSERT_OK(store_->Put(key, data));
+  Open();
+  EXPECT_EQ(ScanAll(db_.get()), model_);
 }
 
 TEST_F(ObjectRequestTest, LookupCostsAtMostOneReadAndAMissUsuallyNone) {
@@ -393,7 +609,7 @@ INSTANTIATE_TEST_SUITE_P(Answers, ObjectFaultTest, ::testing::Bool(),
                          });
 
 TEST_P(ObjectFaultTest, EveryFailedRequestKeepsTheAcknowledgedWrites) {
-  const auto ops = CrashWorkload(40);
+  const auto ops = CrashWorkload(70);
   uint64_t k = 1;
   for (;; ++k) {
     ASSERT_LT(k, 20000u);
@@ -462,7 +678,7 @@ TEST_P(ObjectFaultTest, EveryFailedRequestDuringRecoveryIsHarmless) {
     Options options = ObjectOptions(env.get(), store.get());
     std::unique_ptr<StorageEngine> db;
     ASSERT_OK(StorageEngine::Open(kDb, options, &db));
-    for (int i = 0; i < 40; ++i) {  // some in tables
+    for (int i = 0; i < 100; ++i) {  // some in tables
       model[test::NumberKey(i)] = std::string(40, 'a');
       ASSERT_OK(db->Put(test::NumberKey(i), model[test::NumberKey(i)]));
     }
@@ -470,7 +686,7 @@ TEST_P(ObjectFaultTest, EveryFailedRequestDuringRecoveryIsHarmless) {
     db.reset();
     options.write_buffer_size = 1 << 20;
     ASSERT_OK(StorageEngine::Open(kDb, options, &db));
-    for (int i = 20; i < 70; ++i) {  // the rest in the WAL
+    for (int i = 50; i < 200; ++i) {  // the rest in the WAL
       model[test::NumberKey(i)] = std::string(40, 'b');
       ASSERT_OK(db->Put(test::NumberKey(i), model[test::NumberKey(i)]));
     }

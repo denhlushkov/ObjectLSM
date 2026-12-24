@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // What lsm/http.h declares apart from the libcurl client, which
 // curl_http_client.cc defines when the build has libcurl.
 #include "lsm/http.h"

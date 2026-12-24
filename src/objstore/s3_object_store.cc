@@ -1,17 +1,25 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The object store in an S3 bucket (lsm/s3_object_store.h). Each call of
 // the store is one S3 request, or a few: a listing takes one per page of
-// keys, a large object one per part. Every request is signed afresh and
-// retried with random exponential backoff while S3 asks for a retry.
+// keys, a deletion of many objects one per 1000 keys, a large object one per
+// part. Every request is signed afresh and retried with random exponential
+// backoff while S3 asks for a retry.
 #include "objstore/s3_object_store.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <mutex>
 #include <random>
+#include <set>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -20,6 +28,7 @@
 #include "objstore/object_key.h"
 #include "objstore/s3_signer.h"
 #include "objstore/s3_xml.h"
+#include "util/md5.h"
 
 namespace lsm {
 
@@ -27,6 +36,7 @@ namespace {
 
 constexpr int kMaxBackoffMs = 600000;
 constexpr int kMaxListPageSize = 1000;
+constexpr int kMaxDeleteBatchSize = 1000;
 constexpr size_t kMaxParts = 10000;
 // Attempts to abort a multipart upload: an upload that stays costs money
 // until a lifecycle rule removes it, but a destructor should not wait long.
@@ -45,16 +55,18 @@ struct Call {
   std::vector<HttpHeader> headers;
   std::string_view body;
   // A 200 answer may still carry an <Error> document, which S3 does for
-  // CompleteMultipartUpload.
+  // CompleteMultipartUpload and DeleteObjects.
   bool error_in_ok_body = false;
   int max_attempts = 0;  // 0: the store's
+  // If not null and set, the call is not worth another attempt.
+  const std::atomic<bool>* cancelled = nullptr;
 
   std::string Describe() const {
     std::string out = method + " " + (key.empty() ? "the bucket" : key);
     for (size_t i = 0; i < query.size(); ++i) {
       const auto& name = query[i].first;
       if (name == "uploads" || name == "uploadId" || name == "partNumber" ||
-          name == "list-type") {
+          name == "list-type" || name == "delete") {
         out += (i == 0 ? "?" : "&") + name;
       }
     }
@@ -117,6 +129,11 @@ std::string AnswerText(const Answer& answer) {
 
 class S3ObjectStore;
 
+// Buffers what is appended and, once that is more than a part, uploads part
+// after part. Up to upload_parallelism parts are under way at a time, each
+// on a thread of the writer; an Append that has another part ready waits for
+// room. The first part that fails cancels the rest, and fails the Append or
+// the Close after it.
 class S3ObjectWriter final : public ObjectWriter {
  public:
   S3ObjectWriter(S3ObjectStore* store, std::string key, WriteMode mode)
@@ -127,18 +144,45 @@ class S3ObjectWriter final : public ObjectWriter {
   Status Close() override;
 
  private:
+  struct Part {
+    size_t number = 0;
+    std::string data;
+  };
+
+  // Uploads the next part, or hands it to a thread.
   Status UploadPart(std::string_view data);
+  // The work of a thread: uploads queued parts until told to stop.
+  void UploadQueuedParts();
+  // The part has been uploaded, or not.
+  void FinishPart(size_t number, const Status& s, std::string etag);
+  // Waits until the parts handed over are done, and ends the threads. The
+  // first error of a part.
+  Status FinishParts();
   void Abort();
 
   S3ObjectStore* const store_;
   const std::string key_;
   const WriteMode mode_;
   std::string buffer_;
-  std::string upload_id_;  // of the multipart upload, once one started
-  std::vector<std::string> etags_;
-  Status status_;  // the first error of an Append
+  // Of the multipart upload, once one started; does not change while a
+  // thread runs.
+  std::string upload_id_;
+  size_t parts_ = 0;  // handed over so far
+  Status status_;     // the first error of an Append
   bool closed_ = false;
   Status close_status_;
+
+  std::vector<std::thread> threads_;
+  std::atomic<bool> part_failed_{false};  // no other part matters any more
+  std::mutex mu_;
+  std::condition_variable work_;  // a part is queued, or stop_ is set
+  std::condition_variable room_;  // a part is done
+  // Guarded by mu_:
+  std::deque<Part> queue_;
+  size_t under_way_ = 0;  // queued, or being uploaded
+  bool stop_ = false;
+  std::vector<std::string> etags_;  // by part, from 0
+  Status part_status_;              // the first error of a part
 };
 
 class S3ObjectStore final : public ObjectStore {
@@ -323,6 +367,30 @@ class S3ObjectStore final : public ObjectStore {
     return s;
   }
 
+  Status DeleteMany(const std::vector<std::string>& keys,
+                    std::vector<std::string>* failed) override {
+    Status s = CheckObjectKeys(keys, failed);
+    if (!s.ok()) {
+      return s;
+    }
+    DeleteOutcome outcome{Status::OK(), failed};
+    const auto batch_size = static_cast<size_t>(hooks_.delete_batch_size);
+    std::vector<std::string> batch;
+    for (const std::string& key : keys) {
+      if (!s3::XmlCanHoldKey(key)) {
+        outcome.Add(key, Delete(key));
+        continue;
+      }
+      batch.push_back(key);
+      if (batch.size() == batch_size) {
+        DeleteBatch(std::move(batch), &outcome);
+        batch.clear();
+      }
+    }
+    DeleteBatch(std::move(batch), &outcome);
+    return outcome.first;
+  }
+
   // A whole object in one request.
   Status PutObject(const std::string& key, WriteMode mode,
                    std::string_view data) {
@@ -357,8 +425,10 @@ class S3ObjectStore final : public ObjectStore {
   }
 
   Status PutPart(const std::string& key, const std::string& upload_id,
-                 size_t number, std::string_view data, std::string* etag) {
+                 size_t number, std::string_view data,
+                 const std::atomic<bool>* cancelled, std::string* etag) {
     Call call("PUT", key);
+    call.cancelled = cancelled;
     call.query = {{"partNumber", std::to_string(number)},
                   {"uploadId", upload_id}};
     call.body = data;
@@ -406,14 +476,124 @@ class S3ObjectStore final : public ObjectStore {
   }
 
   size_t part_size() const { return options_.part_size; }
+  size_t upload_parallelism() const {
+    return static_cast<size_t>(options_.upload_parallelism);
+  }
 
  private:
+  // What DeleteMany returns.
+  struct DeleteOutcome {
+    Status first;
+    std::vector<std::string>* failed;
+
+    void Add(const std::string& key, const Status& s) {
+      if (s.ok()) {
+        return;
+      }
+      if (failed != nullptr) {
+        failed->push_back(key);
+      }
+      if (first.ok()) {
+        first = s;
+      }
+    }
+  };
+
+  // Deletes the objects in one request; those that S3 asks to try again, in
+  // another one after a wait.
+  void DeleteBatch(std::vector<std::string> keys, DeleteOutcome* outcome) {
+    for (int attempt = 0; !keys.empty(); ++attempt) {
+      // One key needs no batch.
+      Status s = Status::NotSupported("");
+      std::vector<s3::DeleteError> errors;
+      if (keys.size() > 1 && !no_delete_objects_.load()) {
+        s = DeleteObjects(keys, &errors);
+        if (s.is_not_supported()) {
+          no_delete_objects_.store(true);
+        }
+      }
+      if (s.is_not_supported()) {
+        for (const std::string& key : keys) {
+          outcome->Add(key, Delete(key));
+        }
+        return;
+      }
+      if (!s.ok()) {
+        for (const std::string& key : keys) {
+          outcome->Add(key, s);
+        }
+        return;
+      }
+      keys.clear();
+      for (const s3::DeleteError& error : errors) {
+        if (error.code == "NoSuchKey") {
+          continue;  // deleted already
+        }
+        if (attempt + 1 < options_.max_attempts &&
+            IsRetryable(/*status=*/0, error.code)) {
+          keys.push_back(error.key);
+          continue;
+        }
+        outcome->Add(error.key,
+                     Status::IOError("DELETE " + error.key + ": " + error.code +
+                                     ": " + error.message));
+      }
+      if (!keys.empty()) {
+        Wait(attempt);
+      }
+    }
+  }
+
+  // One DeleteObjects request: the objects it did not delete, or an error
+  // that says nothing about any of them. NotSupported if the service has no
+  // such request.
+  Status DeleteObjects(const std::vector<std::string>& keys,
+                       std::vector<s3::DeleteError>* errors) {
+    const std::string body = s3::DeleteObjectsBody(keys);
+    const Md5Digest md5 = Md5Of(body);
+    Call call("POST");
+    call.query = {{"delete", ""}};
+    // S3 demands it, although the signature may cover the body too.
+    call.headers.push_back(
+        {"content-md5",
+         s3::Base64Encode(
+             {reinterpret_cast<const char*>(md5.data()), md5.size()})});
+    call.body = body;
+    call.error_in_ok_body = true;
+    Answer answer;
+    Status s = Execute(call, &answer);
+    if (!s.ok()) {
+      return s;
+    }
+    if (answer.failed) {
+      if (answer.response.status == 405 ||
+          answer.error.code == "NotImplemented") {
+        return Status::NotSupported(call.Describe() + ": " +
+                                    AnswerText(answer));
+      }
+      return ErrorStatus(call, answer);
+    }
+    s = s3::ParseDeleteResult(answer.response.body, errors);
+    if (!s.ok()) {
+      return Status::IOError(call.Describe() + ": " + s.message());
+    }
+    const std::set<std::string_view> asked(keys.begin(), keys.end());
+    for (const s3::DeleteError& error : *errors) {
+      if (asked.count(error.key) == 0) {
+        return Status::IOError(call.Describe() + ": an error for \"" +
+                               error.key + "\", which it was not asked for");
+      }
+    }
+    return Status::OK();
+  }
+
   // Sends the call until S3 gives a final answer, or the attempts run out
   // (IOError). A final answer may still be an error: answer->failed.
   Status Execute(const Call& call, Answer* answer) {
-    const std::string payload_hash = call.body.empty()
-                                         ? std::string(s3::kEmptyPayloadHash)
-                                         : Sha256Hex(call.body);
+    const std::string payload_hash =
+        call.body.empty()       ? std::string(s3::kEmptyPayloadHash)
+        : options_.sign_payload ? Sha256Hex(call.body)
+                                : std::string(s3::kUnsignedPayload);
     std::string url = endpoint_.scheme + "://" + host_;
     if (call.key.empty()) {
       url += bucket_path_;
@@ -431,8 +611,12 @@ class S3ObjectStore final : public ObjectStore {
     const int attempts =
         call.max_attempts > 0 ? call.max_attempts : options_.max_attempts;
     Status last;
-    for (int attempt = 0; attempt < attempts; ++attempt) {
+    int attempt = 0;
+    for (; attempt < attempts; ++attempt) {
       if (attempt > 0) {
+        if (call.cancelled != nullptr && call.cancelled->load()) {
+          break;
+        }
         Wait(attempt - 1);
       }
       S3Credentials credentials = options_.credentials;
@@ -477,7 +661,7 @@ class S3ObjectStore final : public ObjectStore {
     }
     *answer = Answer();
     return Status::IOError(last.message() + " (after " +
-                           std::to_string(attempts) + " attempts)");
+                           std::to_string(attempt) + " attempts)");
   }
 
   // The status of a final answer that failed.
@@ -541,6 +725,8 @@ class S3ObjectStore final : public ObjectStore {
   std::string host_;         // the Host header
   std::string bucket_path_;  // "/bucket", or "/" in virtual-hosted style
   std::atomic<int64_t> clock_offset_{0};
+  // The service refused DeleteObjects: objects are deleted one by one.
+  std::atomic<bool> no_delete_objects_{false};
   std::mutex random_mu_;
   std::mt19937_64 random_;
 };
@@ -575,22 +761,94 @@ Status S3ObjectWriter::Append(std::string_view data) {
 }
 
 Status S3ObjectWriter::UploadPart(std::string_view data) {
-  if (etags_.size() == kMaxParts) {
+  if (parts_ == kMaxParts) {
     return Status::IOError(key_ + ": an object of more than " +
                            std::to_string(kMaxParts) + " parts");
   }
-  Status s;
   if (upload_id_.empty()) {
-    s = store_->StartUpload(key_, &upload_id_);
+    Status s = store_->StartUpload(key_, &upload_id_);
+    if (!s.ok()) {
+      return s;
+    }
   }
+  const size_t number = ++parts_;
+  const size_t parallelism = store_->upload_parallelism();
+  std::unique_lock<std::mutex> l(mu_);
+  etags_.resize(parts_);
+  room_.wait(l, [&] { return under_way_ < parallelism; });
+  if (!part_status_.ok()) {
+    return part_status_;
+  }
+  ++under_way_;
+  // A thread for each part under way, as long as there are threads to have.
+  if (parallelism > 1 && threads_.size() < under_way_) {
+    try {
+      threads_.emplace_back([this] { UploadQueuedParts(); });
+    } catch (const std::system_error&) {
+      // The threads there are take the part, or this one if there is none.
+    }
+  }
+  if (!threads_.empty()) {
+    queue_.push_back(Part{number, std::string(data)});
+    work_.notify_one();
+    return Status::OK();
+  }
+  l.unlock();
   std::string etag;
-  if (s.ok()) {
-    s = store_->PutPart(key_, upload_id_, etags_.size() + 1, data, &etag);
-  }
-  if (s.ok()) {
-    etags_.push_back(std::move(etag));
-  }
+  Status s = store_->PutPart(key_, upload_id_, number, data, nullptr, &etag);
+  FinishPart(number, s, std::move(etag));
   return s;
+}
+
+void S3ObjectWriter::UploadQueuedParts() {
+  while (true) {
+    Part part;
+    {
+      std::unique_lock<std::mutex> l(mu_);
+      work_.wait(l, [&] { return stop_ || !queue_.empty(); });
+      if (queue_.empty()) {
+        return;
+      }
+      part = std::move(queue_.front());
+      queue_.pop_front();
+    }
+    std::string etag;
+    Status s;
+    if (!part_failed_.load()) {
+      s = store_->PutPart(key_, upload_id_, part.number, part.data,
+                          &part_failed_, &etag);
+    }
+    std::string().swap(part.data);  // before another part takes its place
+    FinishPart(part.number, s, std::move(etag));
+  }
+}
+
+void S3ObjectWriter::FinishPart(size_t number, const Status& s,
+                                std::string etag) {
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    etags_[number - 1] = std::move(etag);
+    if (!s.ok() && part_status_.ok()) {
+      part_status_ = s;
+      part_failed_.store(true);
+    }
+    --under_way_;
+  }
+  room_.notify_one();
+}
+
+Status S3ObjectWriter::FinishParts() {
+  {
+    std::lock_guard<std::mutex> l(mu_);
+    stop_ = true;
+  }
+  work_.notify_all();
+  for (std::thread& thread : threads_) {
+    thread.join();
+  }
+  threads_.clear();
+  std::lock_guard<std::mutex> l(mu_);
+  return part_status_;
 }
 
 Status S3ObjectWriter::Close() {
@@ -606,6 +864,9 @@ Status S3ObjectWriter::Close() {
       s = UploadPart(buffer_);
     }
     if (s.ok()) {
+      s = FinishParts();
+    }
+    if (s.ok()) {
       s = store_->CompleteUpload(key_, mode_, upload_id_, etags_);
     }
   }
@@ -619,6 +880,10 @@ Status S3ObjectWriter::Close() {
 }
 
 void S3ObjectWriter::Abort() {
+  // No request for a part may be under way: S3 could keep a part that
+  // arrives after the upload was aborted.
+  part_failed_.store(true);
+  FinishParts().IgnoreError();
   if (!upload_id_.empty()) {
     store_->AbortUpload(key_, upload_id_);
     upload_id_.clear();
@@ -670,6 +935,21 @@ Status NewS3ObjectStore(const S3Options& options, const StoreHooks& hooks,
     return Status::InvalidArgument("S3 part_size is out of [" +
                                    std::to_string(hooks.min_part_size) + ", " +
                                    std::to_string(kMaxS3PartSize) + "]");
+  }
+  if (options.upload_parallelism < 1 ||
+      options.upload_parallelism > kMaxS3UploadParallelism) {
+    return Status::InvalidArgument("S3 upload_parallelism is out of [1, " +
+                                   std::to_string(kMaxS3UploadParallelism) +
+                                   "]");
+  }
+  if (!options.sign_payload && endpoint.scheme != "https") {
+    return Status::InvalidArgument(
+        "S3 sign_payload can be off only for an https endpoint: nothing else "
+        "would protect the bodies of requests on the way");
+  }
+  if (hooks.delete_batch_size < 1 ||
+      hooks.delete_batch_size > kMaxDeleteBatchSize) {
+    return Status::InvalidArgument("S3 deletion size is out of [1, 1000]");
   }
   if (hooks.list_page_size < 1 || hooks.list_page_size > kMaxListPageSize) {
     return Status::InvalidArgument("S3 list page size is out of [1, 1000]");

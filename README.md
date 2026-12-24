@@ -2,7 +2,8 @@
 
 An embedded LSM-tree key-value storage engine written in C++20 that keeps
 its data in an object store such as Amazon S3, or in a directory on a local
-disk. It has no runtime dependencies (libcurl is optional, for the S3 store).
+disk. It has no runtime dependencies (libcurl is optional, for the S3 store, as
+are LZ4 and zstd, for compressed tables).
 
 The design document is [docs/DESIGN.md](docs/DESIGN.md).
 Section 9 of it records what is implemented, the decisions and format
@@ -32,15 +33,16 @@ All milestones **M0–M5** of the design are implemented:
 | `src/wal/` | Write-ahead log writer and reader: versioned file header, header and record CRCs, torn-tail detection, batch records |
 | `src/filter/` | Bloom filter: 10 bits/key and 7 probes using Kirsch–Mitzenmacher double hashing |
 | `src/cache/` | Sharded LRU block cache (hash table + intrusive doubly linked list); cache of open table files (`max_open_files`) |
-| `src/sstable/` | Prefix-compressed data blocks with restart points; index, filter and a versioned footer; table builder and reader; buffered reads with readahead |
-| `src/compaction/` | K-way merging iterator, compaction iterator, Level 0 → Level 1 compaction; with an object store, tables that overlap nothing move instead of being rewritten |
-| `src/db/` | File names, flush, MANIFEST/CURRENT (`VersionSet`), WAL replay (`recovery`), the `StorageEngine` (`DBImpl`) with one background thread, snapshot iterators, `WriteBatch`, tables in an object store (`table_store`), the manifests and WAL objects of a diskless database (`object_log`), its garbage collection, read-only replicas (`db_replica`), checkpoints (`checkpoint`, `db_checkpoint`) and clones (`clone`) |
+| `src/sstable/` | Prefix-compressed data blocks with restart points, optionally compressed with LZ4 or zstd; index, filter and a versioned footer; table builder and reader; buffered reads with readahead, and windows fetched ahead for compactions |
+| `src/compaction/` | K-way merging iterator, compaction iterator, the choice of what to compact among seven levels, and which compactions may run at once; tables that overlap nothing move instead of being rewritten |
+| `src/db/` | File names, flush, MANIFEST/CURRENT (`VersionSet`), WAL replay (`recovery`), the `StorageEngine` (`DBImpl`) with a flush thread and compaction threads, snapshot iterators, `WriteBatch`, tables in an object store (`table_store`), the manifests and WAL objects of a diskless database (`object_log`), its garbage collection, read-only replicas (`db_replica`), checkpoints (`checkpoint`, `db_checkpoint`) and clones (`clone`) |
 
 The public API is in [include/lsm/db.h](include/lsm/db.h):
 
 ```cpp
 std::unique_ptr<lsm::StorageEngine> db;
-lsm::Options options;  // 4 MB MemTable, 4 KB blocks, 32 MB cache, 10 bloom bits/key
+lsm::Options options;  // 4 MB MemTable, 4 KB blocks (16 KB in an object store),
+                       // 32 MB cache, 10 bloom bits/key
 lsm::Status s = lsm::StorageEngine::Open("/path/to/db", options, &db);
 s = db->Put("key", "value");
 std::string value;
@@ -71,6 +73,44 @@ Logs and manifests are written in WAL format version 2, which added the
 records of write batches. This version reads databases of the version before
 it; that one refuses a database once this version has opened it, with
 `NotSupported`.
+
+## Using it in your project
+
+You need CMake ≥ 3.21 and a C++20 compiler. Let CMake download and build
+the library with your project:
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(objectlsm
+  GIT_REPOSITORY https://github.com/denhlushkov/lsm-hdv.git
+  GIT_TAG        <a tag or a commit>)
+FetchContent_MakeAvailable(objectlsm)
+
+target_link_libraries(my_program PRIVATE objectlsm::lsm)
+```
+
+Your project gets the library only: its tests, fuzz targets, benchmarks,
+tools and install rules are off, and the build type stays yours. To install
+the library with your project, set `LSM_INSTALL` to `ON`.
+
+Or install it once, and find it:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/objectlsm
+cmake --build build --target lsm
+cmake --install build --component objectlsm
+```
+
+```cmake
+find_package(objectlsm 0.2 REQUIRED)  # with CMAKE_PREFIX_PATH=/opt/objectlsm
+target_link_libraries(my_program PRIVATE objectlsm::lsm)
+```
+
+Before 1.0, `find_package` takes only the minor version it asks for. A
+library built with libcurl, LZ4 or zstd (`LSM_WITH_CURL`, `LSM_WITH_LZ4`,
+`LSM_WITH_ZSTD`) needs them in the project that uses it too. [examples/consumer/](examples/consumer/) is a small
+project that does both; `cmake -P scripts/consumer_test.cmake` builds and
+runs it both ways, and so does CI.
 
 ## Tables in an object store
 
@@ -144,7 +184,10 @@ options.object_store = store.get();
 ```
 
 The store signs its requests with Signature V4, uploads large objects in
-parts, and retries what S3 asks it to retry, after random, growing waits.
+parts (four at a time, `S3Options::upload_parallelism`), deletes up to 1000
+objects per request, and retries what S3 asks it to retry, after random,
+growing waits. Over `https`, `S3Options::sign_payload = false` saves hashing
+the bodies.
 It sends them through libcurl when the build has it (`LSM_WITH_CURL`), or
 through any `lsm::HttpClient` passed in `S3Options::http`. A diskless
 database needs conditional writes (`If-None-Match: *`), which some
@@ -173,7 +216,8 @@ goes on, and objects that no state needs any more are deleted only
 them.
 
 ```cpp
-// A read-only replica: it follows the writer every replica_refresh_ms.
+// A read-only replica: it looks for changes at least every
+// replica_refresh_ms (1 s by default; 0: only on Refresh).
 lsm::Options replica = options;
 replica.read_only = true;
 s = lsm::StorageEngine::Open("", replica, &reader);
@@ -209,7 +253,7 @@ The rules, the costs and the limits are in
 
 ## Building and testing
 
-You need CMake ≥ 3.20 and a C++20 compiler (tested with GCC 16 / MinGW-w64
+You need CMake ≥ 3.21 and a C++20 compiler (tested with GCC 16 / MinGW-w64
 on Windows, and with GCC 11 and Clang 14 on Linux). The build fetches
 GoogleTest and RapidCheck with git. Ninja is optional; any CMake generator
 works.
@@ -236,18 +280,23 @@ Options:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `LSM_BUILD_TESTS` | `ON` | Build the GoogleTest suite |
+| `LSM_BUILD_TESTS` | `ON` * | Build the GoogleTest suite |
 | `LSM_WITH_RAPIDCHECK` | `ON` | Build the property-based tests |
 | `LSM_WITH_ROCKSDB` | `OFF` | Also compare range scans with RocksDB (D-02); needs its headers and library, e.g. `apt install librocksdb-dev` |
-| `LSM_BUILD_FUZZERS` | `ON` | Build the fuzz targets with a standalone driver (any compiler; runs in ctest) |
+| `LSM_BUILD_FUZZERS` | `ON` * | Build the fuzz targets with a standalone driver (any compiler; runs in ctest) |
 | `LSM_LIBFUZZER` | `OFF` | Also build libFuzzer binaries of the fuzz targets (clang) |
-| `LSM_BUILD_BENCHMARKS` | `ON` | Build `bench/lsm_bench` (B-01…B-03) |
-| `LSM_BUILD_TOOLS` | `ON` | Build `lsm_cli`, `lsm_crashtest` and `lsm_soak` (`tools/`) |
+| `LSM_BUILD_BENCHMARKS` | `ON` * | Build `bench/lsm_bench` (B-01…B-04) |
+| `LSM_BUILD_TOOLS` | `ON` * | Build `lsm_cli`, `lsm_crashtest` and `lsm_soak` (`tools/`) |
+| `LSM_INSTALL` | `ON` * | Install the library, its headers and its CMake package |
 | `LSM_COVERAGE` | `OFF` | Instrument for coverage: `llvm-cov` with clang, `gcov` with GCC |
 | `LSM_MULL` | `OFF` | Mutation testing of the core library with Mull (clang); set `LSM_MULL_PLUGIN` to the Mull IR frontend |
 | `LSM_SANITIZE` | empty | Sanitizers to enable, e.g. `address,undefined` or `thread` (GCC/Clang) |
 | `LSM_WERROR` | `OFF` | Treat warnings as errors |
 | `LSM_WITH_CURL` | `AUTO` | The libcurl client of the S3 store: `AUTO` builds it if CMake finds libcurl (e.g. `apt install libcurl4-openssl-dev`), `ON` requires it, `OFF` leaves it out |
+| `LSM_WITH_LZ4`, `LSM_WITH_ZSTD` | `AUTO` | The codecs of `Options::compression`, in the same way (e.g. `apt install liblz4-dev libzstd-dev`) |
+
+\* `OFF` in a project that takes the library in with `FetchContent` or
+`add_subdirectory`.
 
 On Linux, sanitizer runs may need address-space randomization turned off:
 `setarch "$(uname -m)" -R ctest --test-dir build`. `scripts/valgrind.sh build`

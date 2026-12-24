@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // What the engine tests share: the fixture, comparison with a std::map model,
 // and the files of a database as plain data.
 #pragma once
@@ -6,6 +9,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -150,7 +154,17 @@ inline std::string NewestLog(Env* env) {
   return logs.empty() ? "" : std::string(kDb) + "/" + logs.back();
 }
 
-// Small buffers and files: a short workload flushes and compacts often.
+// The tables of all levels.
+inline size_t LiveTables(const EngineStats& stats) {
+  size_t tables = 0;
+  for (const EngineStats::Level& level : stats.levels) {
+    tables += level.files;
+  }
+  return tables;
+}
+
+// Small buffers and files: a short workload flushes and compacts often, and
+// reaches several levels.
 inline Options SmallOptions(Env* env) {
   Options options;
   options.env = env;
@@ -159,6 +173,8 @@ inline Options SmallOptions(Env* env) {
   options.level0_compaction_trigger = 2;
   options.level0_stop_writes_trigger = 3;
   options.target_file_size = 2048;
+  options.level1_size = 4096;
+  options.level_size_multiplier = 3;
   return options;
 }
 
@@ -166,6 +182,7 @@ inline Options SmallOptions(Env* env) {
 inline void TurnOffAutomaticCompaction(Options* options) {
   options->level0_compaction_trigger = 1000;
   options->level0_stop_writes_trigger = 1001;
+  options->level1_size = SIZE_MAX;
 }
 
 // Holds every read of a data block at the start of a table (offset 0) until

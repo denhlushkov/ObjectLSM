@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Env backed by the real file system: C stdio for file contents and
 // std::filesystem for directory operations. Portable across POSIX and Windows.
 // Error codes follow the contract in lsm/env.h.
@@ -469,9 +472,9 @@ class StdEnv final : public Env {
     }
     int fd = -1;
 #if defined(_WIN32)
-    const errno_t err =
-        _wsopen_s(&fd, path.c_str(), _O_RDWR | _O_CREAT | _O_NOINHERIT,
-                  _SH_DENYRW, _S_IREAD | _S_IWRITE);
+    const errno_t err = _wsopen_s(&fd, path.c_str(),
+                                  _O_RDWR | _O_CREAT | _O_BINARY | _O_NOINHERIT,
+                                  _SH_DENYRW, _S_IREAD | _S_IWRITE);
     if (err != 0) {
       return ErrnoError(fname + ": locked or not writable", err);
     }

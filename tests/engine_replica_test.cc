@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // A read-only replica of a diskless database (Options::read_only;
 // docs/OBJECT_STORE.md 8.2): it follows the writer's manifests and WAL
 // objects, writes nothing, and catches up on Refresh and in the background.
@@ -7,6 +10,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <thread>
@@ -122,6 +126,90 @@ TEST_F(ReplicaTest, FollowsFlushesCompactionsAndWrites) {
   ASSERT_OK(replica_->CheckInvariants());
 }
 
+TEST_F(ReplicaTest, ReadsEachNewTableOnce) {
+  options_.write_buffer_size = 1 << 20;
+  test::TurnOffAutomaticCompaction(&options_);
+  OpenWriter();
+  Write(100, 1);
+  ASSERT_OK(writer_->FlushMemTable());
+  OpenReplica();
+  for (int i = 2; i < 5; ++i) {
+    Write(100, i);
+    ASSERT_OK(writer_->FlushMemTable());
+  }
+  std::atomic<int> table_reads{0};
+  replica_store_.SetHook([&](ObjectOp op, const std::string& key) {
+    if (op == ObjectOp::kRead && key.ends_with(".sst")) {
+      ++table_reads;
+    }
+  });
+  replica_store_.ResetCounters();
+  ASSERT_OK(replica_->Refresh());
+  replica_store_.SetHook(nullptr);
+  EXPECT_EQ(table_reads, 3);  // the three tables it did not have
+  EXPECT_EQ(replica_store_.requests(ObjectOp::kGetSize), 0u);
+  EXPECT_EQ(ScanAll(replica_.get()), model_);
+}
+
+// A batch counts as many writes as it holds, both in a WAL object that the
+// replica reads and in one that it applies again under a newer manifest.
+TEST_F(ReplicaTest, FollowsBatches) {
+  test::TurnOffAutomaticCompaction(&options_);
+  OpenWriter();
+  OpenReplica();
+  const auto write_batch = [&](int from, int n) {
+    WriteBatch batch;
+    for (int i = from; i < from + n; ++i) {
+      ASSERT_OK(batch.Put(test::NumberKey(i), std::to_string(n)));
+      model_[test::NumberKey(i)] = std::to_string(n);
+    }
+    ASSERT_OK(writer_->Write(batch));
+    ASSERT_OK(writer_->Sync());
+  };
+  const auto expect_caught_up = [&] {
+    ASSERT_OK(replica_->Refresh());
+    EXPECT_EQ(ScanAll(replica_.get()), model_);
+    EXPECT_EQ(replica_->GetStats().last_sequence,
+              writer_->GetStats().last_sequence);
+  };
+  write_batch(0, 5);
+  expect_caught_up();
+  write_batch(3, 7);
+  expect_caught_up();
+  Write(10, 1);
+  expect_caught_up();
+}
+
+// A log format that this version does not know is not damage.
+TEST_F(ReplicaTest, WalObjectWithANewerLogIsNotSupported) {
+  OpenWriter();
+  Write(50, 1);
+  OpenReplica();
+  std::vector<uint64_t> ids;
+  ASSERT_OK(ListLogObjects(*store_, WalObjectDir(kPrefix), 0, &ids));
+  std::string log = EmptyLog();
+  log[4] = 3;  // the format version
+  ASSERT_OK(store_->Put(
+      WalObjectKey(kPrefix, ids.back() + 1),
+      EncodeWalObject(WriterTag{1, std::string(kWriterIdSize, 'n')}, log)));
+  EXPECT_NOT_SUPPORTED(replica_->Refresh());
+  EXPECT_EQ(ScanAll(replica_.get()), model_);
+  writer_.reset();  // it would find its next WAL object taken
+}
+
+// Close wakes the thread that catches up: it does not wait for the interval.
+TEST_F(ReplicaTest, CloseDoesNotWaitForTheInterval) {
+  OpenWriter();
+  replica_options_.replica_refresh_ms = kMaxReplicaRefreshMs;
+  replica_options_.replica_min_refresh_ms = kMaxReplicaRefreshMs;
+  OpenReplica();
+  // The thread waits by then.
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const auto start = std::chrono::steady_clock::now();
+  ASSERT_OK(replica_->Close());
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(20));
+}
+
 TEST_F(ReplicaTest, WritesNothing) {
   OpenWriter();
   Write(100, 1);
@@ -160,6 +248,11 @@ TEST_F(ReplicaTest, OptionsAreChecked) {
   for (const int bad : {-1, kMaxReplicaRefreshMs + 1}) {
     options = replica_options_;
     options.replica_refresh_ms = bad;
+    EXPECT_INVALID_ARGUMENT(StorageEngine::Open("", options, &db)) << bad;
+  }
+  for (const int bad : {0, kMaxReplicaRefreshMs + 1}) {
+    options = replica_options_;
+    options.replica_min_refresh_ms = bad;
     EXPECT_INVALID_ARGUMENT(StorageEngine::Open("", options, &db)) << bad;
   }
   EXPECT_INVALID_ARGUMENT(StorageEngine::Open("/dir", replica_options_, &db));
@@ -248,6 +341,178 @@ TEST_F(ReplicaTest, LostWalObjectIsCorruptionAndTheStateStays) {
   EXPECT_CORRUPTION(replica_->Refresh());
   EXPECT_EQ(ScanAll(replica_.get()), model_);  // what it had
   EXPECT_CORRUPTION(replica_->Refresh());
+}
+
+// The requests of a replica, in order, with the time of each.
+class RequestLog {
+ public:
+  struct Request {
+    ObjectOp op;
+    std::string key;
+    std::chrono::steady_clock::time_point at;
+  };
+
+  explicit RequestLog(FaultInjectionObjectStore* store) : store_(store) {
+    store_->SetHook([this](ObjectOp op, const std::string& key) {
+      std::lock_guard<std::mutex> l(mu_);
+      requests_.push_back({op, key, std::chrono::steady_clock::now()});
+    });
+  }
+  // REQUIRES: no request is under way.
+  ~RequestLog() { store_->SetHook(nullptr); }
+
+  std::vector<Request> all() const {
+    std::lock_guard<std::mutex> l(mu_);
+    return requests_;
+  }
+  int Count(ObjectOp op, const std::string& key) const {
+    int n = 0;
+    for (const Request& r : all()) {
+      n += r.op == op && r.key == key ? 1 : 0;
+    }
+    return n;
+  }
+  // The times between the listings of dir.
+  std::vector<std::chrono::steady_clock::duration> Gaps(
+      const std::string& dir) const {
+    std::vector<std::chrono::steady_clock::duration> gaps;
+    const Request* previous = nullptr;
+    const std::vector<Request> requests = all();
+    for (const Request& r : requests) {
+      if (r.op == ObjectOp::kList && r.key == dir) {
+        if (previous != nullptr) {
+          gaps.push_back(r.at - previous->at);
+        }
+        previous = &r;
+      }
+    }
+    return gaps;
+  }
+
+ private:
+  FaultInjectionObjectStore* const store_;
+  mutable std::mutex mu_;
+  std::vector<Request> requests_;
+};
+
+// A catch-up in the background that finds nothing: a listing of the
+// manifests and a GET of the next WAL object. New WAL objects cost a GET
+// each, and no listing.
+TEST_F(ReplicaTest, CatchUpInTheBackgroundListsOnlyManifests) {
+  options_.write_buffer_size = 1 << 20;
+  options_.wal_upload_interval_ms = 60000;  // a WAL object per Sync
+  replica_options_.replica_refresh_ms = 5;
+  OpenWriter();
+  Write(20, 1);
+  RequestLog log(&replica_store_);
+  OpenReplica();
+  const std::string manifests = ManifestObjectDir(kPrefix);
+  const std::string wal = WalObjectDir(kPrefix);
+  EXPECT_TRUE(
+      Eventually([&] { return log.Count(ObjectOp::kList, manifests) >= 10; }));
+  for (uint64_t seed = 2; seed < 5; ++seed) {
+    Write(20, seed);
+    EXPECT_TRUE(Eventually([&] { return ScanAll(replica_.get()) == model_; }));
+  }
+  ASSERT_OK(replica_->Close());  // ends the last catch-up
+
+  std::vector<uint64_t> ids;
+  ASSERT_OK(ListLogObjects(*store_, wal, 0, &ids));
+  const int lists = log.Count(ObjectOp::kList, manifests);
+  EXPECT_EQ(log.Count(ObjectOp::kList, wal), 1) << "that of Open";
+  int wal_reads = 0;
+  for (const RequestLog::Request& r : log.all()) {
+    wal_reads += r.op == ObjectOp::kRead && r.key.starts_with(wal) ? 1 : 0;
+  }
+  // Every object once, but for the writer's fence, which is below the WAL
+  // start; and one GET that finds none per catch-up after Open.
+  const int objects = static_cast<int>(ids.size()) - 1;
+  EXPECT_EQ(wal_reads, objects + lists - 1);
+  EXPECT_EQ(replica_store_.requests(ObjectOp::kList),
+            static_cast<uint64_t>(lists) + 1);
+}
+
+// Many new WAL objects at once: the replica lists those beyond the first
+// ones, so a catch-up ends even if the writer goes on.
+TEST_F(ReplicaTest, ManyNewWalObjectsAreListedInTheBackground) {
+  options_.write_buffer_size = 1 << 20;
+  options_.wal_upload_interval_ms = 60000;
+  replica_options_.replica_refresh_ms = 5;
+  OpenWriter();
+  Write(10, 1);
+  std::atomic<bool> hold{false};
+  std::atomic<int> wal_lists{0};
+  replica_store_.SetHook([&](ObjectOp op, const std::string& key) {
+    if (op == ObjectOp::kList && key == WalObjectDir(kPrefix)) {
+      ++wal_lists;
+    }
+    while (hold.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  });
+  OpenReplica();
+  EXPECT_EQ(wal_lists, 1);
+  hold = true;
+  for (int i = 0; i < 40; ++i) {
+    const std::string key = "many" + std::to_string(i);
+    EXPECT_OK(writer_->Put(key, "v"));
+    EXPECT_OK(writer_->Sync());
+    model_[key] = "v";
+  }
+  hold = false;
+  EXPECT_TRUE(Eventually([&] { return ScanAll(replica_.get()) == model_; }));
+  ASSERT_OK(replica_->Close());
+  replica_store_.SetHook(nullptr);
+  EXPECT_EQ(wal_lists, 2);
+}
+
+// The catch-ups of a quiet database get rarer, and frequent again after a
+// change.
+TEST_F(ReplicaTest, IntervalGrowsWhileNothingChanges) {
+  using std::chrono::milliseconds;
+  options_.write_buffer_size = 1 << 20;
+  replica_options_.replica_min_refresh_ms = 10;
+  replica_options_.replica_refresh_ms = kMaxReplicaRefreshMs;
+  OpenWriter();
+  RequestLog log(&replica_store_);
+  OpenReplica();
+  const std::string dir = ManifestObjectDir(kPrefix);
+  // After 10, 20, 40, ... ms: the first six gaps after that of Open.
+  ASSERT_TRUE(Eventually([&] { return log.Count(ObjectOp::kList, dir) >= 7; }));
+  std::vector<std::chrono::steady_clock::duration> gaps = log.Gaps(dir);
+  for (size_t i = 0; i < 6; ++i) {
+    EXPECT_GE(gaps[i], milliseconds(10 << i)) << i;
+  }
+
+  // The next gap is 640 ms or more without a change. A change makes the one
+  // after it short; a busy machine may delay it, so it gets several tries.
+  bool shorter = false;
+  for (uint64_t seed = 1; seed <= 5 && !shorter; ++seed) {
+    Write(10, seed);
+    ASSERT_TRUE(Eventually([&] { return ScanAll(replica_.get()) == model_; }));
+    const size_t before = log.Gaps(dir).size();
+    ASSERT_TRUE(Eventually([&] { return log.Gaps(dir).size() > before; }));
+    gaps = log.Gaps(dir);
+    shorter = gaps[before] < milliseconds(320);
+  }
+  EXPECT_TRUE(shorter);
+  ASSERT_OK(replica_->Close());
+}
+
+// replica_refresh_ms bounds the interval, whatever replica_min_refresh_ms is.
+TEST_F(ReplicaTest, IntervalStaysWithinReplicaRefreshMs) {
+  OpenWriter();
+  replica_options_.replica_refresh_ms = 20;
+  for (const int shortest : {1, kMaxReplicaRefreshMs}) {
+    replica_options_.replica_min_refresh_ms = shortest;
+    RequestLog log(&replica_store_);
+    OpenReplica();
+    // Doubling from 1 ms without a bound would take minutes.
+    EXPECT_TRUE(Eventually([&] {
+      return log.Count(ObjectOp::kList, ManifestObjectDir(kPrefix)) >= 20;
+    })) << shortest;
+    ASSERT_OK(replica_->Close());
+  }
 }
 
 // Each request of a catch-up fails in turn, after the same changes of the
@@ -437,11 +702,11 @@ TEST_F(ReplicaTest, TableDeletedWhileItIsOpenedMeansANewerManifest) {
   }
   Write(100, 2);
   ASSERT_OK(writer_->FlushMemTable());
-  bool deleted = false;
+  std::atomic<bool> deleted{false};  // tables are opened by several threads
   replica_store_.SetHook([&](ObjectOp op, const std::string& key) {
     if ((op == ObjectOp::kRead || op == ObjectOp::kGetSize) &&
-        key.ends_with(".sst") && old_tables.count(key) == 0 && !deleted) {
-      deleted = true;
+        key.ends_with(".sst") && old_tables.count(key) == 0 &&
+        !deleted.exchange(true)) {
       ASSERT_OK(writer_->CompactAll());  // replaces both tables
       ASSERT_OK(store_->Delete(key));
     }

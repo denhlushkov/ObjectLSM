@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Tests for the Arena and the SkipList (design doc, U-01 and section 4.2.2).
 #include <gtest/gtest.h>
 

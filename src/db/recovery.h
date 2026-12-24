@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Recovery of the MemTables that were not flushed when the engine stopped:
 // which WAL files Open replays, and the replay itself (design doc 9.2).
 //
@@ -47,6 +50,7 @@ Status ChooseLogs(const std::vector<std::string>& names, FileNumber log_number,
 
 struct ReplayResult {
   std::vector<FileMetaData> tables;  // Level-0 tables with the replayed writes
+  TableIndexes indexes;              // of those tables
   SequenceNumber last_sequence = 0;
 };
 
@@ -70,9 +74,6 @@ Status ReplayLogs(Env& env, const std::string& dbname, const Options& options,
 struct WalObjectsReplayed {
   // This writer's fence: the WAL object after the last one replayed.
   uint64_t fence = 0;
-  // The replayed objects that hold writes; they are obsolete once the tables
-  // are recorded. Fences hold none.
-  std::vector<uint64_t> data_objects;
 };
 
 // The same for a database in an object store (db/object_log.h): replays the

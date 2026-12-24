@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // What the S3 store reads from the network, on arbitrary bytes: the XML of
 // its answers, the Date header and URL-encoded keys.
 //
@@ -10,6 +13,9 @@
 //    listing, plain or URL-encoded, it reads back to the same page.
 //  * ParseErrorDocument and ParseInitiateMultipartUpload agree with the
 //    tree: an <Error> root; an InitiateMultipartUploadResult with an UploadId.
+//  * ParseDeleteResult returns OK or Corruption. Every error it reads names a
+//    key; the errors, written out again, read back the same. The keys that
+//    DeleteObjectsBody writes read back as they were.
 //  * UriDecode, when it decodes the bytes, decodes their encoding back to
 //    the same text; UriEncode of any bytes decodes back to them.
 //  * ParseHttpDate accepts only dates whose fields are in range, and the
@@ -50,6 +56,9 @@ std::vector<std::string> SeedInputs() {
       "<InitiateMultipartUploadResult><Bucket>b</Bucket><Key>k</Key>"
       "<UploadId>VXBsb2FkIElE</UploadId></InitiateMultipartUploadResult>",
       s3::CompleteMultipartUploadBody({"\"e1\"", "\"e2\""}),
+      "<DeleteResult><Deleted><Key>a</Key></Deleted><Error><Key>b&amp;</Key>"
+      "<Code>AccessDenied</Code><Message>no</Message></Error></DeleteResult>",
+      s3::DeleteObjectsBody({"db/sst/000007.sst", "a&b"}),
       "<!-- c --><s3:a x='1' y=\"2\"><![CDATA[<raw>]]><?pi?><b/>t<!--x-->"
       "</s3:a>\n",
       "Sun, 06 Nov 1994 08:49:37 GMT",
@@ -130,6 +139,43 @@ bool SamePage(const lsm::s3::ListPage& a, const lsm::s3::ListPage& b) {
   return true;
 }
 
+void CheckDeletion(std::string_view input, const Status& parsed,
+                   const XmlElement& root) {
+  std::vector<lsm::s3::DeleteError> errors;
+  const Status s = lsm::s3::ParseDeleteResult(input, &errors);
+  FUZZ_CHECK(s.ok() || s.is_corruption());
+  FUZZ_CHECK(s.ok() || errors.empty());
+  if (s.ok()) {
+    FUZZ_CHECK(parsed.ok() && root.name == "DeleteResult");
+    std::string written = "<DeleteResult>";
+    for (const lsm::s3::DeleteError& error : errors) {
+      FUZZ_CHECK(!error.key.empty());
+      written += "<Error><Key>" + lsm::s3::XmlEscape(error.key) +
+                 "</Key><Code>" + lsm::s3::XmlEscape(error.code) +
+                 "</Code><Message>" + lsm::s3::XmlEscape(error.message) +
+                 "</Message></Error>";
+    }
+    std::vector<lsm::s3::DeleteError> again;
+    FUZZ_CHECK(
+        lsm::s3::ParseDeleteResult(written + "</DeleteResult>", &again).ok());
+    FUZZ_CHECK(again.size() == errors.size());
+    for (size_t i = 0; i < errors.size(); ++i) {
+      FUZZ_CHECK(again[i].key == errors[i].key &&
+                 again[i].code == errors[i].code &&
+                 again[i].message == errors[i].message);
+    }
+  }
+  if (lsm::CheckObjectKey(input).ok() && lsm::s3::XmlCanHoldKey(input)) {
+    const std::string key(input);
+    XmlElement body;
+    FUZZ_CHECK(
+        lsm::s3::ParseXml(lsm::s3::DeleteObjectsBody({key, "k"}), &body).ok());
+    FUZZ_CHECK(body.children.size() == 3);
+    const XmlElement* first = body.children[1].Child("Key");
+    FUZZ_CHECK(first != nullptr && first->text == key);
+  }
+}
+
 void CheckXml(std::string_view input) {
   XmlElement root;
   const Status s = lsm::s3::ParseXml(input, &root);
@@ -142,6 +188,8 @@ void CheckXml(std::string_view input) {
     FUZZ_CHECK(lsm::s3::ParseXml(written, &again).ok());
     FUZZ_CHECK(Same(root, again));
   }
+
+  CheckDeletion(input, s, root);
 
   lsm::s3::S3Error error;
   const bool is_error = lsm::s3::ParseErrorDocument(input, &error);

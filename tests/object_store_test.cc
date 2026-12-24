@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The object store contract (lsm/object_store.h), checked against each
 // implementation: in memory, in a local directory, a disk cache in front of
 // a store, and S3 when configured. Then what only the local store shows (its
@@ -288,6 +291,26 @@ TEST_P(ObjectStoreContractTest, IfAbsentIsDecidedWhenTheWriterCloses) {
   EXPECT_EQ(GetOrDie("k"), "early");
 }
 
+// The same for objects that a real S3 service takes in parts, of 5 MiB at
+// least: the complete of the upload decides, not its start.
+TEST_P(ObjectStoreContractTest, IfAbsentIsDecidedForLargeObjectsToo) {
+  constexpr size_t kSize = size_t{6} << 20;
+  std::unique_ptr<ObjectWriter> writers[3];
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_OK(store_->NewWriter(i < 2 ? "large" : "small", WriteMode::kIfAbsent,
+                                &writers[i]));
+    ASSERT_OK(
+        writers[i]->Append(std::string(kSize, static_cast<char>('a' + i))));
+  }
+  ASSERT_OK(store_->Put("small", "early", WriteMode::kIfAbsent));
+  EXPECT_ALREADY_EXISTS(writers[2]->Close());
+  EXPECT_EQ(GetOrDie("small"), "early");
+  ASSERT_OK(writers[1]->Close());
+  EXPECT_ALREADY_EXISTS(writers[0]->Close());
+  EXPECT_TRUE(GetOrDie("large") == std::string(kSize, 'b'));
+  EXPECT_ALREADY_EXISTS(store_->Put("large", "x", WriteMode::kIfAbsent));
+}
+
 TEST_P(ObjectStoreContractTest, OverwriteIgnoresAnObjectAnIfAbsentWriteMade) {
   ASSERT_OK(store_->Put("k", "a", WriteMode::kIfAbsent));
   ASSERT_OK(store_->Put("k", "b", WriteMode::kOverwrite));
@@ -352,6 +375,46 @@ TEST_P(ObjectStoreContractTest, DeleteOfAMissingObjectSucceeds) {
   ASSERT_OK(store_->Put("k", "v"));
   ASSERT_OK(store_->Delete("k"));
   EXPECT_OK(store_->Delete("k"));
+}
+
+TEST_P(ObjectStoreContractTest, DeleteManyRemovesTheObjectsAndNoOther) {
+  std::vector<std::string> keys;
+  for (int i = 0; i < 20; ++i) {
+    keys.push_back("d/" + test::NumberKey(i));
+    ASSERT_OK(store_->Put(keys.back(), "v"));
+  }
+  // What XML escapes, and what it cannot hold at all (U+FFFE, U+FFFF).
+  for (const char* key : {"d/a&b<c>\"d'", "d/ space ", "d/\xef\xbf\xbe",
+                          "d/\xef\xbf\xbf", "d/\xe6\x97\xa5"}) {
+    keys.push_back(key);
+    ASSERT_OK(store_->Put(key, "v"));
+  }
+  ASSERT_OK(store_->Put("d", "stays"));
+  ASSERT_OK(store_->Put("d/a", "stays"));
+  // Missing objects and a key named twice are no errors.
+  keys.push_back("d/never");
+  keys.push_back(keys.front());
+  std::vector<std::string> failed = {"stale"};
+  ASSERT_OK(store_->DeleteMany(keys, &failed));
+  EXPECT_TRUE(failed.empty());
+  EXPECT_EQ(ListKeys(""), (std::vector<std::string>{"d", "d/a"}));
+  std::string data;
+  EXPECT_NOT_FOUND(store_->Get(keys.front(), &data));
+  ASSERT_OK(store_->DeleteMany(keys, nullptr));
+  ASSERT_OK(store_->DeleteMany({}, &failed));
+  ASSERT_OK(store_->DeleteMany({"d"}, &failed));
+  EXPECT_EQ(ListKeys(""), std::vector<std::string>{"d/a"});
+}
+
+TEST_P(ObjectStoreContractTest, DeleteManyWithAnInvalidKeyDeletesNothing) {
+  ASSERT_OK(store_->Put("a", "1"));
+  ASSERT_OK(store_->Put("b", "2"));
+  const std::vector<std::string> keys = {"a", "", "b"};
+  std::vector<std::string> failed;
+  EXPECT_INVALID_ARGUMENT(store_->DeleteMany(keys, &failed));
+  EXPECT_EQ(failed, keys);
+  EXPECT_INVALID_ARGUMENT(store_->DeleteMany({"a\n"}, nullptr));
+  EXPECT_EQ(ListKeys(""), (std::vector<std::string>{"a", "b"}));
 }
 
 TEST_P(ObjectStoreContractTest, DeletedKeyIsFreeForIfAbsent) {
@@ -879,6 +942,81 @@ TEST_F(FaultObjectStoreTest, AFailedDeleteWhoseAnswerWasLostTookEffect) {
   ASSERT_OK(base_->Put("k", "v"));
   EXPECT_IO_ERROR(store_.Delete("k"));
   EXPECT_OK(base_->Get("k", &data));
+}
+
+TEST_F(FaultObjectStoreTest, DeleteManyIsOneRequestThatCanFail) {
+  const std::vector<std::string> keys = {"a", "b", "c"};
+  const auto put_all = [&] {
+    for (const std::string& key : keys) {
+      ASSERT_OK(base_->Put(key, "v"));
+    }
+  };
+  std::vector<std::string> failed;
+  std::vector<ObjectInfo> left;
+  put_all();
+  store_.FailNthCall(1);
+  EXPECT_IO_ERROR(store_.DeleteMany(keys, &failed));
+  EXPECT_EQ(failed, keys);
+  ASSERT_OK(base_->List("", "", &left));
+  EXPECT_EQ(Keys(left), keys);
+
+  store_.SetLoseAnswers(true);
+  store_.FailNthCall(1);
+  EXPECT_IO_ERROR(store_.DeleteMany(keys, &failed));
+  EXPECT_EQ(failed, keys);
+  ASSERT_OK(base_->List("", "", &left));
+  EXPECT_TRUE(left.empty());
+
+  store_.ClearFaults();
+  put_all();
+  store_.SetUndeletable("b");
+  EXPECT_IO_ERROR(store_.DeleteMany(keys, &failed));
+  EXPECT_EQ(failed, std::vector<std::string>{"b"});
+  ASSERT_OK(base_->List("", "", &left));
+  EXPECT_EQ(Keys(left), std::vector<std::string>{"b"});
+  EXPECT_EQ(store_.requests(ObjectOp::kDelete), 3u);
+}
+
+// The default of ObjectStore::DeleteMany, on a store that only has Delete.
+TEST_F(FaultObjectStoreTest, DeleteManyByDefaultGoesOnAfterAnError) {
+  class OnlyDelete final : public ObjectStore {
+   public:
+    explicit OnlyDelete(ObjectStore* target) : target_(target) {}
+    Status NewWriter(const std::string& key, WriteMode mode,
+                     std::unique_ptr<ObjectWriter>* result) override {
+      return target_->NewWriter(key, mode, result);
+    }
+    Status GetRange(const std::string& key, uint64_t offset, size_t n,
+                    std::string* data) override {
+      return target_->GetRange(key, offset, n, data);
+    }
+    Status GetSize(const std::string& key, uint64_t* size) override {
+      return target_->GetSize(key, size);
+    }
+    Status List(const std::string& prefix, const std::string& start_after,
+                std::vector<ObjectInfo>* result) override {
+      return target_->List(prefix, start_after, result);
+    }
+    Status Delete(const std::string& key) override {
+      return target_->Delete(key);
+    }
+
+   private:
+    ObjectStore* const target_;
+  } plain(&store_);
+  for (const char* key : {"a", "b", "c"}) {
+    ASSERT_OK(base_->Put(key, "v"));
+  }
+  store_.SetUndeletable("a");
+  std::vector<std::string> failed;
+  const Status s = plain.DeleteMany({"a", "b", "c"}, &failed);
+  EXPECT_IO_ERROR(s);
+  EXPECT_NE(s.message().find("a: "), std::string::npos) << s.to_string();
+  EXPECT_EQ(failed, std::vector<std::string>{"a"});
+  EXPECT_EQ(store_.requests(ObjectOp::kDelete), 3u);
+  std::vector<ObjectInfo> left;
+  ASSERT_OK(base_->List("", "", &left));
+  EXPECT_EQ(Keys(left), std::vector<std::string>{"a"});
 }
 
 TEST_F(FaultObjectStoreTest, FailedReadsLeaveTheirOutputsEmpty) {

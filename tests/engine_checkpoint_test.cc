@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Checkpoints of a diskless database (StorageEngine::CreateCheckpoint;
 // docs/OBJECT_STORE.md 8.3): a state that stays, whose tables the writer
 // keeps until the checkpoint is deleted, and that a replica opens.
@@ -12,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "db/checkpoint.h"
 #include "db/object_log.h"
 #include "engine_fixtures.h"
 #include "fault_object_store.h"
@@ -82,8 +86,7 @@ class CheckpointTest : public ::testing::Test {
     if (!db) {
       return 0;
     }
-    const EngineStats stats = db->GetStats();
-    return stats.level0_files + stats.level1_files;
+    return test::LiveTables(db->GetStats());
   }
 
   // n writes, a fifth of them deletes, recorded in model_.
@@ -125,10 +128,7 @@ class CheckpointTest : public ::testing::Test {
     return std::string(kPrefix) + "checkpoint/" + name;
   }
 
-  size_t LiveTables() const {
-    const EngineStats stats = writer_->GetStats();
-    return stats.level0_files + stats.level1_files;
-  }
+  size_t LiveTables() const { return test::LiveTables(writer_->GetStats()); }
   size_t TableObjects() const {
     std::vector<ObjectInfo> list;
     EXPECT_OK(store_->List(std::string(kPrefix) + "sst/", "", &list));
@@ -207,15 +207,51 @@ TEST_F(CheckpointTest, ItsTablesWaitForTheDelayFromTheDeletionOn) {
   Write(300, 2);
   ASSERT_OK(writer_->CompactAll());
   const size_t live = LiveTables();
-  // The delay of the garbage passes: only "a" keeps its tables.
-  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  // The delay of the garbage passes: only "a" keeps its tables. The deletion
+  // comes shortly before the garbage thread looks again, two seconds after
+  // Open.
+  std::this_thread::sleep_for(std::chrono::milliseconds(1700));
   EXPECT_TRUE(Eventually([&] { return TableObjects() == live + kept; }));
 
   ASSERT_OK(writer_->DeleteCheckpoint("a"));
   // The garbage thread has run by then; the delay has not passed.
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
   EXPECT_EQ(TableObjects(), live + kept);
   EXPECT_TRUE(Eventually([&] { return TableObjects() == live; }));
+}
+
+TEST(CheckpointNameTest, TheEndsOfEachRangeAreAllowed) {
+  for (const std::string name : {"a", "z", "A", "Z", "0", "9"}) {
+    EXPECT_OK(CheckCheckpointName(name));
+    EXPECT_OK(CheckCheckpointName("x" + name));
+  }
+  // The characters next to them are not.
+  for (const std::string name : {"`", "{", "@", "[", "/", ":"}) {
+    EXPECT_INVALID_ARGUMENT(CheckCheckpointName(name));
+    EXPECT_INVALID_ARGUMENT(CheckCheckpointName("x" + name));
+  }
+}
+
+// Each listing is a request: a writer without checkpoints makes none after
+// Open, also once the time of the next listing has come.
+TEST_F(CheckpointTest, WithoutCheckpointsNoneAreListed) {
+  OpenWriter();
+  // The interval is a second at least (CheckpointRelistInterval).
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  std::atomic<int> listings{0};
+  std::atomic<int> deletions{0};
+  writer_store_.SetHook([&](ObjectOp op, const std::string& key) {
+    if (op == ObjectOp::kList && key == CheckpointKey("")) {
+      ++listings;
+    } else if (op == ObjectOp::kDelete) {
+      ++deletions;
+    }
+  });
+  Write(50, 1);
+  ASSERT_OK(writer_->FlushMemTable());  // its garbage wakes the thread
+  EXPECT_TRUE(Eventually([&] { return deletions.load() > 0; }));
+  ASSERT_OK(writer_->Close());
+  EXPECT_EQ(listings.load(), 0);
 }
 
 TEST_F(CheckpointTest, NamesAreCheckedAndListed) {
@@ -401,6 +437,8 @@ TEST_F(CheckpointTest, FailedAttemptKeepsItsTablesUntilOneSucceeds) {
   OpenWriter();
   Write(300, 1);
   ASSERT_OK(writer_->FlushMemTable());
+  // No WAL object may be on its way: its failure would stop the writer.
+  ASSERT_OK(writer_->Sync());
   writer_store_.SetFailing(ObjectOp::kWrite, true);
   writer_store_.SetFailing(ObjectOp::kRead, true);  // nobody can tell
   EXPECT_IO_ERROR(writer_->CreateCheckpoint("a"));
@@ -430,6 +468,7 @@ TEST_F(CheckpointTest, FailedAttemptOutlivesTheListingsUntilItIsDeleted) {
   ASSERT_OK(writer_->CreateCheckpoint("other"));
   Write(300, 2);
   ASSERT_OK(writer_->FlushMemTable());
+  ASSERT_OK(writer_->Sync());  // as above
   writer_store_.SetFailing(ObjectOp::kWrite, true);
   writer_store_.SetFailing(ObjectOp::kRead, true);
   EXPECT_IO_ERROR(writer_->CreateCheckpoint("a"));

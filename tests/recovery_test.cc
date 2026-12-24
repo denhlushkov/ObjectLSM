@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Which WAL files Open replays, and the replay (db/recovery.h): what is
 // recovered is the sequence of writes up to some point, without a gap, or the
 // answer is Corruption.

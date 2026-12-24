@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // S3 stores for the tests that run on any store (the contract of
 // lsm/object_store.h, the engine):
 //
@@ -22,6 +25,7 @@
 #include "fake_s3.h"
 #include "lsm/object_store.h"
 #include "lsm/s3_object_store.h"
+#include "objstore/object_key.h"
 #include "objstore/s3_object_store.h"
 #if defined(LSM_TEST_WITH_CURL)
 #include "http_test_server.h"
@@ -48,9 +52,11 @@ class PrefixedObjectStore final : public ObjectStore {
   ~PrefixedObjectStore() override {
     std::vector<ObjectInfo> list;
     if (base_->List(prefix_, "", &list).ok()) {
+      std::vector<std::string> keys;
       for (const ObjectInfo& o : list) {
-        base_->Delete(o.key).IgnoreError();
+        keys.push_back(o.key);
       }
+      base_->DeleteMany(keys, nullptr).IgnoreError();
     }
   }
 
@@ -91,6 +97,24 @@ class PrefixedObjectStore final : public ObjectStore {
   Status Delete(const std::string& key) override {
     Status s = CheckObjectKey(key);
     return s.ok() ? base_->Delete(prefix_ + key) : s;
+  }
+  Status DeleteMany(const std::vector<std::string>& keys,
+                    std::vector<std::string>* failed) override {
+    Status s = CheckObjectKeys(keys, failed);
+    if (!s.ok()) {
+      return s;
+    }
+    std::vector<std::string> base_keys;
+    for (const std::string& key : keys) {
+      base_keys.push_back(prefix_ + key);
+    }
+    s = base_->DeleteMany(base_keys, failed);
+    if (failed != nullptr) {
+      for (std::string& key : *failed) {
+        key.erase(0, prefix_.size());
+      }
+    }
+    return s;
   }
 
  private:
@@ -174,6 +198,7 @@ inline Status OpenS3TestStore(const std::string& kind, size_t part_size,
     options.endpoint = "http://s3.test";
     options.http = out->fake;
     hooks.list_page_size = 7;  // listings of several pages
+    hooks.delete_batch_size = 7;
     return s3::NewS3ObjectStore(options, hooks, &out->store);
   }
 #if defined(LSM_TEST_WITH_CURL)

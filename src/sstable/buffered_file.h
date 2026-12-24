@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Fewer, larger reads of a table: what makes a table in an object store
 // cheap to read, where every read is a request (docs/OBJECT_STORE.md 3.3).
 //
@@ -40,6 +43,14 @@ class BufferedFile final : public RandomAccessFile {
 
   // Reads up to n bytes from offset into the buffer, replacing it.
   Status Prefetch(uint64_t offset, size_t n);
+
+  // Makes the buffer begin at offset, if it begins later: reads the bytes
+  // between, and keeps the ones it has. Corruption if the file ends before
+  // them. On an error the buffer is empty.
+  Status ExtendBack(uint64_t offset);
+
+  // Where the buffered range ends.
+  uint64_t buffer_end() const { return buffer_offset_ + buffer_.size(); }
 
   // *result points into the buffer or into scratch.
   Status Read(uint64_t offset, size_t n, std::string_view* result,

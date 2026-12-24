@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 #include "objstore/s3_xml.h"
 
 #include <cstdint>
@@ -447,6 +450,57 @@ std::string CompleteMultipartUploadBody(const std::vector<std::string>& etags) {
   }
   body += "</CompleteMultipartUpload>";
   return body;
+}
+
+bool XmlCanHoldKey(std::string_view key) {
+  return key.find("\xEF\xBF\xBE") == std::string_view::npos &&
+         key.find("\xEF\xBF\xBF") == std::string_view::npos;
+}
+
+std::string DeleteObjectsBody(const std::vector<std::string>& keys) {
+  std::string body =
+      "<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+      "<Quiet>true</Quiet>";
+  for (const std::string& key : keys) {
+    body += "<Object><Key>" + XmlEscape(key) + "</Key></Object>";
+  }
+  body += "</Delete>";
+  return body;
+}
+
+Status ParseDeleteResult(std::string_view body,
+                         std::vector<DeleteError>* errors) {
+  errors->clear();
+  XmlElement root;
+  Status s = ParseXml(body, &root);
+  if (!s.ok()) {
+    return s;
+  }
+  if (root.name != "DeleteResult") {
+    return Status::Corruption("the result of a deletion is <" + root.name +
+                              ">");
+  }
+  std::vector<DeleteError> result;
+  for (const XmlElement& child : root.children) {
+    if (child.name != "Error") {
+      continue;
+    }
+    const XmlElement* key = child.Child("Key");
+    if (key == nullptr || key->text.empty()) {
+      return Status::Corruption("an error of a deletion without a key");
+    }
+    DeleteError error;
+    error.key = key->text;
+    if (const XmlElement* code = child.Child("Code")) {
+      error.code = code->text;
+    }
+    if (const XmlElement* message = child.Child("Message")) {
+      error.message = message->text;
+    }
+    result.push_back(std::move(error));
+  }
+  *errors = std::move(result);
+  return Status::OK();
 }
 
 }  // namespace lsm::s3

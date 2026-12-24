@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // StorageEngine::CloneCheckpoint (docs/OBJECT_STORE.md 8.4): a new diskless
 // database that starts with the state of a checkpoint of another one, and
 // reads its tables where they are.
@@ -53,9 +56,11 @@ struct AnchorCopy {
 // Deletes the anchors that a failed clone made.
 void DeleteCopies(ObjectStore& store, const std::vector<AnchorCopy>& copies,
                   size_t count) {
+  std::vector<std::string> keys;
   for (size_t i = 0; i < count; ++i) {
-    store.Delete(copies[i].to).IgnoreError();
+    keys.push_back(copies[i].to);
   }
+  store.DeleteMany(keys, nullptr).IgnoreError();
 }
 
 // After the clone's first manifest: InvalidArgument if a newer manifest at

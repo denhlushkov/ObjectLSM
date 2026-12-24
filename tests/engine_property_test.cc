@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Properties of the whole engine, through its public API (design doc, level
 // L2). The generators are in generators.h; replay a failure with
 // RC_PARAMS="seed=<seed>".
@@ -137,6 +140,7 @@ Options AnyOptions(Env* env, const Storage& storage) {
   options.write_buffer_size = *Full(rc::gen::inRange<size_t>(1024, 8192));
   options.block_size = *Full(rc::gen::inRange<size_t>(16, 512));
   options.block_restart_interval = *Full(rc::gen::inRange(1, 17));
+  options.compression = *test::AnyCompression();
   options.bloom_bits_per_key = *Full(rc::gen::inRange(0, 16));
   options.target_file_size = *Full(rc::gen::inRange<size_t>(64, 4096));
   options.block_cache_capacity =
@@ -145,6 +149,10 @@ Options AnyOptions(Env* env, const Storage& storage) {
   options.max_open_files = *Full(rc::gen::inRange(1, 10));
   options.level0_compaction_trigger = *Full(rc::gen::inRange(2, 5));
   options.level0_stop_writes_trigger = options.level0_compaction_trigger + 1;
+  // Small levels, so that short runs reach the deeper ones.
+  options.level1_size = *Full(rc::gen::inRange<size_t>(1, 8192));
+  options.level_size_multiplier = *Full(rc::gen::inRange(2, 5));
+  options.max_background_compactions = *Full(rc::gen::inRange(1, 5));
   return options;
 }
 
@@ -323,6 +331,10 @@ RC_GTEST_PROP(EngineProperty, AnySequenceOfCallsMatchesTheModel, ()) {
   RC_CLASSIFY(batches > 0, "wrote a batch");
   RC_CLASSIFY(stats.compactions > 0, "compacted since the last open");
   RC_CLASSIFY(stats.level1_files > 1, "several Level-1 tables");
+  RC_CLASSIFY(stats.levels[2].files > 0, "a table in Level 2");
+  RC_CLASSIFY(std::any_of(stats.levels.begin() + 3, stats.levels.end(),
+                          [](const auto& level) { return level.files > 0; }),
+              "a table in Level 3 or deeper");
   RC_CLASSIFY(std::any_of(model.begin(), model.end(),
                           [](const auto& e) { return e.first.size() >= 128; }),
               "a key of 128 bytes or more");

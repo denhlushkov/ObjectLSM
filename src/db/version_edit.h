@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // VersionEdit: one change to the state that the manifest records: the live
 // tables, the live logs and the counters (design doc, sections 9.2 and 9.3).
 //
@@ -46,7 +49,9 @@
 
 namespace lsm {
 
-inline constexpr int kNumLevels = 2;  // Level 0 (flushes) and Level 1
+// Level 0 (flushes), and six levels that compactions fill
+// (docs/OBJECT_STORE.md 9.1). Versions before 0.3 knew two.
+inline constexpr int kNumLevels = 7;
 
 // The manifest is a log whose values are edits. One edit may describe all
 // tables, each with two keys, so it may be larger than a value of the user: as

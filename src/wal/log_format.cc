@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The value of a BATCH record (log_format.h).
 #include "wal/log_format.h"
 

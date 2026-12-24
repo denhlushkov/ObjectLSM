@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // HTTP transport of the S3 store (lsm/s3_object_store.h). The store builds,
 // signs and retries requests; an HttpClient only sends one request and
 // returns its response. An application with its own HTTP stack (a proxy, a

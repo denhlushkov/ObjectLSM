@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // F-01 (data and index blocks): Block::Create and the block iterator on
 // arbitrary bytes.
 //
@@ -6,6 +9,9 @@
 // stays invalid and keeps the status, also after a seek); and when a scan
 // ends with OK and its keys are strictly increasing, a Seek to each key
 // finds exactly that entry.
+//
+// The same bytes also go to each codec in the build: UncompressBlock returns
+// OK or Corruption, and what CompressBlock makes of them comes back as it was.
 #include <memory>
 #include <string>
 #include <utility>
@@ -15,6 +21,7 @@
 #include "lsm/comparator.h"
 #include "sstable/block.h"
 #include "sstable/block_builder.h"
+#include "sstable/compression.h"
 
 namespace lsm::fuzz {
 
@@ -30,13 +37,48 @@ std::vector<std::string> SeedInputs() {
   }
   BlockBuilder empty(16);
   seeds.emplace_back(empty.Finish());
+  BlockBuilder large(16);
+  for (int i = 100; i < 200; ++i) {
+    large.Add("key" + std::to_string(i), "a value");
+  }
+  const std::string contents(large.Finish());
+  for (const Compression codec : {Compression::kLz4, Compression::kZstd}) {
+    std::string stored;
+    if (CompressBlock(codec, contents, &stored)) {
+      seeds.push_back(stored);
+    }
+  }
   return seeds;
 }
 
 }  // namespace lsm::fuzz
 
+namespace {
+
+void FuzzCodecs(const std::string& input) {
+  using namespace lsm;
+  for (const Compression codec : {Compression::kLz4, Compression::kZstd}) {
+    if (!CompressionSupported(codec)) {
+      continue;
+    }
+    std::string contents;
+    const Status s = UncompressBlock(codec, input, &contents);
+    FUZZ_CHECK(s.ok() || s.is_corruption());
+    FUZZ_CHECK(s.ok() || contents.empty());
+    std::string stored;
+    if (CompressBlock(codec, input, &stored)) {
+      FUZZ_CHECK(stored.size() < input.size());
+      FUZZ_CHECK(UncompressBlock(codec, stored, &contents).ok());
+      FUZZ_CHECK(contents == input);
+    }
+  }
+}
+
+}  // namespace
+
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   using namespace lsm;
+  FuzzCodecs(std::string(reinterpret_cast<const char*>(data), size));
   std::shared_ptr<const Block> block;
   const Status created = Block::Create(
       std::string(reinterpret_cast<const char*>(data), size), &block);

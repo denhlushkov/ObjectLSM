@@ -1,8 +1,12 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 #include "sstable/table_builder.h"
 
 #include <cassert>
 
 #include "format/dbformat.h"
+#include "sstable/compression.h"
 #include "util/coding.h"
 #include "util/crc32.h"
 
@@ -10,6 +14,9 @@ namespace lsm {
 
 TableBuilder::TableBuilder(const TableOptions& options, WritableFile* file)
     : options_(options),
+      format_version_(options.compression == Compression::kNone
+                          ? Footer::kPlainVersion
+                          : Footer::kCompressedVersion),
       file_(file),
       data_block_(options.block_restart_interval),
       // Index entries are looked up by binary search over every entry.
@@ -61,7 +68,7 @@ void TableBuilder::FlushDataBlock() {
     return;
   }
   BlockHandle handle;
-  WriteBlock(&data_block_, &handle);
+  WriteBlock(&data_block_, options_.compression, &handle);
   if (!ok()) {
     return;
   }
@@ -73,24 +80,41 @@ void TableBuilder::FlushDataBlock() {
   status_ = file_->Flush();
 }
 
-void TableBuilder::WriteBlock(BlockBuilder* block, BlockHandle* handle) {
-  WriteRawBlock(block->Finish(), handle);
+void TableBuilder::WriteBlock(BlockBuilder* block, Compression compression,
+                              BlockHandle* handle) {
+  WriteRawBlock(block->Finish(), compression, handle);
   block->Reset();
 }
 
 void TableBuilder::WriteRawBlock(std::string_view contents,
-                                 BlockHandle* handle) {
+                                 Compression compression, BlockHandle* handle) {
+  std::string_view stored = contents;
+  if (compression != Compression::kNone) {
+    if (CompressBlock(compression, contents, &compressed_)) {
+      stored = compressed_;
+      codec_flags_ |= compression == Compression::kLz4
+                          ? Footer::kFlagLz4Blocks
+                          : Footer::kFlagZstdBlocks;
+    } else {
+      compression = Compression::kNone;
+    }
+  }
   handle->set_offset(offset_);
-  handle->set_size(contents.size());
-  status_ = file_->Append(contents);
+  handle->set_size(stored.size());
+  status_ = file_->Append(stored);
   if (!ok()) {
     return;
   }
-  char trailer[kBlockTrailerSize];
-  EncodeFixed32(trailer, crc32::Value(contents));
-  status_ = file_->Append(std::string_view(trailer, sizeof(trailer)));
+  std::string trailer;
+  if (format_version_ == Footer::kCompressedVersion) {
+    trailer.push_back(static_cast<char>(compression));
+  }
+  PutFixed32(&trailer, crc32::Extend(crc32::Value(stored), trailer.data(),
+                                     trailer.size()));
+  assert(trailer.size() == BlockTrailerSize(format_version_));
+  status_ = file_->Append(trailer);
   if (ok()) {
-    offset_ += contents.size() + kBlockTrailerSize;
+    offset_ += stored.size() + trailer.size();
   }
 }
 
@@ -102,20 +126,22 @@ Status TableBuilder::Finish() {
   BlockHandle filter_handle(0, 0);
   if (ok() && filter_builder_) {
     const std::string filter = filter_builder_->Finish();
-    WriteRawBlock(filter, &filter_handle);
+    WriteRawBlock(filter, Compression::kNone, &filter_handle);
   }
 
   BlockHandle index_handle;
   if (ok()) {
-    WriteBlock(&index_block_, &index_handle);
+    WriteBlock(&index_block_, Compression::kNone, &index_handle);
   }
 
   if (ok()) {
     Footer footer;
     footer.set_filter_handle(filter_handle);
     footer.set_index_handle(index_handle);
-    footer.set_flags(options_.filter_on_user_key ? Footer::kFlagFilterOnUserKey
-                                                 : 0);
+    footer.set_format_version(format_version_);
+    footer.set_flags(
+        codec_flags_ |
+        (options_.filter_on_user_key ? Footer::kFlagFilterOnUserKey : 0));
     footer.set_comparator_id(Footer::ComparatorId(options_.comparator->Name()));
     std::string encoded;
     footer.EncodeTo(&encoded);

@@ -1,9 +1,13 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // A fake S3 service for the tests of the S3 store: an HttpClient that
 // answers requests as S3 does, from memory. It checks the signature of every
-// request (AWS Signature Version 4) and the hash of its body, and keeps what
-// the store relies on: conditional writes ("If-None-Match: *") of objects
-// and of multipart uploads, range reads, ListObjectsV2 with pages, idempotent
-// deletes. Faults make a request fail before the service sees it, lose its
+// request (AWS Signature Version 4) and the hash of its body, unless the
+// body is not signed, and keeps what the store relies on: conditional writes
+// ("If-None-Match: *") of objects and of multipart uploads, range reads,
+// ListObjectsV2 with pages, idempotent deletes, of one object or of many
+// (DeleteObjects, with its Content-MD5). Faults make a request fail before the service sees it, lose its
 // answer after the service did it, or get a 5xx answer.
 //
 // tests/http_test_server.h serves the same service over TCP, for the libcurl
@@ -17,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "lsm/http.h"
@@ -46,6 +51,8 @@ class FakeS3 final : public HttpClient {
     bool honour_if_none_match = true;
     // Off: a service that ignores the Range header.
     bool honour_range = true;
+    // Off: a service without DeleteObjects, which answers 501.
+    bool has_delete_objects = true;
     // The service's clock, in seconds since the epoch. Null: the system's.
     // A request whose time is more than 15 minutes off fails with 403
     // RequestTimeTooSkewed.
@@ -70,12 +77,22 @@ class FakeS3 final : public HttpClient {
   void SetFault(std::function<HttpFault(const HttpRequest&, int)> fault);
 
   // How many requests of an operation ("PutObject", "GetObject",
-  // "HeadObject", "DeleteObject", "ListObjectsV2", "CreateMultipartUpload",
+  // "HeadObject", "DeleteObject", "DeleteObjects", "ListObjectsV2", "CreateMultipartUpload",
   // "UploadPart", "CompleteMultipartUpload", "AbortMultipartUpload") reached
   // the service, a request whose answer was lost included, an injected
   // answer not; "" counts all.
   int Count(const std::string& operation = "") const;
   void ResetCounts();
+  // The requests among them whose body was not signed (UNSIGNED-PAYLOAD),
+  // which the service takes only over https; and those whose body was, and
+  // was not empty.
+  int UnsignedBodies() const;
+  int SignedBodies() const;
+
+  // DeleteObjects does not delete the object `key`, but names it in an error
+  // with this code, the next `times` times.
+  void RefuseDeletion(const std::string& key, const std::string& code,
+                      int times);
 
   // Multipart uploads begun and neither completed nor aborted.
   size_t OpenUploads() const;
@@ -107,6 +124,9 @@ class FakeS3 final : public HttpClient {
   uint64_t next_upload_ = 1;
   std::map<std::string, int> counts_;
   std::vector<std::string> log_;
+  int unsigned_bodies_ = 0;
+  int signed_bodies_ = 0;
+  std::map<std::string, std::pair<std::string, int>> refused_deletions_;
 
   std::mutex fault_mu_;
   std::function<HttpFault(const HttpRequest&, int)> fault_;

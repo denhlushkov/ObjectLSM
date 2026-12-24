@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The Env contract (lsm/env.h), checked with exact status codes against both
 // implementations: the real file system and the in-memory one; then what
 // only the real file system shows.
@@ -505,6 +508,18 @@ TEST_P(EnvContractTest, LockKeepsTheFileContents) {
   std::string data;
   ASSERT_OK(ReadFileToString(env_, Path("LOCK"), &data));
   EXPECT_EQ(data, "contents");
+}
+
+// Windows drops a last byte 0x1A (Ctrl-Z) from a file opened as text.
+TEST_P(EnvContractTest, LockKeepsALastCtrlZ) {
+  const std::string contents = "a\r\n\x1a";
+  ASSERT_OK(WriteStringToFile(env_, contents, Path("LOCK")));
+  std::unique_ptr<FileLock> lock;
+  ASSERT_OK(env_->LockFile(Path("LOCK"), &lock));
+  lock.reset();
+  std::string data;
+  ASSERT_OK(ReadFileToString(env_, Path("LOCK"), &data));
+  EXPECT_EQ(data, contents);
 }
 
 TEST_P(EnvContractTest, EmptyNameIsTheCurrentDirectory) {

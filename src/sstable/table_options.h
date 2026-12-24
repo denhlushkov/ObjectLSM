@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Options for building and reading a single SSTable.
 //
 // There is no default constructor: the comparator and the filter mode decide
@@ -9,12 +12,26 @@
 #include <cstddef>
 
 #include "lsm/comparator.h"
+#include "lsm/compression.h"
 #include "lsm/options.h"
 
 namespace lsm {
 
 // Readahead of the engine's tables in an object store.
 inline constexpr size_t kObjectReadahead = size_t{1} << 20;  // 1 MiB
+
+// Options::block_size and Options::target_file_size, or their defaults for
+// where the tables are.
+inline size_t BlockSize(const Options& options) {
+  return options.block_size.value_or(options.object_store != nullptr
+                                         ? kDefaultObjectBlockSize
+                                         : kDefaultBlockSize);
+}
+inline size_t TargetFileSize(const Options& options) {
+  return options.target_file_size.value_or(options.object_store != nullptr
+                                               ? kDefaultObjectTargetFileSize
+                                               : kDefaultTargetFileSize);
+}
 
 struct TableOptions {
   TableOptions(const Comparator* key_comparator, bool filter_over_user_keys)
@@ -27,6 +44,8 @@ struct TableOptions {
   bool filter_on_user_key;
   size_t block_size = 4 * 1024;     // target size; > 0
   int block_restart_interval = 16;  // >= 1
+  // Of the data blocks that a TableBuilder writes. A reader ignores it.
+  Compression compression = Compression::kNone;
   // Bits per key; 0 means no filter block. A comparator under which equal keys
   // can have different bytes gets no filter either: TableBuilder builds none
   // and Table ignores one that is in the file.
@@ -46,8 +65,9 @@ struct TableOptions {
   static TableOptions ForEngine(const Options& options,
                                 const Comparator* internal_comparator) {
     TableOptions t(internal_comparator, /*filter_over_user_keys=*/true);
-    t.block_size = options.block_size;
+    t.block_size = BlockSize(options);
     t.block_restart_interval = options.block_restart_interval;
+    t.compression = options.compression;
     t.bloom_bits_per_key = options.bloom_bits_per_key;
     t.verify_checksums = options.verify_checksums;
     // The OS reads ahead in local files; in an object store a read is a

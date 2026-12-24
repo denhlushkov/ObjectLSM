@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Property-based tests with RapidCheck (design doc, level L2).
 //
 // The generators are in generators.h; the properties of the whole engine are
@@ -295,7 +298,7 @@ Entries DecodeRawBlock(std::string_view contents, int r) {
 }
 
 std::string_view BlockAt(const std::string& file, const BlockHandle& h) {
-  RC_ASSERT(h.offset() + h.size() + kBlockTrailerSize <= file.size());
+  RC_ASSERT(h.offset() + h.size() + BlockTrailerSize(2) <= file.size());
   const std::string_view contents(file.data() + h.offset(), h.size());
   RC_ASSERT(DecodeFixed32(file.data() + h.offset() + h.size()) ==
             crc32::Value(contents));
@@ -415,6 +418,7 @@ RC_GTEST_PROP(TableProperty, BuildReadRoundTrip, ()) {
   auto env = NewMemEnv();
   TableOptions topts = test::PlainTableOptions();
   topts.block_size = *Full(rc::gen::inRange<size_t>(16, 4096));
+  topts.compression = *test::AnyCompression();
   topts.block_restart_interval = *Full(rc::gen::inRange(1, 20));
   topts.bloom_bits_per_key = *Full(rc::gen::inRange(0, 16));
   RC_ASSERT(test::WriteTable(env.get(), "/t.sst", topts, data).status.ok());

@@ -67,18 +67,20 @@ mutation testing of the boundary conditions with LLVM.
      block is closed as soon as it reaches the target, so it can be a
      little larger, and one large value makes one large block) and an index
      block.
-   - Prefix compression (delta encoding) of the keys inside data blocks.
+   - Prefix compression (delta encoding) of the keys inside data blocks,
+     and, as an extension, LZ4 or zstd compression of whole blocks (9.2,
+     item 43).
    - **Bloom filter**: an own bit filter for every SSTable file with *k*
      hash functions, which skips needless disk reads with a false positive
      rate < 1%.
    - **Block cache**: an LRU cache of uncompressed blocks in memory for
      frequent reads.
-4. **Compaction engine (two levels)**:
-   - Background compaction from Level 0 to Level 1 with a k-way merge (a
-     min-priority queue, `std::priority_queue`).
+4. **Compaction engine (leveled)**:
+   - Background compaction of each level into the next one with a k-way merge
+     (a min-priority queue, `std::priority_queue`): seven levels, each ten
+     times as large as the one above it (9.2, item 44).
    - Obsolete versions of keys are dropped; a tombstone is dropped only
-     where no older version of its key can remain below it (at the last
-     level, 9.2).
+     where no older version of its key can remain below it (9.2, item 44).
 5. **Public engine API**:
    - `Open(path, Options, &db)`, `Close()`, `Put(key, value)`,
      `Status Get(key, std::string* value)` (`NotFound` if the key is
@@ -120,11 +122,13 @@ mutation testing of the boundary conditions with LLVM.
     mutex under which it writes into it, so writes and freezing never
     overlap.
 - **Background threads of the engine:**
-  - One background thread runs both the flush (of the immutable MemTable
-    into an L0 SSTable) and the compaction (L0 → L1 by a k-way merge), one
-    at a time; the flush goes first. Readers and writers coordinate with it
-    through versions of the list of live files (a `Version` behind a
-    `shared_ptr`, and the MANIFEST log of changes).
+  - One background thread flushes the immutable MemTable into an L0 SSTable,
+    and `max_background_compactions` threads compact, each one part of a level
+    into the next. Two compactions run at once only if they share no table
+    and do not write into the same range of a level (9.2, item 44). Readers
+    and writers coordinate with them through versions of the list of live
+    files (a `Version` behind a `shared_ptr`, and the MANIFEST log of
+    changes).
   - A database without a directory also runs a thread that uploads the WAL
     and a thread that deletes garbage (9.2, items 30 and 32).
 
@@ -145,7 +149,7 @@ mutation testing of the boundary conditions with LLVM.
      The MANIFEST records the final size of the closed log and the number of
      the new one before the first write into it (9.2, item 21).
    - A new active `MemTable` is created.
-   - The background thread flushes the immutable MemTable into a new
+   - The flush thread writes the immutable MemTable into a new
      Level-0 `.sst` file, with its index block and Bloom filter, and records
      the new file in the MANIFEST; the old WAL is then deleted.
 
@@ -266,20 +270,24 @@ A file is a sequence of blocks:
 2. **Filter block**: the serialized Bloom filter of all keys of the file.
 3. **Index block**: for each data block, its separator key (the largest key
    in the block) and its BlockHandle (offset + size).
-4. **Footer** (a fixed 56 bytes at the very end of the file, format
-   version 2; refined during implementation, see 9.3):
+4. **Footer** (a fixed 56 bytes at the very end of the file; refined
+   during implementation, see 9.3):
    - Filter block handle (offset: `uint64`, size: `uint64`; size 0 means
      no filter).
    - Index block handle (offset: `uint64`, size: `uint64`).
-   - The format version (`uint32` = 2), flags (`uint32`, bit 0: the filter
-     is built on user keys), the comparator id (`uint32`, the CRC32 of
+   - The format version (`uint32`: 2, or 3 for a table written with
+     compression), flags (`uint32`, bit 0: the filter is built on user keys;
+     in version 3 also bit 1: the table has LZ4 blocks, bit 2: it has zstd
+     blocks), the comparator id (`uint32`, the CRC32 of
      `Comparator::Name()`), the CRC32 of the footer (`uint32`, over bytes
      [0, 44)).
    - Magic number (8 bytes): the constant `0xDB47534D5F4B5631`; on disk the
      bytes `31 56 4B 5F 4D 53 47 DB` (`"1VK_MSG"` and `0xDB`).
 
-Each block (data, filter, index) is followed by a 4-byte trailer with the
-CRC32 of its contents.
+Each block (data, filter, index) is followed by a trailer. In version 2 it
+is the CRC32 of the block (4 bytes). In version 3 it is the compression of the
+block (1 byte: 0 none, 1 LZ4, 2 zstd) and the CRC32 of the block as it is
+stored and of that byte (5 bytes in all).
 
 ---
 
@@ -316,7 +324,8 @@ public:
 
 struct Options {
     size_t write_buffer_size = 4 * 1024 * 1024;     // 4 MB MemTable
-    size_t block_size = 4 * 1024;                   // 4 KB: the target size of a data block
+    std::optional<size_t> block_size;               // the target size of a data block; not set:
+                                                    // 4 KB, in an object store 16 KB (9.2, item 40)
     size_t block_cache_capacity = 32 * 1024 * 1024; // 32 MB LRU cache
     int bloom_bits_per_key = 10;                    // ~1% false positives; 0: no filter
     bool sync_wal = false;                          // fsync on every Put
@@ -333,8 +342,9 @@ struct Options {
     // Stores: NewMemObjectStore, NewLocalObjectStore and NewS3ObjectStore
     // (include/lsm/s3_object_store.h; 9.2, item 31).
     // object_gc_delay_ms: how long garbage waits before it is deleted (9.2,
-    // item 32); read_only, replica_refresh_ms, checkpoint: replicas (9.2,
-    // items 33, 34). A disk cache is a wrapper of a store,
+    // item 32); read_only, replica_refresh_ms, replica_min_refresh_ms,
+    // checkpoint: replicas (9.2, items 33, 34, 42). compression: LZ4 or zstd
+    // for the data blocks of new tables (9.2, item 43). A disk cache is a wrapper of a store,
     // NewCachedObjectStore (9.2, item 37).
 };
 
@@ -400,7 +410,7 @@ public:
     cannot be destroyed under it.)*
 - **Compaction:**
   - The SSTable files that an open iterator reads are held by
-    `std::shared_ptr`. Even when the background thread has merged them into
+    `std::shared_ptr`. Even when a compaction has merged them into
     new files, the old files are not deleted from disk until the iterator
     is destroyed (its destructor releases the reference).
 - **Lifetime:**
@@ -513,6 +523,8 @@ public:
   (p50, p99).
 - **B-03** (compaction overhead): how a background k-way merge slows reads
   down.
+- **B-04** (write amplification; added with item 44 of 9.2): bytes that the
+  engine writes per byte written to it, for databases of growing size.
 
 ---
 
@@ -614,8 +626,8 @@ Each decision is checked by the test named with it.
 
 1. **Format compatibility.** The format is only in the style of LevelDB,
    and LevelDB and RocksDB cannot read it: the checksum is CRC-32 IEEE 802.3
-   (not a masked CRC-32C), the block trailer has no compression byte, and
-   the footer has a version, flags and a comparator id. What is right is
+   (not a masked CRC-32C), the block trailer has no compression byte or, in
+   version 3, another meaning of it, and the footer has a version, flags and a comparator id. What is right is
    decided by section 4, not by the code: `TableTest.MagicNumberKnownAnswer`,
    `FooterFieldsKnownAnswer`, `FirstDataBlockKnownAnswer`,
    `BlockTest.LayoutKnownAnswer`, `WalTest.RecordLayoutKnownAnswer`,
@@ -807,14 +819,14 @@ Each decision is checked by the test named with it.
     `EveryCrashPointKeepsTheWritesBeforeSync`,
     `EngineDurabilityTest.SyncCoversWritesOfEarlierMemTables`,
     `BuilderTest.FlushedTableSurvivesPowerCut`, `WriteFileAtomicallyTest.*`.
-18. **Compaction.** Two levels: L0 (the outputs of flushes, whose ranges may
-    overlap) and L1 (sorted, without overlaps). A compaction takes every L0
-    file (when there are ≥ `level0_compaction_trigger` of them, or on
-    `CompactAll`) and every L1 file that overlaps the joint range of **all**
-    L0 files (`CompactionTest.PickUsesTheRangeOfEveryLevel0File`,
-    `PickTakesExactlyTheOverlappingLevel1Files`), keeps the newest version
-    of each key and drops tombstones: L1 is the last level, and every older
-    version of a key is among the inputs. A flush keeps tombstones. A
+18. **Compaction of Level 0.** L0 holds the outputs of flushes, whose ranges
+    may overlap; every level below is sorted and without overlaps (item 44
+    describes those). A compaction of L0 takes every L0 file (when there are
+    ≥ `level0_compaction_trigger` of them, or on `CompactAll`) and every L1
+    file that overlaps the joint range of **all** L0 files
+    (`PickTest.UsesTheRangeOfEveryLevel0File`,
+    `TakesExactlyTheOverlappingFilesOfTheNextLevel`) and keeps the newest
+    version of each key. A flush keeps tombstones. A
     compaction starts as soon as L0 has `level0_compaction_trigger` files;
     when it has `level0_stop_writes_trigger`, a write that needs a new
     MemTable waits for the compaction (`CompactionTest.*`,
@@ -873,7 +885,8 @@ Each decision is checked by the test named with it.
     (`ChooseLogsTest.ManifestsOfOlderVersionsNameNoLogs`,
     `EngineTest.ManifestThatNamesNoLogsIsAccepted`).
 22. **Open files.** At most `max_open_files` tables (256 by default) are
-    open at once, plus at most six other files. The `FileCache` closes the
+    open at once, plus a few other files: at most five, and one for the flush
+    and for each compaction that writes a table. The `FileCache` closes the
     file read least recently and opens it again when needed; the limit is
     strict: if all open files are being read, the next reader waits. The
     index and filter of every live table stay in memory (`FileCacheTest.*`,
@@ -1105,7 +1118,7 @@ Each decision is checked by the test named with it.
     run beside the writer. `Open` reads the newest manifest, opens its
     tables and builds a MemTable from the WAL objects from the start of the
     WAL. Every `replica_refresh_ms` (1,000 by default, up to an hour; 0:
-    only on `Refresh`) the replica lists `manifest/` after its own: if there
+    only on `Refresh`; item 42 made the interval variable) the replica lists `manifest/` after its own: if there
     is a newer one, it moves to the newest, opens the new tables, keeps the
     shared ones open and builds the MemTable again from the WAL objects it
     has already read; then it reads the WAL objects after the last one read.
@@ -1147,7 +1160,7 @@ Each decision is checked by the test named with it.
     taken over may write a checkpoint after the new writer has listed them,
     and then nobody keeps its tables; so after the write the writer checks
     that no newer manifest exists, and otherwise deletes the checkpoint and
-    returns `Fenced`. A manifest of its own that the background thread wrote
+    returns `Fenced`. A manifest of its own that a background thread wrote
     during this check does not count: the check is repeated after it. At
     first the check took it for another writer's, and a healthy writer was
     left `Fenced` (`CheckpointTest.FlushDuringTheCheckForANewerWriterDoesNotFence`,
@@ -1200,7 +1213,7 @@ Each decision is checked by the test named with it.
     the merge of the other inputs covers. The manifest records a move as the
     deletion and addition of the same table, and it does not become garbage.
     `EngineStats::compaction_tables_moved` counts the moves, and
-    `lsm_cli stats` prints them (`CompactionTest.TablesThatOverlapNothingMove`,
+    `lsm_cli stats` prints them (`PickTest.TablesThatOverlapNothingMove`,
     `…TablesThatOverlapOrLieInTheMergeAreMerged`,
     `DisklessTest.CompactionMovesTablesThatOverlapNothing`).
 37. **A disk cache (`NewCachedObjectStore`,
@@ -1235,6 +1248,193 @@ Each decision is checked by the test named with it.
     now the crash is marked before the copy (`DiskCacheTest.*`,
     `DiskCacheRaceTest.*`, `DiskCacheFileTest.*`, the contract tests on the
     `cached` store).
+38. **The library as a dependency of another project (extension).** The
+    target to link with is `objectlsm::lsm`, an alias in a build tree and an
+    imported target after `find_package(objectlsm)`. The defaults of
+    `LSM_BUILD_TESTS`, `LSM_BUILD_FUZZERS`, `LSM_BUILD_BENCHMARKS`,
+    `LSM_BUILD_TOOLS` and `LSM_INSTALL` are `PROJECT_IS_TOP_LEVEL` (hence
+    CMake 3.21): a project that takes the sources in gets the library only.
+    The default build type is set only at the top level too, because
+    `CMAKE_BUILD_TYPE` in the cache is one for the whole build. The
+    installed package holds the static library, the headers, LICENSE and
+    NOTICE; it looks for libcurl only if the library was built with it. The
+    warning flags of the project are not part of it. Its version is
+    compatible within one minor version, because before 1.0 a minor version
+    may change the API. The names `lsm` (target, namespace, headers) and
+    `LSM_*` stay. `scripts/consumer_test.cmake` builds and runs
+    `examples/consumer` through `FetchContent` and through `find_package`,
+    and checks that no test, tool or build type came along; CI runs it on
+    Linux with libcurl and on Windows without. The first run found that
+    `lsm/db.h` used `std::vector` without including `<vector>`.
+39. **A table in an object store is opened with one request (extension;
+    [OBJECT_STORE.md](OBJECT_STORE.md), 5.3).** Opening a table took three
+    requests one after another (its size, the footer, the filter and index),
+    and the tables were opened one by one, so a database of 10 GB took
+    minutes to open. Now one range read gets the end of the table:
+    `TableTailSize` estimates from the manifest how long the filter, index
+    and footer are (64 KiB to 4 MiB), and `Table::Open` reads the rest with
+    a second request if they are longer. The size is not asked for: the read
+    asks for one byte more than the manifest promises, so a longer, shorter
+    or missing table is still `Corruption` at `Open`. Tables are opened by
+    up to 16 threads (`VersionSet::AddTables`) at `Open`, when a replica
+    catches up and after a compaction; the error is that of the first table
+    in the order of the manifest, so it does not depend on the threads. A
+    table that a flush, a compaction or a replay has just written is not
+    read back: `VerifyTableFile` hands on the index and filter that it read
+    from the local copy (`TableIndex`, `Table::FromIndex`). What this gives
+    up: damage done during an upload that the store called successful is
+    found at the first read of the block, or at the next `Open`, not right
+    after the upload. Tables in a directory are opened as before, one by one
+    and after a look at their size: there a read costs little
+    (`TableTailTest.*`, `BufferedFileTest.ExtendBackReadsOnlyWhatIsMissing`,
+    `VersionTest.TableTailCoversTheFilterAndTheIndex`,
+    `ObjectRequestTest.OpenReadsEachTableOnceAndClaimsThePrefixOnce`,
+    `…LargeIndexIsReadWithTheRestOfTheEnd`, `…NewTablesAreNotReadBack`,
+    `…TablesAreOpenedInParallel`, `…ErrorOfAParallelOpenIsTheFirstTables`,
+    `…DamagedOrResizedTableIsCorruptionAtOpen`,
+    `ReplicaTest.ReadsEachNewTableOnce`).
+40. **Larger tables and blocks by default in an object store (extension;
+    [OBJECT_STORE.md](OBJECT_STORE.md), 5.3).** `Options::target_file_size`
+    and `Options::block_size` are `std::optional`: not set, they mean 2 MiB
+    and 4 KiB for tables in a directory, as before, and 64 MiB and 16 KiB in
+    an object store, where every table is an object and every read a
+    request. An optional tells "not set" from "set to the default", which
+    comparing with the default value could not, and keeps 0 an error. The
+    bounds are checked by `Open` as before; `BlockSize` and `TargetFileSize`
+    (`src/sstable/table_options.h`) are the only places that know the
+    defaults. A database made with the old defaults opens as it is: a table
+    keeps its blocks, and new tables get the new sizes. A diskless database
+    holds a table in memory until it is uploaded, so a compaction there now
+    needs 64 MiB; an application short of memory sets the option
+    (`EngineObjectTest.UnsetSizesDependOnWhereTheTablesAre`,
+    `…CompactionMakesLargeTablesByDefault`).
+41. **Fewer and faster requests to S3 (extension;
+    [OBJECT_STORE.md](OBJECT_STORE.md), 7.2 and 8.1).** Three changes.
+    *Deletions*: `ObjectStore::DeleteMany` deletes many objects and names
+    those that failed. It is virtual but not pure, and calls `Delete` for each
+    key by default, so a store that an application wrote still compiles and
+    works; the S3 store sends `DeleteObjects`, 1,000 keys a request, with the
+    `Content-MD5` that S3 demands (hence `src/util/md5.cc`). Objects that S3
+    asks to try again are asked for again, without the others; a service
+    without the request gets a `DELETE` for each key. The garbage collector
+    deletes all that is due in one call, and an entry stays in the garbage
+    list only if one of its own objects failed. *Bodies*:
+    `S3Options::sign_payload` = false sends `UNSIGNED-PAYLOAD` instead of
+    hashing each body; only for an `https` endpoint, else `InvalidArgument`,
+    since nothing else would protect the body. It is on by default, because
+    it also finds what TLS cannot: damage before the encryption. *Parts*: a
+    writer uploads up to `S3Options::upload_parallelism` (4) parts of an
+    object at a time, on threads of its own, and keeps them in memory; so an
+    `Append` may return OK although its part fails later, and the error comes
+    from a later `Append` or from `Close`, as the contract allows. A failed
+    part cancels the retries of the others, and the upload is aborted only
+    after the last request for a part has ended, because S3 may keep a part
+    that arrives later (`ObjectStoreContractTest.DeleteMany…`,
+    `FaultObjectStoreTest.DeleteMany…`,
+    `DiskCacheTest.DeleteManyIsOneRequestAndDropsTheChunks`,
+    `DisklessTest.GarbageIsDeletedTogether`, `S3StoreTest.DeleteMany…`,
+    `…ServiceWithoutDeleteObjectsDeletesOneByOne`,
+    `…BodiesAreSignedUnlessToldOtherwise`,
+    `…OnlyASignedBodyIsCheckedByTheService`,
+    `…PartsAreUploadedInParallel`, `…NoMorePartsAtATimeThanAsked`,
+    `…FailedPartCancelsTheRetriesOfTheOthers`,
+    `…UploadIsAbortedOnlyOnceNoPartIsUnderWay`, `Md5Test.*`,
+    `Base64EncodeTest.*`, `S3XmlTest.*`).
+42. **Cheaper polling by replicas (`Options::replica_min_refresh_ms`,
+    extension; [OBJECT_STORE.md](OBJECT_STORE.md), 8.2).** A catch-up in the
+    background made two listings, `manifest/` and `wal/`, also when nothing
+    was new. Now it lists `manifest/` and asks for the next WAL object by its
+    key: ids have no gaps, so NotFound means that there is none yet. After
+    16 objects it lists the rest, since a catch-up holds the mutex and must
+    end even if the writer uploads as fast as the replica reads. The other
+    choice, to list `wal/` and ask for the next manifest by key, was refused:
+    a late replica may find that manifest deleted, and would then take its
+    old state for the newest one. A GET cannot tell a lost WAL object from
+    one that is not written, so `Open` and `Refresh` list `wal/` as before
+    and report `Corruption`; the background thread ignored that error
+    already. The interval starts at `replica_min_refresh_ms`, doubles with
+    each catch-up that finds nothing or fails, and starts over after a
+    change. `replica_refresh_ms` is its upper bound, because the writer's
+    `object_gc_delay_ms` must exceed the interval. Both are 1,000 by default,
+    so nothing gets staler unless the application asks for it
+    (`ReplicaTest.CatchUpInTheBackgroundListsOnlyManifests`,
+    `…ManyNewWalObjectsAreListedInTheBackground`,
+    `…IntervalGrowsWhileNothingChanges`,
+    `…IntervalStaysWithinReplicaRefreshMs`,
+    `…LostWalObjectIsCorruptionAndTheStateStays`).
+43. **Compressed blocks (`Options::compression`, extension; 4.3, 9.3).** The
+    data blocks of new tables are compressed with LZ4 or zstd; a block that
+    does not get an eighth smaller is stored as it is. *Codecs* are optional
+    dependencies, as libcurl is (`LSM_WITH_LZ4`, `LSM_WITH_ZSTD`: `AUTO`,
+    `ON`, `OFF`). The other choice, a `Compressor` interface that the
+    application implements, was refused: a table would then be readable only
+    by a program with the same implementation, and `lsm_cli` or another
+    application could not even name what it lacks. *Format*: a table written
+    with compression has version 3; one without keeps version 2, so a
+    database that does not use compression can still go back to an earlier
+    version of the library, and an earlier version refuses version 3 with
+    `NotSupported`. The footer names the codecs of the table, so a build that
+    lacks one refuses the table when it opens it (`NotSupported`), not at
+    some later read. The option may change at every `Open`: reading needs no
+    option, and a compaction rewrites tables with the current one (a table
+    that a compaction only moves keeps its codec). The filter does not
+    shrink, and the index is read once and small, so neither is compressed.
+    *Sizes*: `block_size` and the block cache count uncompressed bytes,
+    `target_file_size` stored ones. *Safety*: the checksum covers the stored
+    bytes and is checked first; the decoder never allocates more than the
+    codec could have packed into the bytes that are there, whatever size
+    the block claims. It is off by default, because the gain depends on the
+    data and the codecs may be missing (`CompressionTest.*`,
+    `Codecs/CodecTest.*`, `CompressedTableTest.*`,
+    `Codecs/CompressedTableCodecTest.*`, among them `HandMadeTableIsRead`
+    and `LayoutKnownAnswer`; `CompressedEngineTest.*`; the table and engine
+    properties and the fuzz targets `block` and `table` use every codec of
+    the build, and `lsm_crashtest` uses zstd with an object store).
+44. **Seven levels and parallel compactions (`Options::level1_size`,
+    `level_size_multiplier`, `max_background_compactions`, extension;
+    [OBJECT_STORE.md](OBJECT_STORE.md), 9).** With two levels every
+    compaction of random keys rewrote the whole database, so the cost of a
+    write grew with its size. Now a level that exceeds its limit is
+    compacted one table at a time into the next one, which is
+    `level_size_multiplier` times as large. *Choice*: the level with the
+    highest score, and in it the table whose overlap is the smallest in
+    proportion to its size. A cursor that goes round the keys, as LevelDB
+    has, was refused: it would have to be in the manifest, and rewrites more
+    (`PickTest.TakesTheTableWithTheSmallestOverlapRatio`,
+    `TheLevelWithTheHighestScoreGoesFirst`). *Moves*: a table that overlaps
+    nothing goes down without a rewrite
+    (`PickTest.MovesOnlyAsManyTablesAsItTakes`). *Tombstones*: one is
+    dropped only if no table in the levels below the output covers its key
+    (`PickTest.TombstoneStaysUntilNothingOlderIsBelow`,
+    `KeyMayBeBelowLooksAtEveryDeeperLevel`,
+    `CompactionIteratorTest.TombstoneOverAnOlderVersionBelowIsKept`,
+    `EngineLevelsTest.TombstoneHidesAnOlderVersionInADeeperLevel`). A moved
+    table keeps its tombstones, so `CompactAll` leaves one version of each
+    key (`EngineLevelsTest.CompactAllMergesEveryLevel`), but may leave a
+    tombstone that hides nothing. *Threads*: a flush no longer waits for a
+    compaction (`EngineHeldCompactionTest.FlushDoesNotWaitForACompaction`),
+    and compactions that share no table and no range of their output level
+    run at once (`PickTest.OverlappingOutputRangesDoNotRunTogether`,
+    `NoMoveIntoTheRangeOfARunningCompaction`,
+    `Level0ThatWaitsHoldsLevel1Back`, `EngineParallelCompactionTest.*`).
+    After an error of one thread the others change nothing any more
+    (`…AnErrorStopsEveryThread`). *Garbage*: the check for a newer writer
+    releases the mutex, and now other threads write manifests meanwhile; it
+    vouches only for the manifests that existed when it began
+    (`DisklessTest.GarbageOfAManifestWrittenDuringACheckWaits`). *Reading
+    ahead*: in an object store each input of a compaction fetches its next
+    window in a thread while the merge uses the last one
+    (`PrefetchingFileTest.*`,
+    `EngineLevelsTest.CompactionReadsAheadInAnObjectStore`).
+    *Compatibility*: the format of the manifest is the same. A database of
+    two levels opens as it is
+    (`EngineLevelsTest.OpensADatabaseWrittenWithTwoLevels` has one that the
+    version before wrote); an earlier version reports a table in Level 2 or
+    deeper as `Corruption`, so replicas are upgraded before the writer
+    (`EngineLevelsTest.DataGoesDownTheLevelsAndStaysCorrect`,
+    `…WriteAmplificationGrowsByLevelsNotWithTheSize`,
+    `…DisklessDatabaseGoesDownTheLevels`; the properties of the engine and
+    the crash tests run with small levels and several threads).
 
 ### 9.3. Binary formats
 
@@ -1253,6 +1453,10 @@ details they lack.
   The reader checks that the first offset is 0, that the offsets strictly
   increase, and that each points at the start of an entry with
   `shared == 0`.
+- **Compressed block** (version 3, 4.3): `fixed32` size of the contents,
+  then the output of the codec: a block in the LZ4 block format, or one zstd
+  frame. The size must be exactly what the codec gives back, else
+  `Corruption`. The `BlockHandle` has the stored size, without the trailer.
 - **Index block.** The key of an entry is the largest key of a data block;
   the value is `varint64 offset | varint64 size`. The restart interval of
   the index is 1.
@@ -1317,7 +1521,7 @@ details they lack.
 | M-01…M-04 | Mull in CI (jobs `mutation-<module>`), the results in 9.5, the surviving mutants in 9.9 | — |
 | S-01, S-03 | the whole suite under `-DLSM_SANITIZE=address,undefined`; every test program under Valgrind (memcheck), `scripts/valgrind.sh`, in CI the job `valgrind` | under Valgrind, which slows code down 20–50 times, RapidCheck properties check 10 cases each, and the fuzz targets their seeds and 200 mutations |
 | S-02 | `EngineConcurrencyTest.S02_SixteenThreadsMixed` under TSan: 16 threads (6 writers of Put/Delete, 7 readers of Get, 2 threads of Scan, 1 thread of flushes and compactions) behind a start barrier; `NotFound` is allowed only for keys that a writer really deletes. `KeyThatIsNeverDeletedIsAlwaysFound` (one key is overwritten during compactions; `NotFound` is an error), `EngineTest.TwoThreadsWriteTheSameKeys`, `CloseWhileOtherThreadsUseTheEngine`; also `LockFreeSharedPtrTest.ManyReadersOneWriter`, `FileCacheTest.ConcurrentReadersStayUnderTheLimit`, `SkipListTest.ConcurrentReadersWithSingleWriter`, `LRUCacheTest.ShardedCacheUnderConcurrentAccess`, `TableTest.ConcurrentReadersWithSmallCacheSeeCorrectValues` | — |
-| B-01…B-03 | `bench/lsm_bench` (9.6) | an own program instead of Google Benchmark (9.7) |
+| B-01…B-04 | `bench/lsm_bench` (9.6) | an own program instead of Google Benchmark (9.7) |
 
 ### 9.5. Quality gates: results
 
@@ -1369,7 +1573,11 @@ The newer Mull 0.39.1 (clang 18, Ubuntu 24.04) with the same settings gives
 as well; `compaction/` 87.9%. An independent run of the same version at
 commit `33f8965` gave 90.2% (1,833 mutants), and 79.2% for `compaction/`.
 
-### 9.6. Benchmarks B-01…B-03
+These numbers are of the engine in a directory. `src/db/` has grown since
+with the object store and seven levels: 1,475 mutants, 88.6%, each survivor
+explained in 9.9 too.
+
+### 9.6. Benchmarks B-01…B-04
 
 `build/bench/lsm_bench` with its default parameters: 200,000 keys of 15
 bytes, values of 100 bytes, 100,000 random `Get`s; the default engine
@@ -1387,6 +1595,11 @@ empty block cache; the page cache of the OS is not dropped.
 | B-03 | `Get` without background work: p50 / p99 / p99.9 | 2.9 / 5.2 / 9.2 µs | 1.8 / 4.1 / 7.4 µs |
 | B-03 | `Get` during a compaction: p50 / p99 / p99.9 | 2.6 / 5.4 / 16.7 µs | 1.9 / 4.9 / 8.1 µs |
 | B-03 | duration of a compaction (L0 of 4 files + all of L1) | 0.40 s | 0.12 s |
+| B-04 | write amplification of 4 / 16 / 64 / 256 MB of random keys | | 3.0 / 5.2 / 7.5 / 10.4 |
+
+B-04 came with item 44 of 9.2 (GCC 13, WSL; it counts bytes, so the machine
+matters little); [OBJECT_STORE.md](OBJECT_STORE.md), 9.7, compares it with
+two levels. The other rows are older than that item.
 
 The median of B-01 exceeds the target of ≥ 150,000 ops/s. The spread
 between runs on a laptop is large: from 128,294 to 221,319 ops/s, and 3 of
@@ -1415,8 +1628,9 @@ be compared with one another, so it does not track regressions.
 - **Mull (G-02):** the mutants of each module are checked only by its unit
   tests (9.5). Mutants that differ only on Windows, or that only the program
   that intercepts system calls kills, are explained in 9.9.
-- **One background thread** runs both flushes and compactions (2.3); the
-  plan had two.
+- **Threads:** the plan had one background thread for flushes and one for
+  compactions. Until item 44 of 9.2 one thread did both; now one flushes and
+  `max_background_compactions` compact (2.3).
 
 ### 9.8. Defects fixed
 
@@ -1533,7 +1747,7 @@ decisions in 9.2 (items 30–37) and in [OBJECT_STORE.md](OBJECT_STORE.md),
 ### 9.9. Surviving mutants (G-02)
 
 Here is every mutant that survived the last run of Mull 0.34.2 (9.5): 97 of
-them. Positions are line:column in the current code. Where the conclusion
+them. Positions are line:column in the code of that run. Where the conclusion
 does not follow from the line itself, the same change was made by hand in a
 copy of the code, and the whole suite was run on it. None of them is a gap
 in the tests: the behavior either does not change, or changes only on an
@@ -1694,20 +1908,139 @@ local run of Mull 0.34.2 on the module `util`: 317 mutants, 17 survived,
 `key.size() > kBlockSize` → `>=` was killed by the new test
 `HmacSha256Test.KeysAtTheBlockSize` (keys of 64 and 65 bytes); the rest:
 
-- *equivalent:* 53:33 and 57:44, `^` → `|` in the functions Ch and Maj (the
-  terms of Ch do not overlap, and Maj with `|` is bitwise the same); 82:17,
-  94:12, 97:9: a full block is compressed later, or 0 bytes are copied;
-- *only the capacity of a string changes:* 164:21, 164:28;
+- *equivalent:* 56:33 and 60:44, `^` → `|` in the functions Ch and Maj (the
+  terms of Ch do not overlap, and Maj with `|` is bitwise the same); 85:17,
+  97:12, 100:9: a full block is compressed later, or 0 bytes are copied;
+- *only the capacity of a string changes:* 167:21, 167:28;
 - *the mutant writes or reads beyond an array (undefined behavior), and the
-  result happens to be right:* 37:21, 41:22, 113:21, 143:24, 151:24 (`<` →
-  `<=` in loops over a `std::array`), 138:53 (42 bytes of a 32-byte hash are
+  result happens to be right:* 40:21, 44:22, 116:21, 146:24, 154:24 (`<` →
+  `<=` in loops over a `std::array`), 141:53 (42 bytes of a 32-byte hash are
   copied).
 
-**`src/db/` (phases 2–6).** The filter of the job `mutation-db` at first
+**`src/util/md5.cc`.** The filter of the job `mutation-util` at first lacked
+`Md5Test.*`, so in CI 66 mutants of this file survived and the score of the
+module fell to 78%, below its gate. With the suite, a local run of Mull
+0.39.1 gives 449 mutants, 24 survived, **94%**. Four of them are in `md5.cc`:
+
+- *equivalent:* 83:15: a full last block goes through the buffer of the rest,
+  with the same result; 88:12: 0 bytes are copied;
+- *the mutant writes beyond what is used, or beyond an array (undefined
+  behavior), and the result happens to be right:* 95:24, 102:24 (`<` → `<=`
+  in loops over the length and the digest).
+
+**`src/db/` (phases 2–7).** The filter of the job `mutation-db` at first
 lacked the tests of a database in an object store, so in CI the score of
-the module fell to 49%. With the suites added (`DisklessTest.*`,
-`ReplicaTest.*`, `CheckpointTest.*`, `CloneTest.*`, `ObjectLogTest.*`,
-`TableStoreEnvTest.*` and others), CI gave 989 mutants, 158 survived,
-**84%**. The surviving mutants of this code have not been reviewed one by
-one yet, as G-02 requires; most of them are in `db_impl.cc` (49),
-`version_set.cc` (28), `table_store.cc` (20) and `db_checkpoint.cc` (16).
+the module fell to 49%. With the suites added (`Diskless*`, `ReplicaTest.*`,
+`Checkpoint*`, `CloneTest.*`, `CompressedEngineTest.*`, `ObjectLogTest.*`,
+`TableStoreEnvTest.*` and others), CI, which runs the older Mull 0.34.2,
+gave 989 mutants, 158 survived, 84%. The review below is of the code after
+phase 7, with Mull 0.39.1 (clang 18, Ubuntu 24.04), which makes more kinds
+of mutants: before the review 1,479 mutants, 268 survived, 81%; with its
+tests 1,475 mutants, **168 survived, 88.6%**. Four of the 168 showed gaps
+that were closed after this run
+(`db_impl.cc` 75:8, 646:49, `version_set.h` 276:34, two mutants; each change,
+made by hand, now fails a test). The other 164:
+
+*The tests catch the change (48).* Mull reports a removed call here, but when
+the statement is taken out by hand, tests of the same filter fail; in many of
+these mutants only `IgnoreError()` of the returned status, or the destructor
+of a temporary, is gone.
+`builder.cc` 41:5, 50:5, 51:5;
+`clone.cc` 63:3, 148:3, 152:3, 188:9, 190:9, 195:5, 261:7;
+`db_checkpoint.cc` 103:3, 127:5, 162:5, 209:5, 221:5, 272:5;
+`db_impl.cc` 189:21, 330:7, 340:5, 349:3, 399:5, 563:3, 673:9, 676:9,
+691:13, 762:7, 930:5, 992:3, 1030:3, 1122:3, 1171:3, 1173:5, 1180:7, 1187:7,
+1310:7, 1425:7, 1429:7;
+`db_iter.cc` 49:5; `db_replica.cc` 154:5; `recovery.cc` 196:5;
+`table_store.cc` 187:7;
+`version_set.cc` 120:3, 127:5, 279:5, 312:5, 455:5, 872:5, 948:7.
+
+*A redundant reset or call (13).* `checkpoint.cc` 45:3, `db_replica.cc`
+58:3, `version_set.cc` 613:5: the callers pass an empty list, and a session
+takes a database over once. `table_store.cc` 79:7, 99:7, 108:7: the caller's
+pointer is empty before a call that is refused. `db_impl.cc` 1032:3, 1034:3:
+the buffer was moved from, and the next group replaces the file; 1615:5,
+1620:5, `version_set.cc` 870:5, 928:5: a closed file is freed later.
+`db_impl.cc` 953:3: `MarkImmutable` guards only against an error in the
+engine itself.
+
+*Another check decides the same (25).* `builder.cc` 125:12, `clone.cc` 75:10,
+`recovery.cc` 109:9, `table_store.cc` 246:12, 263:11, 266:11: the status is
+checked again, or the output of a failed call is empty. `clone.cc` 210:18:
+the `kIfAbsent` write of the manifest refuses the prefix too, after copies
+that are then deleted. `db_checkpoint.cc` 99:3, 282:18: a checkpoint protects
+its tables, and an origin with a table in use is kept (`OriginUsed`); 112:7:
+the next listing reads that checkpoint before the delay of its tables is
+over; 129:5, 265:31: a fenced writer deletes nothing.
+`db_impl.cc` 443:29: `GarbageEntryValid` drops a table in use; 656:7, 698:8,
+1186:10, 1385:8, `db_checkpoint.cc` 248:8: the work on an empty list does
+nothing; `db_impl.cc` 684:53: only older garbage is listed as well;
+1284:10: the status is checked again before the state changes, and the next
+`Open` collects the table. `db_replica.cc` 92:10, 106:7, 109:10,
+`db_impl.cc` 841:8: the reader of the log has checked each record, so adding
+it to a MemTable cannot fail. `object_log.cc` 230:63: a listing holds only
+keys after the given one.
+
+*The same error code, another message (2).* `checkpoint.cc` 23:7: an empty
+name has no first letter. `version_set.cc` 431:52: an external table without
+its origin is refused by the next check.
+
+*Cannot occur (17).* `builder.cc` 92:13: a table has at least one entry.
+`clone.cc` 135:7: every checkpoint names its comparator; 140:7 (two mutants),
+140:31: 2³² tables. `db_impl.cc` 1301:26, 1309:9, `recovery.cc` 109:19:
+an empty MemTable is never flushed. `db_replica.cc` 85:15, 85:36: 2⁵⁶ writes;
+185:44: only these leave a MemTable that failed halfway. `object_log.cc`
+137:10, 137:21: a clock before 1970. `version_set.cc` 568:17, 568:21: 2²⁸
+writers one after another; 631:7: there is always a current version; 808:78:
+the smallest keys of tables of one level differ.
+
+*The boundary makes no difference (7).* `db_iter.cc` 46:51: the target equals
+the bound. `version_set.cc` 51:48: a cache of capacity 0 keeps nothing. One
+attempt or request more before giving up or listing: `clone.cc` 72:33,
+`db_replica.cc` 165:33, 304:23, `recovery.cc` 274:35, `version_set.cc`
+492:33.
+
+*Only capacity, speed, or the moment of something (25).*
+`db_checkpoint.cc` 43:18 (two mutants), `object_log.cc` 149:39 (two):
+`reserve`. `version_set.cc` 756:13, 766:12, 767:9, 780:29: how many tables
+are opened, and by how many threads, before the first error is returned.
+`db_impl.cc` 524:10, 531:15 (two), 533:9, 586:20, 589:44, 591:16, 598:13
+(two), 600:18: when the garbage thread wakes; it wakes in vain, or at most
+one sleep later. `db_checkpoint.cc` 250:5, `db_impl.cc` 720:5: the garbage
+thread is woken at once, and without the call a little later;
+1390:7: the other compaction threads start only after this compaction;
+874:26, 876:21, 1106:21: the WAL thread is woken more often; 1068:9: a group
+is sealed earlier than needed.
+
+*Only a race of two threads shows it (5).* `db_checkpoint.cc` 80:7 (`Close`
+between the flush and the lock of `CreateCheckpoint`), 271:7 (a listing
+during `CreateCheckpoint`); `db_impl.cc` 1112:23 (an error of a compaction
+between an upload and the wake-up of the writer that waits for it), 1354:35,
+1356:10 (an error or `Close` between two levels of `CompactAll`).
+
+*Undefined behavior that happens to work (9).* A loop goes one element or a
+fixed 42 elements too far, or an empty `optional` is read: `db_impl.cc`
+664:26, 688:40, 688:42, 709:24, 709:26; `db_replica.cc` 210:19, 210:42 (the
+manifest is refused by the next check); `version_set.cc` 245:7, 640:29.
+
+*Random numbers (13).* `table_store.cc` 336:32, 336:39, 339:7 (two mutants),
+341:7 (two), 343:7 (two), 344:19, 345:22, 345:32, 345:39: another way to mix
+the id of a database, which `random_device` alone makes unique; 245:22: the
+size of the parts of an upload.
+
+What this review found, besides a field of `recovery.h` that nothing read:
+
+| Gap | Test |
+|---|---|
+| a WAL object whose upload failed after the flush of its writes, and that exists, is deleted | `DisklessTest.WalObjectWithALostAnswerIsDeletedAfterItsFlushToo` |
+| a replica reads batches | `ReplicaTest.FollowsBatches` |
+| a clone forgets an origin that it released | `CloneTest.FailedReleaseOfAnOriginIsTriedAgain` |
+| the job did not run the test of a codec that the build lacks | `CompressedEngineTest.MissingCodecIsInvalidArgument`, now in its filter |
+| a clone that finds another database deletes its own manifest | `CloneTest.DatabaseThatTakesThePrefixFirstFailsTheClone` |
+| the release of an origin that failed is tried again | `CloneTest.FailedReleaseOfAnOriginIsTriedAgain` |
+| a writer that lost the database deletes nothing | `DisklessTest.FencedWriterDeletesNothing` |
+| garbage of one kind does not hide an object of another kind with the same number | `DisklessTest.GarbageOfAnotherKindWithTheSameNumberHidesNothing` |
+| with `sync_wal` a flush waits for the upload of its writes, and fails with it | `DisklessTest.WithSyncWalAFlushWaitsForTheUpload`, `WithSyncWalAFlushFailsWithTheUpload` |
+| a database created between the listing and the claim is taken over | `DisklessRaceTest.DatabaseCreatedAfterTheListingIsTakenOver` |
+| an upload that stops halfway publishes nothing | `TableStoreEnvTest.UploadThatFailsHalfwayPublishesNothing` |
+| damaged, incomplete and newer WAL objects, manifests and checkpoints | `ObjectLogTest.WalObjectWithAnotherMagicIsCorruption`, `DisklessTest.WalObjectOfANewerVersionIsNotSupported`, `ManifestThatIsNotAWholeStateIsCorruption`, `CloneTest.CheckpointWithoutAWholeStateIsCorruption` |

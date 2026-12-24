@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Port of Austin Appleby's public-domain MurmurHash3_x64_128. Block reads use
 // explicit little-endian decoding so the result is platform independent.
 #include "util/hash.h"

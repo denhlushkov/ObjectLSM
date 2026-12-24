@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The fake S3 service of tests/fake_s3.h on a free port of 127.0.0.1, for
 // the tests of a real service ("s3-remote" in tests/s3_test_stores.h) where
 // there is none:

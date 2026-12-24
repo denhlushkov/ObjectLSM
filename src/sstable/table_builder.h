@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Writes an immutable SSTable file from keys added in increasing order.
 #pragma once
 
@@ -48,10 +51,16 @@ class TableBuilder {
  private:
   bool ok() const { return status_.ok(); }
   void FlushDataBlock();
-  void WriteBlock(BlockBuilder* block, BlockHandle* handle);
-  void WriteRawBlock(std::string_view contents, BlockHandle* handle);
+  void WriteBlock(BlockBuilder* block, Compression compression,
+                  BlockHandle* handle);
+  // Writes contents, compressed if that is worth it, and the trailer.
+  void WriteRawBlock(std::string_view contents, Compression compression,
+                     BlockHandle* handle);
 
   TableOptions options_;
+  const uint32_t format_version_;
+  uint32_t codec_flags_ = 0;  // of the footer: the codecs of the blocks so far
+  std::string compressed_;    // reused by each block
   WritableFile* file_;
   uint64_t offset_ = 0;
   Status status_;

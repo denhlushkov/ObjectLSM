@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Read side of a block produced by BlockBuilder. All parsing is bounds
 // checked: malformed contents yield Status::Corruption, never out-of-bounds
 // reads (design doc, test F-01).

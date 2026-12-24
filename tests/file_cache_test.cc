@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // FileCache: the limit on open table files, what it closes, and what a reader
 // sees of it.
 #include "cache/file_cache.h"

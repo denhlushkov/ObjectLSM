@@ -1,3 +1,6 @@
+# Copyright 2026 Denys Hlushkov
+# SPDX-License-Identifier: Apache-2.0
+
 # Runs lsm_cli in both of its modes and compares what it prints.
 #   cmake -DCLI=<lsm_cli> -DDIR=<scratch directory> -P cli_test.cmake
 file(REMOVE_RECURSE "${DIR}")

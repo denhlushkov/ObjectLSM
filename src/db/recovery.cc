@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 #include "db/recovery.h"
 
 #include <algorithm>
@@ -102,7 +105,7 @@ class LogReplay {
     }
     std::optional<FileMetaData> meta;
     Status s = FlushMemTable(env_, dbname_, options_, *mem_, new_file_number_(),
-                             &meta);
+                             &meta, &result_.indexes);
     if (s.ok() && meta) {
       result_.tables.push_back(std::move(*meta));
     }
@@ -312,11 +315,7 @@ class WalObjectReplay {
     }
     last_epoch_ = object.writer.epoch;
     uint64_t records = 0;
-    s = replay_.ReplayWhole(key, object.log, &records);
-    if (s.ok() && records > 0) {
-      replayed_.data_objects.push_back(id);
-    }
-    return s;
+    return replay_.ReplayWhole(key, object.log, &records);
   }
 
   ObjectStore& store_;

@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // An HttpClient on libcurl, built when the build has libcurl
 // (LSM_WITH_CURL). Each request takes an easy handle from a pool and gives
 // it back, so its connection serves later requests.

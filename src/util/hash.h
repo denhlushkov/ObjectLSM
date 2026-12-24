@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // MurmurHash3 (x64, 128-bit variant), used by the Bloom filter
 // (design doc, section 4.2.1) and for cache sharding.
 #pragma once

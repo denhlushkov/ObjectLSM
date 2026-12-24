@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The disk cache in front of an object store (lsm/cached_object_store.h):
 // which requests it saves, what it keeps and drops, a damaged or full disk,
 // its directory, reads while an object is replaced, and the engine on it.
@@ -262,6 +265,34 @@ TEST_F(DiskCacheTest, WriteAndDeleteDropTheChunksOfTheKey) {
   EXPECT_EQ(ChunkFiles().size(), 2u);
   EXPECT_EQ(GetOrDie("other.sst"), Pattern(150));
   EXPECT_EQ(Reads(), 3u);  // k.sst, other.sst, and k.sst once deleted
+}
+
+TEST_F(DiskCacheTest, DeleteManyIsOneRequestAndDropsTheChunks) {
+  for (const char* key : {"a.sst", "b.sst", "other.sst", "plain"}) {
+    ASSERT_OK(base_->Put(key, Pattern(150)));
+  }
+  Open();
+  GetOrDie("a.sst");
+  GetOrDie("b.sst");
+  GetOrDie("other.sst");
+  EXPECT_EQ(ChunkFiles().size(), 6u);
+  std::vector<std::string> failed;
+  ASSERT_OK(cache_->DeleteMany({"a.sst", "plain", "b.sst"}, &failed));
+  EXPECT_TRUE(failed.empty());
+  EXPECT_EQ(store_->requests(ObjectOp::kDelete), 1u);
+  EXPECT_EQ(ChunkFiles().size(), 2u);
+  std::string data;
+  for (const char* key : {"a.sst", "b.sst", "plain"}) {
+    EXPECT_NOT_FOUND(cache_->Get(key, &data)) << key;
+  }
+
+  // A deletion that failed may have taken effect: the chunks go as well.
+  store_->SetFailing(ObjectOp::kDelete, true);
+  EXPECT_IO_ERROR(cache_->DeleteMany({"other.sst"}, &failed));
+  EXPECT_EQ(failed, std::vector<std::string>{"other.sst"});
+  EXPECT_TRUE(ChunkFiles().empty());
+  EXPECT_EQ(GetOrDie("other.sst"), Pattern(150));
+  EXPECT_EQ(ChunkFiles().size(), 2u);  // and it is cached again
 }
 
 TEST_F(DiskCacheTest, FailedWriteDropsTheChunksAndKeepsNone) {
@@ -732,15 +763,9 @@ TEST_F(DiskCacheTest, EngineReadsItsTablesFromTheDisk) {
     options_.cache_writes = cache_writes;
     Open();
     std::atomic<int> table_reads{0};
-    std::atomic<int> table_sizes{0};
     store_->SetHook([&](ObjectOp op, const std::string& key) {
-      if (key.find("/sst/") == std::string::npos) {
-        return;
-      }
-      if (op == ObjectOp::kRead) {
+      if (op == ObjectOp::kRead && key.find("/sst/") != std::string::npos) {
         table_reads.fetch_add(1);
-      } else if (op == ObjectOp::kGetSize) {
-        table_sizes.fetch_add(1);
       }
     });
     Options options = test::SmallOptions(nullptr);
@@ -761,23 +786,25 @@ TEST_F(DiskCacheTest, EngineReadsItsTablesFromTheDisk) {
       ASSERT_OK(db->CompactAll());
       ASSERT_OK(db->Close());
     }
-    // The engine reads each table it writes (to check it), and compactions
-    // read what flushes wrote: with the writes kept, all of that is on the
-    // disk.
+    // Compactions read what flushes wrote: with the writes kept, all of that
+    // is on the disk.
     if (cache_writes) {
       EXPECT_EQ(table_reads.load(), 0);
     } else {
       EXPECT_GT(table_reads.load(), 0);
     }
-    const int reads = table_reads.load();
-    const int sizes = table_sizes.load();
-    for (int round = 0; round < 2; ++round) {
+    int reads = table_reads.load();
+    for (int round = 0; round < 3; ++round) {
       std::unique_ptr<StorageEngine> db;
       ASSERT_OK(StorageEngine::Open("", options, &db));
       EXPECT_EQ(test::ScanAll(db.get()), model);
       ASSERT_OK(db->Close());
+      if (round == 0 && !cache_writes) {
+        // Nobody has read the tables of the last compaction yet.
+        EXPECT_GT(table_reads.load(), reads);
+        reads = table_reads.load();
+      }
       EXPECT_EQ(table_reads.load(), reads) << "round " << round;
-      EXPECT_EQ(table_sizes.load(), sizes) << "round " << round;
     }
     EXPECT_GT(cache_->GetStats().chunk_hits, 0u);
     store_->SetHook(nullptr);

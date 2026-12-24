@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // A read-only replica of a diskless database (Options::read_only;
 // docs/OBJECT_STORE.md 8.2): the part of DBImpl that follows a writer.
 //
@@ -8,6 +11,12 @@
 // state open) and builds the MemTable again from the WAL objects that it has
 // read already. Then it reads the WAL objects after the last one it read,
 // and adds their writes to the MemTable.
+//
+// A listing costs far more than a GET, and most catch-ups find nothing new.
+// So in the background only manifests are listed: the ids of WAL objects
+// have no gaps, so the replica asks for the next one by its key, and
+// NotFound means that there is none yet. That cannot tell a lost object from
+// one that is not written, so Open and Refresh list the WAL objects as well.
 //
 // Sequence numbers are not in the WAL: a write gets the next number after
 // the last write of the manifest, as at the writer, so both number every
@@ -35,6 +44,11 @@ namespace {
 
 // How often one catch-up starts over because the writer moved on meanwhile.
 constexpr int kMaxCatchUpAttempts = 100;
+
+// How many WAL objects a catch-up in the background asks for by key before it
+// lists the rest. It bounds a catch-up, which holds the mutex: a listing
+// ends, but a writer may upload objects as fast as the replica reads them.
+constexpr int kMaxWalObjectsByKey = 16;
 
 // The records of a whole log (of a WAL object). Corruption, naming the
 // object, for a damaged log or one cut short; NotSupported for a newer
@@ -102,7 +116,7 @@ Status DBImpl::RecoverReplica() {
     return OpenCheckpoint();  // a state that never changes: no thread
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  Status s = CatchUp();
+  Status s = CatchUp(/*list_wal=*/true);
   if (!s.ok()) {
     return s;
   }
@@ -123,25 +137,36 @@ Status DBImpl::Refresh() {
   if (!options_.checkpoint.empty()) {
     return Status::OK();
   }
-  return CatchUp();
+  return CatchUp(/*list_wal=*/true);
 }
 
 void DBImpl::ReplicaThread() {
-  const auto interval = std::chrono::milliseconds(options_.replica_refresh_ms);
+  const std::chrono::milliseconds longest(options_.replica_refresh_ms);
+  const std::chrono::milliseconds shortest(
+      std::min(options_.replica_min_refresh_ms, options_.replica_refresh_ms));
   std::unique_lock<std::mutex> lock(mutex_);
+  std::chrono::milliseconds interval = shortest;
+  uint64_t manifest = replica_manifest_;
+  uint64_t wal_next = replica_wal_next_;
   while (
       !replica_cv_.wait_for(lock, interval, [this] { return replica_stop_; })) {
     // An error is tried again at the next interval; Refresh reports it.
-    CatchUp().IgnoreError();
+    CatchUp(/*list_wal=*/false).IgnoreError();
+    // What a Refresh found meanwhile is a change too.
+    const bool changed =
+        replica_manifest_ != manifest || replica_wal_next_ != wal_next;
+    manifest = replica_manifest_;
+    wal_next = replica_wal_next_;
+    interval = changed ? shortest : std::min(interval * 2, longest);
   }
 }
 
-Status DBImpl::CatchUp() {
+Status DBImpl::CatchUp(bool list_wal) {
   for (int attempt = 0; attempt < kMaxCatchUpAttempts; ++attempt) {
     bool retry = false;
     Status s = FollowNewestManifest(&retry);
     if (s.ok() && !retry) {
-      s = FollowWal(&retry);
+      s = FollowWal(list_wal, &retry);
     }
     if (!s.ok() || !retry) {
       return s;
@@ -228,7 +253,62 @@ Status DBImpl::FollowNewestManifest(bool* retry) {
   return Status::OK();
 }
 
-Status DBImpl::FollowWal(bool* retry) {
+Status DBImpl::ReadNextWalObject(bool* found) {
+  *found = false;
+  const std::string key =
+      WalObjectKey(options_.object_prefix, replica_wal_next_);
+  std::string data;
+  Status s = options_.object_store->Get(key, &data);
+  if (s.is_not_found()) {
+    return Status::OK();
+  }
+  if (!s.ok()) {
+    return s;
+  }
+  WalObject object;
+  s = DecodeWalObject(data, &object);
+  if (s.is_corruption()) {
+    return Status::Corruption(key + ": " + s.message());
+  }
+  if (!s.ok()) {
+    return s;
+  }
+  if (object.writer.epoch < replica_wal_epoch_) {
+    return Status::Corruption(key + ": of epoch " +
+                              std::to_string(object.writer.epoch) +
+                              ", out of order");
+  }
+  std::vector<wal::Record> records;
+  s = ReadWholeLog(object.log, key, &records);
+  if (!s.ok()) {
+    return s;
+  }
+  // Into the MemTable that readers use: a write stays invisible to them
+  // until its number is published below.
+  SequenceNumber last = visible_sequence_.load(std::memory_order_relaxed);
+  s = ApplyRecords(records, key, *mem_, &last);
+  if (!s.ok()) {
+    replica_rebuild_ = true;  // the MemTable holds part of the object
+    return s;
+  }
+  visible_sequence_.store(last, std::memory_order_release);
+  replica_wal_epoch_ = object.writer.epoch;
+  replica_wal_.emplace(replica_wal_next_, std::move(data));
+  ++replica_wal_next_;
+  *found = true;
+  return Status::OK();
+}
+
+Status DBImpl::FollowWal(bool list, bool* retry) {
+  if (!list) {
+    for (int i = 0; i < kMaxWalObjectsByKey; ++i) {
+      bool found = false;
+      Status s = ReadNextWalObject(&found);
+      if (!s.ok() || !found) {
+        return s;
+      }
+    }
+  }
   ObjectStore& store = *options_.object_store;
   const std::string& prefix = options_.object_prefix;
   std::vector<uint64_t> ids;
@@ -237,7 +317,6 @@ Status DBImpl::FollowWal(bool* retry) {
   if (!s.ok()) {
     return s;
   }
-  SequenceNumber last = visible_sequence_.load(std::memory_order_relaxed);
   std::string missing;
   for (const uint64_t id : ids) {
     const std::string key = WalObjectKey(prefix, id);
@@ -246,47 +325,15 @@ Status DBImpl::FollowWal(bool* retry) {
                 key + " exists";
       break;
     }
-    std::string data;
-    s = store.Get(key, &data);
-    if (s.is_not_found()) {
-      missing = key + ": listed, but missing";
-      s = Status::OK();  // decided below, by the manifests
-      break;
-    }
-    WalObject object;
-    std::vector<wal::Record> records;
-    if (s.ok()) {
-      s = DecodeWalObject(data, &object);
-      if (s.is_corruption()) {
-        s = Status::Corruption(key + ": " + s.message());
-      }
-    }
-    if (s.ok() && object.writer.epoch < replica_wal_epoch_) {
-      s = Status::Corruption(key + ": of epoch " +
-                             std::to_string(object.writer.epoch) +
-                             ", out of order");
-    }
-    if (s.ok()) {
-      s = ReadWholeLog(object.log, key, &records);
-    }
+    bool found = false;
+    s = ReadNextWalObject(&found);
     if (!s.ok()) {
+      return s;
+    }
+    if (!found) {
+      missing = key + ": listed, but missing";  // the manifests decide below
       break;
     }
-    // Into the MemTable that readers use: a write stays invisible to them
-    // until its number is published below.
-    s = ApplyRecords(records, key, *mem_, &last);
-    if (!s.ok()) {
-      replica_rebuild_ = true;  // the MemTable holds part of the object
-      last = visible_sequence_.load(std::memory_order_relaxed);
-      break;
-    }
-    visible_sequence_.store(last, std::memory_order_release);
-    replica_wal_epoch_ = object.writer.epoch;
-    replica_wal_.emplace(id, std::move(data));
-    ++replica_wal_next_;
-  }
-  if (!s.ok()) {
-    return s;
   }
   if (!missing.empty()) {
     // A newer manifest moved the WAL start past it, and the writer deleted

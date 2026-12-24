@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // StorageEngine: the public engine API (design doc, sections 2.1.5 and 5).
 //
 // Thread safety (design doc 2.3): every method may be called from any
@@ -27,6 +30,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "lsm/iterator.h"
 #include "lsm/options.h"
@@ -38,13 +42,25 @@ namespace lsm {
 struct EngineStats {
   size_t level0_files = 0;
   size_t level1_files = 0;
+  // Of every level from 0 on, the empty ones too.
+  struct Level {
+    size_t files = 0;
+    uint64_t bytes = 0;
+  };
+  std::vector<Level> levels;
   uint64_t last_sequence = 0;
   uint64_t flushes = 0;
   uint64_t compactions = 0;
   uint64_t compaction_entries_dropped = 0;
-  // Level-0 tables that went into Level 1 as they were: with an object
-  // store, a compaction does not rewrite a table that overlaps nothing.
+  // Tables that went into the next level as they were: they overlapped
+  // nothing there. From Level 0 only with an object store.
   uint64_t compaction_tables_moved = 0;
+  // Bytes of the tables that flushes wrote, and that compactions read and
+  // wrote. (flush + compaction bytes written) / flush bytes written is the
+  // write amplification.
+  uint64_t flush_bytes_written = 0;
+  uint64_t compaction_bytes_read = 0;
+  uint64_t compaction_bytes_written = 0;
 };
 
 class StorageEngine {
@@ -146,7 +162,7 @@ class StorageEngine {
   virtual Status Close() = 0;
 
   // Of a read-only replica (Options::read_only): catches up with the writer
-  // now, as it does every replica_refresh_ms: reads the newest manifest and
+  // now, as it does in the background (Options::replica_refresh_ms): reads the newest manifest and
   // the WAL objects after the ones it has. A read that starts after Refresh
   // returned sees every write that the writer had uploaded when Refresh
   // started. Errors of the object store, and Corruption for a damaged or
@@ -184,11 +200,14 @@ class StorageEngine {
   // --- Maintenance and test hooks (extensions over the design doc) --------
   // Flushes the MemTable into a Level-0 table and waits for it.
   virtual Status FlushMemTable() = 0;
-  // Flushes, then compacts all of Level 0 into Level 1 and waits for it.
+  // Flushes, then compacts every level into the next one, down to the deepest
+  // that holds data (at least Level 1), and waits for it. It reads and
+  // rewrites most of the database. If nothing is written meanwhile, one
+  // version of each key is left; a deleted key may keep its tombstone.
   virtual Status CompactAll() = 0;
   // Never fails; after Close it returns the last state.
   virtual EngineStats GetStats() = 0;
-  // Checks the invariants of the live file set (Level 1 sorted and disjoint,
+  // Checks the invariants of the live file set (the levels below 0 sorted and disjoint,
   // key ranges ordered, every live table and WAL on the disk); Corruption
   // otherwise.
   virtual Status CheckInvariants() = 0;

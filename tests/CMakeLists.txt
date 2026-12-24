@@ -1,3 +1,6 @@
+# Copyright 2026 Denys Hlushkov
+# SPDX-License-Identifier: Apache-2.0
+
 include(FetchContent)
 
 # Older third-party CMake files declare very old minimum versions which
@@ -32,7 +35,9 @@ set(LSM_UNIT_TESTS
   lru_cache_test.cc
   block_test.cc
   table_test.cc
+  compression_test.cc
   buffered_file_test.cc
+  prefetching_file_test.cc
   builder_test.cc
   version_test.cc
   compaction_test.cc
@@ -42,6 +47,7 @@ set(LSM_UNIT_TESTS
   engine_test.cc
   write_batch_test.cc
   engine_files_test.cc
+  engine_levels_test.cc
   engine_fault_test.cc
   engine_concurrency_test.cc
   engine_object_test.cc

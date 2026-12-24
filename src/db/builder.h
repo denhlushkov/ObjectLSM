@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Writing SSTables: the flush of a MemTable into a Level-0 table (design
 // doc, section 3.1) and the output files of a compaction.
 //
@@ -10,6 +13,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -19,6 +23,7 @@
 #include "lsm/iterator.h"
 #include "lsm/options.h"
 #include "lsm/status.h"
+#include "sstable/table.h"
 #include "sstable/table_options.h"
 
 namespace lsm {
@@ -32,6 +37,11 @@ struct FileMetaData {
   std::string smallest;  // smallest internal key in the file
   std::string largest;   // largest internal key in the file
 };
+
+// The index and filter of tables that were just written and checked, by
+// number: with an object store they save the requests that would read them
+// back (VersionSet::LogAndApply).
+using TableIndexes = std::map<FileNumber, TableIndex>;
 
 // Publishes file `number` of directory dbname:
 //   1. write = the caller's function, writing into <number>.tmp;
@@ -55,24 +65,29 @@ Status WriteFileAtomically(Env& env, const std::string& dbname,
 // table_options, every entry is read back without error, the keys strictly
 // increase, the number of entries equals expected.num_entries, the first and
 // last keys equal expected.smallest and expected.largest, and the Bloom
-// filter accepts every stored key. Corruption names the first mismatch.
+// filter accepts every stored key. Corruption names the first mismatch. If
+// OK, the index and filter that it read go to *indexes, unless that is null.
 Status VerifyTableFile(Env& env, const std::string& fname,
                        const TableOptions& table_options, uint64_t file_size,
-                       const FileMetaData& expected);
+                       const FileMetaData& expected,
+                       TableIndexes* indexes = nullptr);
 
 // Writes every entry of iter (well-formed internal keys in increasing
 // order) to the table file `number` in dbname, through WriteFileAtomically
 // and VerifyTableFile. *meta is nullopt when iter is empty (nothing is
 // written). On failure *meta is nullopt, no file is left behind and the
-// caller's data (e.g. the MemTable) is untouched.
+// caller's data (e.g. the MemTable) is untouched. indexes: as for
+// VerifyTableFile.
 Status BuildTable(Env& env, const std::string& dbname,
                   const TableOptions& table_options, Iterator* iter,
-                  FileNumber number, std::optional<FileMetaData>* meta);
+                  FileNumber number, std::optional<FileMetaData>* meta,
+                  TableIndexes* indexes = nullptr);
 
 // Flushes a MemTable: BuildTable over its entries with the engine's table
 // options (TableOptions::ForEngine with the MemTable's comparator).
 Status FlushMemTable(Env& env, const std::string& dbname,
                      const Options& options, const MemTable& mem,
-                     FileNumber number, std::optional<FileMetaData>* meta);
+                     FileNumber number, std::optional<FileMetaData>* meta,
+                     TableIndexes* indexes = nullptr);
 
 }  // namespace lsm

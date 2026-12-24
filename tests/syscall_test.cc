@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The engine on the real file system of Linux while system calls fail, return
 // less than asked, or end the process (design doc 6.1, level L5). fault_env.h
 // does the same at the Env interface; here the code of the StdEnv itself runs.

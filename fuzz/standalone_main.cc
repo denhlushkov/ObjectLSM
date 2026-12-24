@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Runs a fuzz target without libFuzzer (any compiler; used by ctest):
 //
 //   fuzz_<name>_standalone [-runs=N] [-seed=S] [FILE|DIR]...

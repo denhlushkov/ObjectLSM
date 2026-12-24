@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The contract of lsm/iterator.h for the iterators that read files, checked
 // with an error that occurs once and is gone: after it the iterator stays
 // invalid and keeps the error, and it does not touch the files again. A

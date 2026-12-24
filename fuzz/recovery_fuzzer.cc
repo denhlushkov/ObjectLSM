@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // F-02 end to end: StorageEngine::Open replaying an arbitrary WAL file.
 //
 // Oracle, with the decoder of wal_model.h as the reference: if the log is

@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Tests for the Bloom filter (design doc: 4.2.1, U-02).
 #include "filter/bloom_filter.h"
 

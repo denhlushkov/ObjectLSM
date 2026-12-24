@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // WriteBatch and StorageEngine::Write: the writes of a batch take effect
 // together, for readers and for recovery.
 #include "lsm/write_batch.h"

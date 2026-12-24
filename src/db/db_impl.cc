@@ -1,10 +1,12 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 #include "db/db_impl.h"
 
 #include <algorithm>
 #include <set>
 #include <utility>
 
-#include "compaction/compaction.h"
 #include "compaction/merging_iterator.h"
 #include "db/builder.h"
 #include "db/checkpoint.h"
@@ -16,6 +18,7 @@
 #include "db/table_store.h"
 #include "db/write_batch_internal.h"
 #include "filter/bloom_filter.h"
+#include "sstable/table_options.h"
 
 namespace lsm {
 
@@ -59,7 +62,7 @@ Status ValidateOptions(const Options& o) {
   if (o.write_buffer_size < kMinWriteBufferSize) {
     return Status::InvalidArgument("write_buffer_size must be at least 1024");
   }
-  if (o.block_size < 1 || o.block_size > kMaxBlockSize) {
+  if (BlockSize(o) < 1 || BlockSize(o) > kMaxBlockSize) {
     return Status::InvalidArgument("block_size must be in [1, 1 GiB]");
   }
   if (o.bloom_bits_per_key != 0 &&
@@ -69,6 +72,11 @@ Status ValidateOptions(const Options& o) {
   if (o.block_restart_interval < 1) {
     return Status::InvalidArgument("block_restart_interval must be >= 1");
   }
+  if (!CompressionSupported(o.compression)) {
+    return Status::InvalidArgument(std::string("compression: ") +
+                                   CompressionName(o.compression) +
+                                   " is not in this build of the library");
+  }
   if (o.level0_compaction_trigger < 2) {
     return Status::InvalidArgument("level0_compaction_trigger must be >= 2");
   }
@@ -76,8 +84,21 @@ Status ValidateOptions(const Options& o) {
     return Status::InvalidArgument(
         "level0_stop_writes_trigger must be above level0_compaction_trigger");
   }
-  if (o.target_file_size == 0) {
+  if (TargetFileSize(o) == 0) {
     return Status::InvalidArgument("target_file_size must be positive");
+  }
+  if (o.level1_size && *o.level1_size == 0) {
+    return Status::InvalidArgument("level1_size must be positive");
+  }
+  if (o.level_size_multiplier < 2 ||
+      o.level_size_multiplier > kMaxLevelSizeMultiplier) {
+    return Status::InvalidArgument(
+        "level_size_multiplier must be in [2, 1000]");
+  }
+  if (o.max_background_compactions < 1 ||
+      o.max_background_compactions > kMaxBackgroundCompactions) {
+    return Status::InvalidArgument(
+        "max_background_compactions must be in [1, 64]");
   }
   if (o.cache_shard_bits < 0 || o.cache_shard_bits > kMaxCacheShardBits) {
     return Status::InvalidArgument("cache_shard_bits must be in [0, 8]");
@@ -110,6 +131,11 @@ Status ValidateOptions(const Options& o) {
   if (o.replica_refresh_ms < 0 || o.replica_refresh_ms > kMaxReplicaRefreshMs) {
     return Status::InvalidArgument(
         "replica_refresh_ms must be in [0, 3600000]");
+  }
+  if (o.replica_min_refresh_ms < 1 ||
+      o.replica_min_refresh_ms > kMaxReplicaRefreshMs) {
+    return Status::InvalidArgument(
+        "replica_min_refresh_ms must be in [1, 3600000]");
   }
   if (o.read_only && o.error_if_exists) {
     return Status::InvalidArgument(
@@ -157,6 +183,7 @@ DBImpl::DBImpl(const Options& options, std::string dbname)
       env_(resources_->env),
       versions_(std::make_unique<VersionSet>(dbname_, env_, options_,
                                              resources_, diskless_)),
+      running_(options_.comparator),
       read_only_(options.read_only) {}
 
 DBImpl::~DBImpl() { Close().IgnoreError(); }
@@ -240,7 +267,7 @@ Status DBImpl::Recover() {
     if (!s.ok()) {
       return s;
     }
-    bg_thread_ = std::thread([this] { BackgroundThread(); });
+    StartBackgroundThreads();
     wal_thread_ = std::thread([this] { WalThread(); });
     gc_thread_ = std::thread([this] { GarbageThread(); });
     return Status::OK();
@@ -285,21 +312,21 @@ Status DBImpl::Recover() {
     return s;
   }
   PublishSequence(replayed.last_sequence);
-  s = StartSession(replayed.tables);
+  s = StartSession(replayed);
   if (!s.ok()) {
     return s;
   }
   RemoveObsoleteFiles(/*at_open=*/true);
-  bg_thread_ = std::thread([this] { BackgroundThread(); });
+  StartBackgroundThreads();
   return Status::OK();
 }
 
-Status DBImpl::StartSession(const std::vector<FileMetaData>& replayed_tables) {
+Status DBImpl::StartSession(const ReplayResult& replayed) {
   const FileNumber number = versions_->NewFileNumber();
   std::unique_ptr<WritableFile> file;
   Status s = CreateLogFile(number, &file);
   if (!s.ok()) {
-    for (const FileMetaData& meta : replayed_tables) {
+    for (const FileMetaData& meta : replayed.tables) {
       env_->RemoveFile(TableFileName(dbname_, meta.number)).IgnoreError();
     }
     return s;
@@ -309,10 +336,10 @@ Status DBImpl::StartSession(const std::vector<FileMetaData>& replayed_tables) {
   VersionEdit edit;
   edit.log_number = number;
   edit.new_logs.push_back(number);
-  for (const FileMetaData& meta : replayed_tables) {
+  for (const FileMetaData& meta : replayed.tables) {
     edit.AddFile(0, meta);
   }
-  s = versions_->LogAndApply(&edit);
+  s = versions_->LogAndApply(&edit, replayed.indexes);
   if (!s.ok()) {
     // The new files stay: the edit may be on the disk although LogAndApply
     // failed (e.g. the fsync failed after the write), and then they belong to
@@ -371,7 +398,7 @@ Status DBImpl::RecoverDiskless(std::unique_lock<std::mutex>& lock) {
   for (const FileMetaData& meta : replayed.tables) {
     edit.AddFile(0, meta);
   }
-  s = versions_->LogAndApply(&edit);
+  s = versions_->LogAndApply(&edit, replayed.indexes);
   if (!s.ok()) {
     // The tables stay: the manifest may name them although its answer was
     // lost. A later Open deletes them if it does not.
@@ -387,12 +414,13 @@ Status DBImpl::RecoverDiskless(std::unique_lock<std::mutex>& lock) {
   // and this one's got in only once that writer deleted the one it replaced.
   // Every writer that takes it over later starts its tables above the
   // listed ones (MarkFileNumberUsed), and lists them only after this point.
-  s = CheckNoNewerWriter(lock);
+  uint64_t checked = 0;
+  s = CheckNoNewerWriter(lock, &checked);
   if (s.is_fenced()) {
     return s;
   }
   if (s.ok()) {
-    versions_->ConfirmGarbage();
+    versions_->ConfirmGarbage(checked);
     CollectLeftoverTables(names);
   }  // unknown: the leftovers stay, and the garbage of the manifest waits
   // The tables of the checkpoints stay, before anything is deleted. A
@@ -435,16 +463,19 @@ void DBImpl::CollectLeftoverTables(
 }
 
 Status DBImpl::ConfirmGarbage(std::unique_lock<std::mutex>& lock) {
-  Status s = CheckNoNewerWriter(lock);
+  uint64_t checked = 0;
+  Status s = CheckNoNewerWriter(lock, &checked);
   if (s.ok()) {
-    versions_->ConfirmGarbage();
+    // Not what another thread made garbage since the listing began.
+    versions_->ConfirmGarbage(checked);
     gc_cv_.notify_one();
   }
   // Unknown: the garbage waits for a later check.
   return s.is_fenced() ? s : Status::OK();
 }
 
-Status DBImpl::CheckNoNewerWriter(std::unique_lock<std::mutex>& lock) {
+Status DBImpl::CheckNoNewerWriter(std::unique_lock<std::mutex>& lock,
+                                  uint64_t* checked) {
   // The writer that takes the database over keeps its last manifest, so this
   // finds it, also after it deleted the manifest that this one replaced, and
   // so let this one's next manifest in, which no writer reads.
@@ -454,10 +485,13 @@ Status DBImpl::CheckNoNewerWriter(std::unique_lock<std::mutex>& lock) {
     Status s = CheckNoNewerManifest(*options_.object_store,
                                     options_.object_prefix, manifest);
     lock.lock();
-    // While CreateCheckpoint lists, the background thread may write a
-    // manifest of this writer, which the listing then finds: look again
-    // after that one. It writes them under the mutex, so it counts already.
+    // Meanwhile another thread may have written a manifest of this writer,
+    // which the listing then finds: look again after that one. They are
+    // written under the mutex, so it counts already.
     if (!s.is_fenced() || versions_->object_manifest() == manifest) {
+      if (checked != nullptr) {
+        *checked = manifest;
+      }
       return s;
     }
   }
@@ -527,19 +561,20 @@ std::optional<std::chrono::milliseconds> DBImpl::CollectGarbage(
     }
   }
   versions_->SetGarbage(std::move(keep));
+  std::erase_if(due, [this](const GarbageEntry& entry) {
+    if (entry.kind != GarbageKind::kTable ||
+        !versions_->IsExternal(entry.first)) {
+      return false;
+    }
+    // Another database's table, which its origin keeps: a clone only
+    // forgets it.
+    versions_->ForgetExternalTable(FileNumber(entry.first));
+    return true;
+  });
   bool failed = false;
-  for (const GarbageEntry& entry : due) {
-    if (entry.kind == GarbageKind::kTable &&
-        versions_->IsExternal(entry.first)) {
-      // Another database's table, which its origin keeps: a clone only
-      // forgets it.
-      versions_->ForgetExternalTable(FileNumber(entry.first));
-      continue;
-    }
-    if (!DeleteGarbage(lock, entry)) {
-      versions_->AddGarbage(entry);  // tried again later
-      failed = true;
-    }
+  for (const GarbageEntry& entry : DeleteGarbage(lock, due)) {
+    versions_->AddGarbage(entry);  // tried again later
+    failed = true;
   }
   if (!ReleaseOrigins(lock)) {
     failed = true;
@@ -615,38 +650,69 @@ bool DBImpl::GarbageEntryUsed(const GarbageEntry& entry) {
   return false;
 }
 
-bool DBImpl::DeleteGarbage(std::unique_lock<std::mutex>& lock,
-                           const GarbageEntry& entry) {
+std::vector<GarbageEntry> DBImpl::DeleteGarbage(
+    std::unique_lock<std::mutex>& lock,
+    const std::vector<GarbageEntry>& entries) {
+  if (entries.empty()) {
+    return {};
+  }
   ObjectStore& store = *options_.object_store;
   const std::string& prefix = options_.object_prefix;
   lock.unlock();
-  Status s;
-  switch (entry.kind) {
-    case GarbageKind::kTable:
-      s = store.Delete(TableObjectKey(prefix, FileNumber(entry.first)));
-      break;
-    case GarbageKind::kManifest:
-      s = store.Delete(ManifestObjectKey(prefix, entry.first));
-      break;
-    case GarbageKind::kWal: {
-      // The objects with writes: fences stay, so that a writer that took
-      // the database over before this one fails to write their numbers.
-      std::vector<uint64_t> ids;
-      std::vector<uint64_t> sizes;
-      s = ListLogObjects(store, WalObjectDir(prefix),
-                         entry.first == 0 ? 0 : entry.first - 1, &ids, &sizes);
-      const uint64_t fence = FenceSize();
-      for (size_t i = 0; s.ok() && i < ids.size() && ids[i] <= entry.last;
-           ++i) {
-        if (sizes[i] != fence) {
-          s = store.Delete(WalObjectKey(prefix, ids[i]));
+  std::vector<std::string> keys;
+  std::vector<size_t> entry_of;            // of each key
+  std::vector<bool> left(entries.size());  // of each entry
+  const auto add = [&](size_t entry, std::string key) {
+    keys.push_back(std::move(key));
+    entry_of.push_back(entry);
+  };
+  for (size_t e = 0; e < entries.size(); ++e) {
+    const GarbageEntry& entry = entries[e];
+    switch (entry.kind) {
+      case GarbageKind::kTable:
+        add(e, TableObjectKey(prefix, FileNumber(entry.first)));
+        break;
+      case GarbageKind::kManifest:
+        add(e, ManifestObjectKey(prefix, entry.first));
+        break;
+      case GarbageKind::kWal: {
+        // The objects with writes: fences stay, so that a writer that took
+        // the database over before this one fails to write their numbers.
+        std::vector<uint64_t> ids;
+        std::vector<uint64_t> sizes;
+        const Status s = ListLogObjects(store, WalObjectDir(prefix),
+                                        entry.first == 0 ? 0 : entry.first - 1,
+                                        &ids, &sizes);
+        left[e] = !s.ok();
+        const uint64_t fence = FenceSize();
+        for (size_t i = 0; s.ok() && i < ids.size() && ids[i] <= entry.last;
+             ++i) {
+          if (sizes[i] != fence) {
+            add(e, WalObjectKey(prefix, ids[i]));
+          }
         }
+        break;
       }
-      break;
+    }
+  }
+  if (!keys.empty()) {
+    std::vector<std::string> failed_keys;
+    store.DeleteMany(keys, &failed_keys).IgnoreError();  // they tell it all
+    const std::set<std::string> failed(failed_keys.begin(), failed_keys.end());
+    for (size_t k = 0; k < keys.size(); ++k) {
+      if (failed.count(keys[k]) > 0) {
+        left[entry_of[k]] = true;
+      }
+    }
+  }
+  std::vector<GarbageEntry> result;
+  for (size_t e = 0; e < entries.size(); ++e) {
+    if (left[e]) {
+      result.push_back(entries[e]);
     }
   }
   lock.lock();
-  return s.ok();
+  return result;
 }
 
 void DBImpl::RemoveObsoleteFiles(bool at_open) {
@@ -1114,9 +1180,14 @@ std::unique_ptr<Iterator> DBImpl::NewInternalIterator(
       children.push_back(f->table().NewIterator());
     }
   }
-  // Level 1 is one sorted sequence: its tables are opened as they are needed.
-  children.push_back(
-      NewLevelIterator(&sv.version->files[1], &resources_->icmp));
+  // A level below is one sorted sequence: its tables are opened as they are
+  // needed.
+  for (int level = 1; level < kNumLevels; ++level) {
+    if (!sv.version->files[level].empty()) {
+      children.push_back(
+          NewLevelIterator(&sv.version->files[level], &resources_->icmp));
+    }
+  }
   return NewMergingIterator(&resources_->icmp, std::move(children));
 }
 
@@ -1150,29 +1221,54 @@ std::unique_ptr<Iterator> DBImpl::NewIterator() {
 // Background work
 // ---------------------------------------------------------------------------
 
-bool DBImpl::HasBackgroundWork() const {
-  if (imm_ != nullptr || manual_done_ < manual_requested_) {
-    return true;
+void DBImpl::StartBackgroundThreads() {
+  flush_thread_ = std::thread([this] { FlushThread(); });
+  for (int i = 0; i < options_.max_background_compactions; ++i) {
+    compaction_threads_.emplace_back([this] { CompactionThread(); });
   }
-  return static_cast<int>(versions_->current()->NumFiles(0)) >=
-         options_.level0_compaction_trigger;
 }
 
-void DBImpl::BackgroundThread() {
+void DBImpl::FlushThread() {
   std::unique_lock<std::mutex> lock(mutex_);
   while (true) {
     bg_cv_.wait(lock, [this] {
-      return shutting_down_ || (bg_error_.ok() && HasBackgroundWork());
+      return shutting_down_ || (bg_error_.ok() && imm_ != nullptr);
     });
     if (shutting_down_) {
-      break;
+      return;
     }
-    if (imm_ != nullptr) {
-      BackgroundFlush(lock);  // a flush first: writers may be waiting
-    } else {
-      BackgroundCompaction(lock);
-    }
+    BackgroundFlush(lock);
     bg_cv_.notify_all();
+  }
+}
+
+void DBImpl::CompactionThread() {
+  const LevelLimits limits = LevelLimits::Of(options_);
+  // In an object store a rewrite costs a read and a write of each table: one
+  // of Level 0 that overlaps nothing goes into Level 1 as it is.
+  const bool move_level0 = options_.object_store != nullptr;
+  std::unique_lock<std::mutex> lock(mutex_);
+  while (!shutting_down_) {
+    if (bg_error_.ok()) {
+      if (manual_done_ < manual_requested_ && !manual_running_) {
+        ManualCompaction(lock);
+        bg_cv_.notify_all();
+        continue;
+      }
+      if (!compactions_held_) {
+        const std::optional<CompactionInputs> inputs =
+            PickCompaction(*versions_->current(), options_.comparator, limits,
+                           running_, move_level0);
+        if (inputs) {
+          Compact(lock, *inputs, /*manual=*/false);
+          bg_cv_.notify_all();
+          continue;
+        }
+      }
+    }
+    // Whatever may allow a compaction wakes this: a flush, the end of
+    // another compaction, a request.
+    bg_cv_.wait(lock);
   }
 }
 
@@ -1199,9 +1295,15 @@ void DBImpl::BackgroundFlush(std::unique_lock<std::mutex>& lock) {
 
   lock.unlock();
   std::optional<FileMetaData> meta;
-  Status s = lsm::FlushMemTable(*env_, dbname_, options_, *imm, number, &meta);
+  TableIndexes indexes;
+  Status s = lsm::FlushMemTable(*env_, dbname_, options_, *imm, number, &meta,
+                                &indexes);
+  const uint64_t bytes = meta ? meta->file_size : 0;
   lock.lock();
 
+  if (s.ok()) {
+    s = bg_error_;  // after an error of another thread nothing changes
+  }
   if (s.ok()) {
     VersionEdit edit;
     if (meta) {
@@ -1215,7 +1317,7 @@ void DBImpl::BackgroundFlush(std::unique_lock<std::mutex>& lock) {
     }
     // On failure the table stays: the manifest may already name it. The
     // next Open deletes it if it does not.
-    s = versions_->LogAndApply(&edit);
+    s = versions_->LogAndApply(&edit, indexes);
   }
   if (s.ok() && diskless_) {
     // The flush makes garbage of a manifest and of WAL objects, which a
@@ -1228,88 +1330,134 @@ void DBImpl::BackgroundFlush(std::unique_lock<std::mutex>& lock) {
   }
   imm_.reset();
   ++stats_.flushes;
+  stats_.flush_bytes_written += bytes;
   InstallSuperVersion();
   RemoveObsoleteFiles(/*at_open=*/false);
 }
 
-void DBImpl::BackgroundCompaction(std::unique_lock<std::mutex>& lock) {
-  // Every CompactAll request made so far is served by this compaction: it
-  // takes all of Level 0 as it is now, and each request flushed first.
+void DBImpl::ManualCompaction(std::unique_lock<std::mutex>& lock) {
+  // Each request flushed first, so these compactions serve all of them.
   const uint64_t ticket = manual_requested_;
-  CompactLevel0(lock, /*force=*/manual_done_ < ticket);
-  manual_done_ = ticket;  // also on failure: the waiters see bg_error_
+  manual_running_ = true;
+  compactions_held_ = true;
+  const auto deepest_level = [this] {
+    const auto version = versions_->current();
+    int level = kNumLevels - 1;
+    while (level > 1 && version->files[level].empty()) {
+      --level;
+    }
+    return level;
+  };
+  for (int level = 0;; ++level) {
+    // The whole level: no other compaction may use a table of it.
+    bg_cv_.wait(lock, [this] {
+      return running_.empty() || !bg_error_.ok() || shutting_down_;
+    });
+    if (!bg_error_.ok() || shutting_down_) {
+      break;
+    }
+    if (level >= deepest_level()) {
+      manual_done_ = ticket;
+      break;
+    }
+    const std::optional<CompactionInputs> inputs =
+        PickWholeLevel(*versions_->current(), options_.comparator, level,
+                       /*moves=*/level > 0 || options_.object_store != nullptr);
+    if (inputs) {
+      Compact(lock, *inputs, /*manual=*/true);
+    }
+  }
+  compactions_held_ = false;
+  manual_running_ = false;
 }
 
-void DBImpl::CompactLevel0(std::unique_lock<std::mutex>& lock, bool force) {
-  std::optional<CompactionInputs> inputs =
-      PickCompaction(*versions_->current(), options_.comparator,
-                     options_.level0_compaction_trigger, force);
-  if (!inputs) {
-    return;
-  }
-  // In an object store a rewrite costs a read and a write of each table:
-  // a table that overlaps nothing goes into Level 1 as it is.
-  std::vector<std::shared_ptr<TableFile>> moved;
-  if (options_.object_store != nullptr) {
-    moved =
-        TakeTrivialMoves(*versions_->current(), options_.comparator, &*inputs);
-  }
-
+void DBImpl::Compact(std::unique_lock<std::mutex>& lock,
+                     const CompactionInputs& inputs, bool manual) {
   Status s;
   CompactionResult result;
-  if (!inputs->level0.empty()) {
+  uint64_t bytes_read = 0;
+  for (const auto* tables : {&inputs.upper, &inputs.lower}) {
+    for (const auto& f : *tables) {
+      bytes_read += f->meta().file_size;
+    }
+  }
+  // Moves alone take effect at once, so nothing can start meanwhile.
+  if (!inputs.upper.empty()) {
+    const std::shared_ptr<const Version> version = versions_->current();
+    const uint64_t id = running_.Add(inputs);
+    if (manual) {
+      compactions_held_ = false;
+      bg_cv_.notify_all();
+    }
     lock.unlock();
     s = RunCompaction(
         *env_, dbname_, versions_->table_options(), options_.comparator,
-        *inputs, options_.target_file_size,
+        *version, inputs, TargetFileSize(options_),
         [this] {
           std::lock_guard<std::mutex> guard(mutex_);
           return versions_->NewFileNumber();
         },
         &result);
     lock.lock();
+    if (manual) {
+      compactions_held_ = true;
+    }
+    running_.Remove(id);
+    if (s.ok()) {
+      s = bg_error_;  // after an error of another thread nothing changes
+    }
   }
 
+  uint64_t bytes_written = 0;
   if (s.ok()) {
+    // Applied to the Version of now: the inputs are still in it, and others
+    // may have changed the rest.
     VersionEdit edit;
-    for (const auto& f : inputs->level0) {
-      edit.DeleteFile(0, f->meta().number);
+    const int output_level = inputs.level + 1;
+    for (const auto& f : inputs.upper) {
+      edit.DeleteFile(inputs.level, f->meta().number);
     }
-    for (const auto& f : inputs->level1) {
-      edit.DeleteFile(1, f->meta().number);
+    for (const auto& f : inputs.lower) {
+      edit.DeleteFile(output_level, f->meta().number);
     }
-    for (const auto& f : moved) {
-      edit.DeleteFile(0, f->meta().number);
-      edit.AddFile(1, f->meta());
+    for (const auto& f : inputs.moved) {
+      edit.DeleteFile(inputs.level, f->meta().number);
+      edit.AddFile(output_level, f->meta());
     }
     for (auto& out : result.outputs) {
-      edit.AddFile(1, std::move(out));
+      bytes_written += out.file_size;
+      edit.AddFile(output_level, std::move(out));
     }
-    s = versions_->LogAndApply(&edit);
+    s = versions_->LogAndApply(&edit, result.indexes);
   }
-  if (s.ok() && diskless_) {
-    // If another writer has taken the database over, its tables may still
-    // use the inputs.
-    s = ConfirmGarbage(lock);
+  if (s.ok()) {
+    // The inputs are deleted once the last reader drops them; in an object
+    // store, also not before they are garbage for object_gc_delay_ms. Noted
+    // before the mutex is released: another thread may confirm that garbage.
+    for (const auto* tables : {&inputs.upper, &inputs.lower}) {
+      for (const auto& f : *tables) {
+        if (diskless_) {
+          held_tables_[f->meta().number] = f;
+        } else {
+          f->MarkObsolete();
+        }
+      }
+    }
+    if (diskless_) {
+      // If another writer has taken the database over, its tables may still
+      // use the inputs.
+      s = ConfirmGarbage(lock);
+    }
   }
   if (!s.ok()) {
     SetBackgroundError(s);
     return;
   }
-  // The inputs are deleted once the last reader drops them; in an object
-  // store, also not before they are garbage for object_gc_delay_ms.
-  for (const auto* level : {&inputs->level0, &inputs->level1}) {
-    for (const auto& f : *level) {
-      if (diskless_) {
-        held_tables_[f->meta().number] = f;
-      } else {
-        f->MarkObsolete();
-      }
-    }
-  }
   ++stats_.compactions;
   stats_.compaction_entries_dropped += result.stats.entries_dropped;
-  stats_.compaction_tables_moved += moved.size();
+  stats_.compaction_tables_moved += inputs.moved.size();
+  stats_.compaction_bytes_read += bytes_read;
+  stats_.compaction_bytes_written += bytes_written;
   InstallSuperVersion();
   RemoveObsoleteFiles(/*at_open=*/false);
 }
@@ -1365,6 +1513,13 @@ EngineStats DBImpl::GetStats() {
   const auto version = versions_->current();
   stats.level0_files = version->NumFiles(0);
   stats.level1_files = version->NumFiles(1);
+  stats.levels.resize(kNumLevels);
+  for (int level = 0; level < kNumLevels; ++level) {
+    stats.levels[level].files = version->NumFiles(level);
+    for (const auto& f : version->files[level]) {
+      stats.levels[level].bytes += f->meta().file_size;
+    }
+  }
   // A replica has published the writes of the WAL objects after its
   // manifest too.
   stats.last_sequence = read_only_
@@ -1428,8 +1583,11 @@ Status DBImpl::Close() {
   if (replica_thread_.joinable()) {
     replica_thread_.join();
   }
-  if (bg_thread_.joinable()) {
-    bg_thread_.join();
+  if (flush_thread_.joinable()) {
+    flush_thread_.join();
+  }
+  for (std::thread& thread : compaction_threads_) {
+    thread.join();
   }
   std::unique_lock<std::mutex> lock(mutex_);
   if (wal_thread_.joinable()) {

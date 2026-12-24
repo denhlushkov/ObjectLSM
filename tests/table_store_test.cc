@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The parts of phase 3 below the engine (docs/OBJECT_STORE.md): the Env that
 // keeps the tables of a database in an object store, and the prefix that a
 // database claims.
@@ -9,9 +12,11 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "db/filename.h"
+#include "fault_env.h"
 #include "fault_object_store.h"
 #include "lsm/env.h"
 #include "lsm/object_store.h"
@@ -198,6 +203,145 @@ TEST_F(TableStoreEnvTest, TablesAreNeverWrittenInPlace) {
   ASSERT_OK(Publish(1, "x"));
   EXPECT_NOT_SUPPORTED(env_->RenameFile(Table(1), Temp(1)));
   EXPECT_NOT_SUPPORTED(env_->RenameFile(Table(1), Table(2)));
+}
+
+// The same length as the directory, but another one.
+TEST_F(TableStoreEnvTest, DirectoryOfTheSameLengthIsAnotherOne) {
+  ASSERT_OK(base_->CreateDir("/dx"));
+  ASSERT_OK(WriteStringToFile(env_.get(), "local", "/dx/000005.sst"));
+  EXPECT_TRUE(base_->FileExists("/dx/000005.sst"));
+  EXPECT_TRUE(Keys(store_.get(), "").empty());
+}
+
+TEST_F(TableStoreEnvTest, OtherFilesCanBeAppendedTo) {
+  const std::string log = std::string(kDir) + "/000005.log";
+  ASSERT_OK(WriteStringToFile(env_.get(), "ab", log));
+  std::unique_ptr<WritableFile> file;
+  ASSERT_OK(env_->NewAppendableFile(log, &file));
+  ASSERT_OK(file->Append("c"));
+  ASSERT_OK(file->Close());
+  std::string contents;
+  ASSERT_OK(ReadFileToString(base_.get(), log, &contents));
+  EXPECT_EQ(contents, "abc");
+}
+
+// A listing that is not whole is an error: Open would take the tables that
+// it lacks for missing.
+TEST_F(TableStoreEnvTest, FailedListingReturnsNoChildren) {
+  ASSERT_OK(WriteStringToFile(base_.get(), "", std::string(kDir) + "/CURRENT"));
+  ASSERT_OK(Publish(5, "t"));
+  std::vector<std::string> children;
+  faults_.SetFailing(ObjectOp::kList, true);
+  EXPECT_IO_ERROR(env_->GetChildren(kDir, &children));
+  EXPECT_TRUE(children.empty());
+  faults_.ClearFaults();
+  auto no_dir = NewTableStoreEnv(base_.get(), "/missing", &faults_, kPrefix);
+  EXPECT_NOT_FOUND(no_dir->GetChildren("/missing", &children));
+}
+
+// Of a clone: a table of another database is read where it is, and never
+// removed.
+TEST_F(TableStoreEnvTest, TableOfAnotherDatabaseIsReadButNotRemoved) {
+  ASSERT_OK(store_->Put("other/sst/000009.sst", "theirs"));
+  ExternalTableKeys external;
+  external.Set(FileNumber(5), "other/sst/000009.sst");
+  env_ = NewTableStoreEnv(base_.get(), kDir, &faults_, kPrefix, &external);
+  EXPECT_EQ(ReadTable(5, 0, 10), "theirs");
+  EXPECT_NOT_SUPPORTED(env_->RemoveFile(Table(5)));
+  EXPECT_EQ(Keys(store_.get(), "other/").size(), 1u);
+  ASSERT_OK(Publish(6, "ours"));
+  EXPECT_OK(env_->RemoveFile(Table(6)));
+  EXPECT_TRUE(Keys(store_.get(), kPrefix).empty());
+}
+
+// An earlier attempt of the same upload wrote the object, and its answer was
+// lost. Whether it is the same one has to be read.
+TEST_F(TableStoreEnvTest, UploadThatFindsItsOwnObjectSucceeds) {
+  ASSERT_OK(store_->Put(Key(6), "same"));
+  ASSERT_OK(WriteStringToFile(env_.get(), "same", Temp(6), true));
+  faults_.SetFailing(ObjectOp::kRead, true);
+  EXPECT_ALREADY_EXISTS(env_->RenameFile(Temp(6), Table(6)));
+  EXPECT_TRUE(base_->FileExists(Temp(6)));
+  faults_.ClearFaults();
+  EXPECT_OK(env_->RenameFile(Temp(6), Table(6)));
+  EXPECT_FALSE(base_->FileExists(Temp(6)));
+}
+
+// Every step of an upload that fails: nothing is published, a part of a
+// table least of all.
+TEST_F(TableStoreEnvTest, UploadThatFailsHalfwayPublishesNothing) {
+  EXPECT_NOT_FOUND(env_->RenameFile(Temp(9), Table(9)));  // no such file
+
+  test::FaultInjectionEnv faulty_base(base_.get());
+  auto env = NewTableStoreEnv(&faulty_base, kDir, &faults_, kPrefix);
+  ASSERT_OK(WriteStringToFile(base_.get(), "data", Temp(9), true));
+  faulty_base.SetFailing(test::FaultOp::kRead, true);
+  EXPECT_IO_ERROR(env->RenameFile(Temp(9), Table(9)));
+  EXPECT_TRUE(Keys(store_.get(), "").empty());
+
+  // A store that refuses the writer, or the second chunk.
+  class Store final : public test::ForwardingObjectStore {
+   public:
+    using ForwardingObjectStore::ForwardingObjectStore;
+    Status NewWriter(const std::string& key, WriteMode mode,
+                     std::unique_ptr<ObjectWriter>* result) override {
+      result->reset();
+      if (chunks == 0) {
+        return Status::IOError("no writer");
+      }
+      std::unique_ptr<ObjectWriter> inner;
+      Status s = ForwardingObjectStore::NewWriter(key, mode, &inner);
+      if (s.ok()) {
+        *result = std::make_unique<Writer>(std::move(inner), chunks);
+      }
+      return s;
+    }
+    int chunks = 0;  // that a writer takes
+
+   private:
+    class Writer final : public ObjectWriter {
+     public:
+      Writer(std::unique_ptr<ObjectWriter> inner, int chunks)
+          : inner_(std::move(inner)), chunks_(chunks) {}
+      Status Append(std::string_view data) override {
+        return --chunks_ < 0 ? Status::IOError("full") : inner_->Append(data);
+      }
+      Status Close() override { return inner_->Close(); }
+
+     private:
+      const std::unique_ptr<ObjectWriter> inner_;
+      int chunks_;
+    };
+  };
+  Store store(store_.get());
+  env = NewTableStoreEnv(base_.get(), kDir, &store, kPrefix);
+  const std::string big((5u << 20) / 2, 'x');  // several chunks
+  ASSERT_OK(WriteStringToFile(base_.get(), big, Temp(9), true));
+  for (store.chunks = 0; store.chunks < 2; ++store.chunks) {
+    EXPECT_IO_ERROR(env->RenameFile(Temp(9), Table(9))) << store.chunks;
+    EXPECT_TRUE(Keys(store_.get(), "").empty()) << store.chunks;
+    EXPECT_TRUE(base_->FileExists(Temp(9))) << store.chunks;
+  }
+}
+
+// More bytes than the caller has room for.
+TEST_F(TableStoreEnvTest, StoreThatReturnsTooMuchIsCorruption) {
+  class Store final : public test::ForwardingObjectStore {
+   public:
+    using ForwardingObjectStore::ForwardingObjectStore;
+    Status GetRange(const std::string& key, uint64_t offset, size_t n,
+                    std::string* data) override {
+      return ForwardingObjectStore::GetRange(key, offset, n + 1, data);
+    }
+  };
+  Store store(store_.get());
+  ASSERT_OK(Publish(3, "0123456789"));
+  auto env = NewTableStoreEnv(base_.get(), kDir, &store, kPrefix);
+  std::unique_ptr<RandomAccessFile> file;
+  ASSERT_OK(env->NewRandomAccessFile(Table(3), &file));
+  char scratch[8];
+  std::string_view result;
+  EXPECT_CORRUPTION(file->Read(0, 4, &result, scratch));
 }
 
 // ------------------------------------------------------------------ Prefix

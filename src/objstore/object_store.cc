@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // What every object store shares: the key rules of lsm/object_store.h and
 // the helpers built on the virtual calls.
 #include "lsm/object_store.h"
@@ -93,6 +96,44 @@ Status ObjectStore::Put(const std::string& key, std::string_view data,
 
 Status ObjectStore::Get(const std::string& key, std::string* data) {
   return GetRange(key, 0, std::numeric_limits<size_t>::max(), data);
+}
+
+Status CheckObjectKeys(const std::vector<std::string>& keys,
+                       std::vector<std::string>* failed) {
+  if (failed != nullptr) {
+    failed->clear();
+  }
+  for (const std::string& key : keys) {
+    Status s = CheckObjectKey(key);
+    if (!s.ok()) {
+      if (failed != nullptr) {
+        *failed = keys;
+      }
+      return s;
+    }
+  }
+  return Status::OK();
+}
+
+Status ObjectStore::DeleteMany(const std::vector<std::string>& keys,
+                               std::vector<std::string>* failed) {
+  Status first = CheckObjectKeys(keys, failed);
+  if (!first.ok()) {
+    return first;
+  }
+  for (const std::string& key : keys) {
+    const Status s = Delete(key);
+    if (s.ok()) {
+      continue;
+    }
+    if (failed != nullptr) {
+      failed->push_back(key);
+    }
+    if (first.ok()) {
+      first = s;
+    }
+  }
+  return first;
 }
 
 Status CheckConditionalWrites(ObjectStore& store, const std::string& key) {

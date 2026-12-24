@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The S3 store (lsm/s3_object_store.h) against the fake S3 service of
 // tests/fake_s3.h: the requests each call makes, multipart uploads,
 // retries and the waits between them, lost answers, a clock that is off,
@@ -9,8 +12,11 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -152,6 +158,9 @@ TEST_F(S3StoreTest, OptionsAreChecked) {
       [](S3Options* o) { o->initial_backoff_ms = o->max_backoff_ms + 1; },
       [](S3Options* o) { o->part_size = kPart - 1; },
       [](S3Options* o) { o->part_size = kMaxS3PartSize + 1; },
+      [](S3Options* o) { o->upload_parallelism = 0; },
+      [](S3Options* o) { o->upload_parallelism = kMaxS3UploadParallelism + 1; },
+      [](S3Options* o) { o->sign_payload = false; },  // over http
   };
   for (size_t i = 0; i < bad.size(); ++i) {
     S3Options options = good;
@@ -179,6 +188,11 @@ TEST_F(S3StoreTest, OptionsAreChecked) {
   EXPECT_INVALID_ARGUMENT(s3::NewS3ObjectStore(good, hooks, &store));
   hooks.list_page_size = 1001;
   EXPECT_INVALID_ARGUMENT(s3::NewS3ObjectStore(good, hooks, &store));
+  for (const int size : {0, 1001}) {
+    hooks = hooks_;
+    hooks.delete_batch_size = size;
+    EXPECT_INVALID_ARGUMENT(s3::NewS3ObjectStore(good, hooks, &store));
+  }
 }
 
 TEST_F(S3StoreTest, WithoutAnHttpClientItNeedsLibcurl) {
@@ -297,7 +311,7 @@ TEST_F(S3StoreTest, LargeObjectIsAMultipartUpload) {
   for (size_t i = 0; i < data.size(); i += 100) {
     ASSERT_OK(writer->Append(std::string_view(data).substr(i, 100)));
   }
-  EXPECT_EQ(fake_->Count("UploadPart"), 2);  // the last part waits for Close
+  EXPECT_LE(fake_->Count("UploadPart"), 2);  // the last part waits for Close
   EXPECT_TRUE(fake_->Objects(kBucket).empty());
   ASSERT_OK(writer->Close());
   EXPECT_EQ(fake_->Count("CreateMultipartUpload"), 1);
@@ -346,21 +360,370 @@ TEST_F(S3StoreTest, AbandonedMultipartWriterAbortsItsUpload) {
 
 TEST_F(S3StoreTest, FailedPartFailsTheWriterAndAbortsTheUpload) {
   options_.max_attempts = 2;
+  for (const int parallelism : {1, 4}) {
+    options_.upload_parallelism = parallelism;
+    Open();
+    std::unique_ptr<ObjectWriter> writer;
+    ASSERT_OK(store_->NewWriter("k", WriteMode::kOverwrite, &writer));
+    fake_->SetFault([](const HttpRequest& r, int) {
+      return r.url.find("partNumber=2&") != std::string::npos
+                 ? HttpFault::kRefuse
+                 : HttpFault::kNone;
+    });
+    Status s = writer->Append(std::string(3 * kPart, 'x'));
+    if (parallelism == 1) {
+      EXPECT_IO_ERROR(s);
+    } else {
+      // The threads fail the writer at the latest when it needs room for
+      // another part.
+      for (int i = 0; i < 10 && s.ok(); ++i) {
+        s = writer->Append(std::string(kPart, 'x'));
+      }
+      EXPECT_IO_ERROR(s);
+    }
+    EXPECT_NE(s.message().find("after 2 attempts"), std::string::npos)
+        << s.to_string();
+    EXPECT_IO_ERROR(writer->Append("more"));
+    EXPECT_IO_ERROR(writer->Close());
+    EXPECT_EQ(fake_->Count("CompleteMultipartUpload"), 0);
+    EXPECT_EQ(fake_->OpenUploads(), 0u);
+    EXPECT_TRUE(fake_->Objects(kBucket).empty());
+  }
+}
+
+// Passes requests on, but holds each part of an upload until `together` of
+// them wait (or a time limit passes), and then lets the last one go first.
+class PartGate final : public HttpClient {
+ public:
+  PartGate(std::shared_ptr<HttpClient> next, int together)
+      : next_(std::move(next)), together_(together) {}
+
+  Status Send(const HttpRequest& request, HttpResponse* response) override {
+    if (request.url.find("partNumber=") == std::string::npos) {
+      return next_->Send(request, response);
+    }
+    {
+      std::unique_lock<std::mutex> l(mu_);
+      const int turn = waiting_++;
+      most_ = std::max(most_, waiting_);
+      threads_.insert(std::this_thread::get_id());
+      cv_.notify_all();
+      const auto limit = std::chrono::seconds(10);
+      full_ = cv_.wait_for(l, limit, [&] {
+        return waiting_ >= together_ || leaving_;
+      }) && full_;
+      leaving_ = true;
+      cv_.wait_for(l, limit, [&] { return waiting_ == turn + 1; });
+    }
+    Status s = next_->Send(request, response);
+    std::lock_guard<std::mutex> l(mu_);
+    if (--waiting_ == 0) {
+      leaving_ = false;
+    }
+    cv_.notify_all();
+    return s;
+  }
+
+  // Whether every group of parts was complete within the limit.
+  bool full() const {
+    std::lock_guard<std::mutex> l(mu_);
+    return full_;
+  }
+  int most() const {
+    std::lock_guard<std::mutex> l(mu_);
+    return most_;
+  }
+  std::set<std::thread::id> threads() const {
+    std::lock_guard<std::mutex> l(mu_);
+    return threads_;
+  }
+
+ private:
+  const std::shared_ptr<HttpClient> next_;
+  const int together_;
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  int waiting_ = 0;
+  int most_ = 0;
+  bool leaving_ = false;
+  bool full_ = true;
+  std::set<std::thread::id> threads_;
+};
+
+TEST_F(S3StoreTest, PartsAreUploadedInParallel) {
+  constexpr int kParallelism = 3;
+  auto gate = std::make_shared<PartGate>(fake_, kParallelism);
+  options_.http = gate;
+  options_.upload_parallelism = kParallelism;
   Open();
-  std::unique_ptr<ObjectWriter> writer;
-  ASSERT_OK(store_->NewWriter("k", WriteMode::kOverwrite, &writer));
-  fake_->SetFault([](const HttpRequest& r, int) {
-    return r.url.find("partNumber=2") != std::string::npos ? HttpFault::kRefuse
-                                                           : HttpFault::kNone;
-  });
-  const Status s = writer->Append(std::string(3 * kPart, 'x'));
-  EXPECT_IO_ERROR(s);
-  EXPECT_NE(s.message().find("after 2 attempts"), std::string::npos)
-      << s.to_string();
-  EXPECT_IO_ERROR(writer->Append("more"));
-  EXPECT_IO_ERROR(writer->Close());
+  Random rnd(5);
+  const std::string data = test::RandomString(&rnd, kPart * kParallelism);
+  ASSERT_OK(store_->Put("k", data));
+  EXPECT_TRUE(gate->full());  // each part waited for the two others
+  EXPECT_EQ(gate->most(), kParallelism);
+  EXPECT_EQ(GetOrDie("k"), data);  // in order, though the last came first
   EXPECT_EQ(fake_->OpenUploads(), 0u);
+}
+
+TEST_F(S3StoreTest, NoMorePartsAtATimeThanAsked) {
+  Random rnd(6);
+  const std::string data = test::RandomString(&rnd, kPart * 20 + 5);
+  for (const int parallelism : {1, 2, 5}) {
+    auto gate = std::make_shared<PartGate>(fake_, 1);
+    options_.http = gate;
+    options_.upload_parallelism = parallelism;
+    Open();
+    std::unique_ptr<ObjectWriter> writer;
+    ASSERT_OK(store_->NewWriter("k", WriteMode::kOverwrite, &writer));
+    for (size_t i = 0; i < data.size(); i += 700) {
+      ASSERT_OK(writer->Append(std::string_view(data).substr(i, 700)));
+    }
+    ASSERT_OK(writer->Close());
+    EXPECT_LE(gate->most(), parallelism);
+    EXPECT_LE(gate->threads().size(), static_cast<size_t>(parallelism));
+    if (parallelism == 1) {
+      EXPECT_EQ(gate->threads().count(std::this_thread::get_id()), 1u);
+    }
+    EXPECT_EQ(GetOrDie("k"), data);
+  }
+}
+
+// A part that arrives after the upload was aborted could stay in the bucket.
+TEST_F(S3StoreTest, UploadIsAbortedOnlyOnceNoPartIsUnderWay) {
+  Open();
+  fake_->SetFault([](const HttpRequest& r, int) {
+    if (r.url.find("partNumber=") != std::string::npos) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return HttpFault::kNone;
+  });
+  {
+    std::unique_ptr<ObjectWriter> writer;
+    ASSERT_OK(store_->NewWriter("k", WriteMode::kOverwrite, &writer));
+    ASSERT_OK(writer->Append(std::string(4 * kPart, 'x')));
+  }
+  EXPECT_EQ(fake_->OpenUploads(), 0u);
+  const std::vector<std::string> log = fake_->Log();
+  ASSERT_FALSE(log.empty());
+  EXPECT_EQ(log.back(), "AbortMultipartUpload k");
+}
+
+TEST_F(S3StoreTest, FailedPartCancelsTheRetriesOfTheOthers) {
+  options_.max_attempts = kMaxS3Attempts;
+  options_.upload_parallelism = 2;
+  hooks_.sleep = [](int) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  };
+  Open();
+  auto others = std::make_shared<std::atomic<int>>(0);
+  auto scripted = std::make_shared<ScriptedHttp>(fake_);
+  HttpResponse denied;
+  denied.status = 403;
+  denied.body = "<Error><Code>AccessDenied</Code></Error>";
+  scripted->Answer("partNumber=2&", denied);
+  options_.http = scripted;
+  Open();
+  // Part 1 is throttled for ever; part 2 is refused for good.
+  fake_->SetFault([others](const HttpRequest& r, int) {
+    if (r.url.find("partNumber=1&") != std::string::npos) {
+      others->fetch_add(1);
+      return HttpFault::kSlowDown;
+    }
+    return HttpFault::kNone;
+  });
+  const Status s = store_->Put("k", std::string(3 * kPart, 'x'));
+  EXPECT_IO_ERROR(s);
+  EXPECT_NE(s.message().find("AccessDenied"), std::string::npos)
+      << s.to_string();
+  EXPECT_LT(others->load(), kMaxS3Attempts);
+  EXPECT_EQ(fake_->OpenUploads(), 0u);
+}
+
+// ---------------------------------------------------------- DeleteObjects
+
+TEST_F(S3StoreTest, DeleteManyIsOneRequestPerBatch) {
+  hooks_.delete_batch_size = 3;
+  Open();
+  const auto keys = [&](int n) {
+    std::vector<std::string> result;
+    for (int i = 0; i < n; ++i) {
+      result.push_back("k" + std::to_string(i));
+      EXPECT_OK(store_->Put(result.back(), "v"));
+    }
+    fake_->ResetCounts();
+    return result;
+  };
+  std::vector<std::string> failed;
+  ASSERT_OK(store_->DeleteMany(keys(8), &failed));  // 3, 3 and 2
+  EXPECT_EQ(fake_->Count("DeleteObjects"), 3);
+  EXPECT_EQ(fake_->Count(), 3);
   EXPECT_TRUE(fake_->Objects(kBucket).empty());
+  ASSERT_OK(store_->DeleteMany(keys(7), &failed));  // 3, 3 and a DELETE
+  EXPECT_EQ(fake_->Count("DeleteObjects"), 2);
+  EXPECT_EQ(fake_->Count("DeleteObject"), 1);
+  ASSERT_OK(store_->DeleteMany(keys(3), &failed));
+  EXPECT_EQ(fake_->Count(), 1);
+  fake_->ResetCounts();
+  ASSERT_OK(store_->DeleteMany({}, &failed));
+  EXPECT_EQ(fake_->Count(), 0);
+  EXPECT_TRUE(failed.empty());
+
+  // S3 takes 1000 keys, which is the default.
+  hooks_.delete_batch_size = s3::StoreHooks().delete_batch_size;
+  Open();
+  ASSERT_OK(store_->DeleteMany(keys(1002), &failed));
+  EXPECT_EQ(fake_->Count("DeleteObjects"), 2);
+  EXPECT_TRUE(fake_->Objects(kBucket).empty());
+}
+
+TEST_F(S3StoreTest, DeleteManyTriesAgainOnlyWhatFailed) {
+  options_.max_attempts = 4;
+  Open();
+  const std::vector<std::string> keys = {"a", "b", "c", "d", "e"};
+  const auto put_all = [&] {
+    for (const std::string& key : keys) {
+      EXPECT_OK(store_->Put(key, "v"));
+    }
+    fake_->ResetCounts();
+  };
+  std::vector<std::string> failed;
+  put_all();
+  fake_->RefuseDeletion("b", "SlowDown", 2);
+  fake_->RefuseDeletion("c", "InternalError", 2);
+  fake_->RefuseDeletion("d", "NoSuchKey", 1);  // is deleted already
+  ASSERT_OK(store_->DeleteMany(keys, &failed));
+  EXPECT_TRUE(failed.empty());
+  EXPECT_EQ(fake_->Count("DeleteObjects"), 3);
+  EXPECT_EQ(Sleeps().size(), 2u);
+  EXPECT_EQ(fake_->Objects(kBucket).size(), 1u);  // d, by the fake's lie
+
+  // An error that S3 does not ask to retry fails its object only.
+  put_all();
+  fake_->RefuseDeletion("b", "AccessDenied", 100);
+  Status s = store_->DeleteMany(keys, &failed);
+  EXPECT_IO_ERROR(s);
+  EXPECT_NE(s.message().find("DELETE b: AccessDenied: injected"),
+            std::string::npos)
+      << s.to_string();
+  EXPECT_EQ(failed, std::vector<std::string>{"b"});
+  EXPECT_EQ(fake_->Count("DeleteObjects"), 1);
+  EXPECT_EQ(fake_->Objects(kBucket).size(), 1u);
+
+  // The attempts run out.
+  put_all();
+  fake_->RefuseDeletion("b", "SlowDown", 100);
+  fake_->RefuseDeletion("e", "SlowDown", 100);
+  EXPECT_IO_ERROR(store_->DeleteMany(keys, &failed));
+  EXPECT_EQ(failed, (std::vector<std::string>{"b", "e"}));
+  EXPECT_EQ(fake_->Count("DeleteObjects"), 4);
+  EXPECT_IO_ERROR(store_->DeleteMany(keys, nullptr));
+}
+
+TEST_F(S3StoreTest, DeleteManyWhoseRequestFails) {
+  options_.max_attempts = 3;
+  Open();
+  const std::vector<std::string> keys = {"a", "b"};
+  std::vector<std::string> failed;
+  ASSERT_OK(store_->Put("a", "v"));
+  ASSERT_OK(store_->Put("b", "v"));
+  // Each of these is tried again, a lost answer too.
+  for (const HttpFault fault :
+       {HttpFault::kRefuse, HttpFault::kServerError, HttpFault::kSlowDown,
+        HttpFault::kErrorIn200, HttpFault::kLoseAnswer}) {
+    FailRequests({0, 1}, fault);
+    ASSERT_OK(store_->DeleteMany(keys, &failed));
+    fake_->SetFault(nullptr);
+    EXPECT_TRUE(fake_->Objects(kBucket).empty());
+    ASSERT_OK(store_->Put("a", "v"));
+    ASSERT_OK(store_->Put("b", "v"));
+  }
+  FailRequests({0, 1, 2}, HttpFault::kRefuse);
+  EXPECT_IO_ERROR(store_->DeleteMany(keys, &failed));
+  EXPECT_EQ(failed, keys);
+  fake_->SetFault(nullptr);
+  EXPECT_EQ(fake_->Objects(kBucket).size(), 2u);
+}
+
+TEST_F(S3StoreTest, ServiceWithoutDeleteObjectsDeletesOneByOne) {
+  FakeS3::Options fake_options;
+  fake_options.has_delete_objects = false;
+  auto fake = std::make_shared<FakeS3>(fake_options);
+  fake->CreateBucket(kBucket);
+  auto scripted = std::make_shared<ScriptedHttp>(fake);
+  options_.http = scripted;
+  for (const bool answers_405 : {false, true}) {
+    if (answers_405) {
+      HttpResponse refusal;
+      refusal.status = 405;
+      scripted->Answer("?delete", refusal);
+    }
+    Open();  // a store that does not know yet
+    fake->ResetCounts();
+    for (int round = 0; round < 2; ++round) {
+      ASSERT_OK(store_->Put("a", "v"));
+      ASSERT_OK(store_->Put("b", "v"));
+      std::vector<std::string> failed;
+      ASSERT_OK(store_->DeleteMany({"a", "b"}, &failed));
+      EXPECT_TRUE(failed.empty());
+      EXPECT_TRUE(fake->Objects(kBucket).empty());
+    }
+    EXPECT_EQ(fake->Count("DeleteObject"), 4);
+    EXPECT_EQ(fake->Count("DeleteObjects"), answers_405 ? 0 : 1);
+  }
+}
+
+// -------------------------------------------------------- unsigned bodies
+
+TEST_F(S3StoreTest, BodiesAreSignedUnlessToldOtherwise) {
+  options_.endpoint = "https://s3.test";
+  for (const bool sign : {true, false}) {
+    options_.sign_payload = sign;
+    Open();
+    fake_->ResetCounts();
+    ASSERT_OK(store_->Put("small", "data"));
+    ASSERT_OK(store_->Put("empty", ""));  // its hash costs nothing
+    ASSERT_OK(store_->Put("large", std::string(kPart * 5 / 2, 'x')));
+    EXPECT_EQ(GetOrDie("small"), "data");
+    EXPECT_EQ(GetOrDie("large"), std::string(kPart * 5 / 2, 'x'));
+    ASSERT_OK(store_->DeleteMany({"small", "large", "empty"}, nullptr));
+    EXPECT_TRUE(fake_->Objects(kBucket).empty());
+    // small, three parts, the completion and the deletion.
+    EXPECT_EQ(fake_->SignedBodies(), sign ? 6 : 0);
+    EXPECT_EQ(fake_->UnsignedBodies(), sign ? 0 : 6);
+  }
+}
+
+// Changes the body of every PUT, as a fault on the way would.
+class DamagingHttp final : public HttpClient {
+ public:
+  explicit DamagingHttp(std::shared_ptr<HttpClient> next)
+      : next_(std::move(next)) {}
+  Status Send(const HttpRequest& request, HttpResponse* response) override {
+    HttpRequest changed = request;
+    std::string body(request.body);
+    if (request.method == "PUT" && !body.empty()) {
+      body[0] ^= 1;
+      changed.body = body;
+    }
+    return next_->Send(changed, response);
+  }
+
+ private:
+  const std::shared_ptr<HttpClient> next_;
+};
+
+TEST_F(S3StoreTest, OnlyASignedBodyIsCheckedByTheService) {
+  options_.endpoint = "https://s3.test";
+  options_.http = std::make_shared<DamagingHttp>(fake_);
+  Open();
+  const Status s = store_->Put("k", "data");
+  EXPECT_IO_ERROR(s);
+  EXPECT_NE(s.message().find("XAmzContentSHA256Mismatch"), std::string::npos)
+      << s.to_string();
+  options_.sign_payload = false;
+  Open();
+  ASSERT_OK(store_->Put("k", "data"));
+  EXPECT_EQ(GetOrDie("k"), "eata");
 }
 
 TEST_F(S3StoreTest, CompleteWithAnErrorIn200IsRetried) {
@@ -545,7 +908,9 @@ TEST_F(S3StoreTest, AnObjectOfMoreThan10000PartsIsRefused) {
   EXPECT_IO_ERROR(s);
   EXPECT_NE(s.message().find("more than 10000 parts"), std::string::npos)
       << s.to_string();
-  EXPECT_EQ(fake_->Count("UploadPart"), 10000);
+  // Those that were queued when the writer gave up are not uploaded.
+  EXPECT_LE(fake_->Count("UploadPart"), 10000);
+  EXPECT_GE(fake_->Count("UploadPart"), 10000 - options_.upload_parallelism);
   EXPECT_EQ(fake_->OpenUploads(), 0u);
   EXPECT_TRUE(fake_->Objects(kBucket).empty());
 }
@@ -647,6 +1012,22 @@ TEST_F(S3StoreTest, AnswersItCannotTrustAreIOErrors) {
       "partNumber", 200, "", {},
       [&] { return store_->Put("big", std::string(2 * kPart, 'b')); },
       "no ETag");
+  std::vector<std::string> failed;
+  for (const auto& [body, what] :
+       std::vector<std::pair<std::string, const char*>>{
+           {"", "XML"},
+           {"<Nothing/>", "<Nothing>"},
+           {"<DeleteResult><Error><Key>x</Key></Error></DeleteResult>",
+            "not asked for"}}) {
+    failed.clear();
+    expect(
+        "?delete", 200, body, {},
+        [&] {
+          return store_->DeleteMany({"k", "l"}, &failed);
+        },
+        what);
+    EXPECT_EQ(failed, (std::vector<std::string>{"k", "l"}));
+  }
   EXPECT_TRUE(list.empty());
   EXPECT_EQ(size, 0u);
   EXPECT_EQ(data, "");
@@ -785,8 +1166,11 @@ TEST_F(CurlS3Test, EveryCallOverHttp) {
   ASSERT_OK(store_->Delete("dir/big"));
   ASSERT_OK(store_->Delete("dir/big"));
   EXPECT_NOT_FOUND(store_->Get("dir/big", &data));
-  // Connections are kept alive.
-  EXPECT_LE(server_.connections(), 2);
+  ASSERT_OK(store_->DeleteMany({"dir/a b+c", "dir/.."}, nullptr));
+  EXPECT_EQ(fake_->Count("DeleteObjects"), 1);
+  EXPECT_TRUE(fake_->Objects(kBucket).empty());
+  // Connections are kept alive: one for each part that was under way.
+  EXPECT_LE(server_.connections(), 4);
 }
 
 TEST_F(CurlS3Test, BrokenConnectionsAreRetried) {

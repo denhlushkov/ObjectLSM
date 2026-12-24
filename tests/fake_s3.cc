@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 #include "fake_s3.h"
 
 #include <chrono>
@@ -7,6 +10,7 @@
 #include "objstore/s3_signer.h"
 #include "objstore/s3_xml.h"
 #include "util/crc32.h"
+#include "util/md5.h"
 #include "util/sha256.h"
 
 namespace lsm::test {
@@ -15,6 +19,7 @@ namespace {
 
 constexpr int64_t kMaxSkewSeconds = 15 * 60;
 constexpr int kMaxParts = 10000;
+constexpr size_t kMaxDeletedKeys = 1000;
 
 std::string Lower(std::string_view text) {
   std::string out(text);
@@ -205,6 +210,24 @@ void FakeS3::ResetCounts() {
   std::lock_guard<std::mutex> l(mu_);
   counts_.clear();
   log_.clear();
+  unsigned_bodies_ = 0;
+  signed_bodies_ = 0;
+}
+
+int FakeS3::UnsignedBodies() const {
+  std::lock_guard<std::mutex> l(mu_);
+  return unsigned_bodies_;
+}
+
+int FakeS3::SignedBodies() const {
+  std::lock_guard<std::mutex> l(mu_);
+  return signed_bodies_;
+}
+
+void FakeS3::RefuseDeletion(const std::string& key, const std::string& code,
+                            int times) {
+  std::lock_guard<std::mutex> l(mu_);
+  refused_deletions_[key] = {code, times};
 }
 
 size_t FakeS3::OpenUploads() const {
@@ -276,7 +299,13 @@ HttpResponse FakeS3::HandleLocked(const HttpRequest& request, std::string* op,
     return response;
   }
   const std::string* payload_hash = FindHeader(request, "x-amz-content-sha256");
-  if (payload_hash == nullptr || *payload_hash != Sha256Hex(request.body)) {
+  const bool unsigned_body =
+      payload_hash != nullptr && *payload_hash == "UNSIGNED-PAYLOAD";
+  if (unsigned_body && url.scheme != "https") {
+    return ErrorResponse(403, "AccessDenied", "an unsigned body over http");
+  }
+  if (payload_hash == nullptr ||
+      (!unsigned_body && *payload_hash != Sha256Hex(request.body))) {
     return ErrorResponse(400, "XAmzContentSHA256Mismatch",
                          "the body does not have the hash it names");
   }
@@ -296,6 +325,22 @@ HttpResponse FakeS3::HandleLocked(const HttpRequest& request, std::string* op,
                     canonical) != auth.signature) {
     return ErrorResponse(403, "SignatureDoesNotMatch",
                          "the signature does not match");
+  }
+
+  if (unsigned_body) {
+    ++unsigned_bodies_;
+  } else if (!request.body.empty()) {
+    ++signed_bodies_;
+  }
+  const std::string* content_md5 = FindHeader(request, "content-md5");
+  if (content_md5 != nullptr) {
+    const Md5Digest md5 = Md5Of(request.body);
+    if (*content_md5 !=
+        s3::Base64Encode(
+            {reinterpret_cast<const char*>(md5.data()), md5.size()})) {
+      return ErrorResponse(400, "BadDigest",
+                           "the body does not have the MD5 it names");
+    }
   }
 
   // ---- the bucket, the key and the query
@@ -347,6 +392,63 @@ HttpResponse FakeS3::HandleLocked(const HttpRequest& request, std::string* op,
     return ErrorResponse(404, "NoSuchBucket", "no such bucket", key);
   }
   auto& objects = bucket_it->second.objects;
+
+  // ---- DeleteObjects
+  if (key.empty() && method == "POST" && query.count("delete")) {
+    *op = "DeleteObjects";
+    if (!options_.has_delete_objects) {
+      return ErrorResponse(501, "NotImplemented", "no DeleteObjects here");
+    }
+    if (content_md5 == nullptr) {
+      return ErrorResponse(400, "InvalidRequest",
+                           "Missing required header for this request: "
+                           "Content-MD5");
+    }
+    s3::XmlElement root;
+    if (!s3::ParseXml(request.body, &root).ok() || root.name != "Delete") {
+      return ErrorResponse(400, "MalformedXML", "not a list of keys");
+    }
+    std::vector<std::string> keys;
+    bool quiet = false;
+    for (const s3::XmlElement& child : root.children) {
+      if (child.name == "Quiet") {
+        quiet = child.text == "true";
+        continue;
+      }
+      const s3::XmlElement* child_key = child.Child("Key");
+      if (child.name != "Object" || child_key == nullptr ||
+          child_key->text.empty()) {
+        return ErrorResponse(400, "MalformedXML", "a malformed key");
+      }
+      keys.push_back(child_key->text);
+    }
+    if (keys.empty() || keys.size() > kMaxDeletedKeys) {
+      return ErrorResponse(400, "MalformedXML", "no keys, or too many");
+    }
+    std::string results;
+    for (const std::string& k : keys) {
+      const auto refused = refused_deletions_.find(k);
+      if (refused != refused_deletions_.end() && refused->second.second > 0) {
+        --refused->second.second;
+        results += "<Error><Key>" + s3::XmlEscape(k) + "</Key><Code>" +
+                   refused->second.first +
+                   "</Code><Message>injected</Message></Error>";
+        continue;
+      }
+      objects.erase(k);
+      if (!quiet) {
+        results += "<Deleted><Key>" + s3::XmlEscape(k) + "</Key></Deleted>";
+      }
+    }
+    HttpResponse response;
+    response.status = 200;
+    response.headers.push_back({"Content-Type", "application/xml"});
+    response.body =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<DeleteResult "
+        "xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">" +
+        results + "</DeleteResult>";
+    return response;
+  }
 
   // ---- ListObjectsV2
   if (key.empty()) {

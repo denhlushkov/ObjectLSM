@@ -1,5 +1,8 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // What tests change in the S3 store: the clock, the waits between attempts,
-// the size of a listing page and the smallest part.
+// the size of a listing page and of a deletion, and the smallest part.
 #pragma once
 
 #include <cstddef>
@@ -20,6 +23,8 @@ struct StoreHooks {
   uint64_t seed = 0;
   // Keys asked for per page of a listing. [1, 1000]
   int list_page_size = 1000;
+  // Keys sent per DeleteObjects request. [1, 1000]
+  int delete_batch_size = 1000;
   // The smallest part_size accepted.
   size_t min_part_size = kMinS3PartSize;
 };

@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Names of the files inside a database directory.
 //   <dbname>/000007.log        WAL file #7 (one per MemTable)
 //   <dbname>/000012.sst        SSTable #12

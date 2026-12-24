@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // What a WAL file holds, worked out from the format (design doc 4.1 and 9.2,
 // src/wal/log_format.h) without any code of src/wal or src/util: the
 // reference of the fuzz targets wal_reader and recovery. It has the whole file

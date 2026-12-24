@@ -1,4 +1,7 @@
-cmake_minimum_required(VERSION 3.20)
+# Copyright 2026 Denys Hlushkov
+# SPDX-License-Identifier: Apache-2.0
+
+cmake_minimum_required(VERSION 3.21)
 
 project(objectlsm
   VERSION 0.2.0
@@ -8,19 +11,28 @@ project(objectlsm
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
-  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+# In a project that takes the library in (FetchContent, add_subdirectory) the
+# build type is that project's choice, and it gets the library only: no tests,
+# no tools, no install rules, unless it asks for them.
+if(PROJECT_IS_TOP_LEVEL)
+  set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+  if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+  endif()
 endif()
 
-option(LSM_BUILD_TESTS "Build the test suite" ON)
+option(LSM_BUILD_TESTS "Build the test suite" ${PROJECT_IS_TOP_LEVEL})
 option(LSM_WITH_RAPIDCHECK "Build property-based tests (RapidCheck)" ON)
 option(LSM_WITH_ROCKSDB "Compare scans with RocksDB (D-02; needs librocksdb-dev)" OFF)
-option(LSM_BUILD_FUZZERS "Build the fuzz targets with their standalone driver" ON)
+option(LSM_BUILD_FUZZERS "Build the fuzz targets with their standalone driver"
+  ${PROJECT_IS_TOP_LEVEL})
 option(LSM_LIBFUZZER "Also build libFuzzer binaries of the fuzz targets (clang)" OFF)
-option(LSM_BUILD_BENCHMARKS "Build the benchmark program (B-01..B-03)" ON)
-option(LSM_BUILD_TOOLS "Build lsm_cli, lsm_crashtest and lsm_soak" ON)
+option(LSM_BUILD_BENCHMARKS "Build the benchmark program (B-01..B-04)"
+  ${PROJECT_IS_TOP_LEVEL})
+option(LSM_BUILD_TOOLS "Build lsm_cli, lsm_crashtest and lsm_soak"
+  ${PROJECT_IS_TOP_LEVEL})
+option(LSM_INSTALL "Install the library and its CMake package"
+  ${PROJECT_IS_TOP_LEVEL})
 option(LSM_COVERAGE "Instrument for coverage (llvm-cov with clang, gcov with gcc)" OFF)
 option(LSM_MULL "Mutation testing of the core library with Mull (clang)" OFF)
 set(LSM_MULL_PLUGIN "" CACHE FILEPATH
@@ -29,6 +41,12 @@ option(LSM_WERROR "Treat compiler warnings as errors" OFF)
 set(LSM_WITH_CURL "AUTO" CACHE STRING
   "HTTP client of the S3 store on libcurl: AUTO (if found), ON or OFF")
 set_property(CACHE LSM_WITH_CURL PROPERTY STRINGS AUTO ON OFF)
+set(LSM_WITH_LZ4 "AUTO" CACHE STRING
+  "LZ4 compression of table blocks: AUTO (if found), ON or OFF")
+set_property(CACHE LSM_WITH_LZ4 PROPERTY STRINGS AUTO ON OFF)
+set(LSM_WITH_ZSTD "AUTO" CACHE STRING
+  "zstd compression of table blocks: AUTO (if found), ON or OFF")
+set_property(CACHE LSM_WITH_ZSTD PROPERTY STRINGS AUTO ON OFF)
 set(LSM_SANITIZE "" CACHE STRING
   "Comma separated list of sanitizers (e.g. address,undefined or thread)")
 
@@ -76,6 +94,7 @@ if(MINGW)
   add_link_options(-static)
 endif()
 
+include(GNUInstallDirs)
 find_package(Threads REQUIRED)
 
 # ---------------------------------------------------------------------------
@@ -87,6 +106,7 @@ add_library(lsm STATIC
   src/util/comparator.cc
   src/util/crc32.cc
   src/util/hash.cc
+  src/util/md5.cc
   src/util/iterator.cc
   src/util/status.cc
   src/util/sha256.cc
@@ -126,19 +146,25 @@ add_library(lsm STATIC
   src/filter/bloom_filter.cc
   src/cache/lru_cache.cc
   src/cache/file_cache.cc
+  src/sstable/compression.cc
   src/sstable/format.cc
   src/sstable/block_builder.cc
   src/sstable/block.cc
   src/sstable/table_builder.cc
   src/sstable/table.cc
   src/sstable/buffered_file.cc
+  src/sstable/prefetching_file.cc
 )
+# The name to link with, the same in a build tree and after find_package.
+add_library(objectlsm::lsm ALIAS lsm)
+target_compile_features(lsm PUBLIC cxx_std_20)
 target_include_directories(lsm
-  PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  PUBLIC  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+          $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(lsm
   PUBLIC  Threads::Threads
-  PRIVATE lsm_compile_options)
+  PRIVATE $<BUILD_INTERFACE:lsm_compile_options>)
 
 # The libcurl client of the S3 store (lsm/http.h). Without it the S3 store
 # still builds, and takes an HttpClient of the application.
@@ -160,6 +186,28 @@ if(NOT LSM_WITH_CURL STREQUAL "OFF")
   endif()
 endif()
 
+# The codecs of table blocks (lsm/compression.h). Without one the library
+# still builds; Open refuses to write with it, and to read its blocks.
+list(PREPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
+foreach(codec Lz4 Zstd)
+  string(TOUPPER ${codec} CODEC)
+  set(LSM_HAVE_${CODEC} OFF)
+  if(NOT LSM_WITH_${CODEC} STREQUAL "OFF")
+    if(LSM_WITH_${CODEC} STREQUAL "ON")
+      find_package(ObjectLSM${codec} REQUIRED)
+    else()
+      find_package(ObjectLSM${codec} QUIET)
+    endif()
+    if(ObjectLSM${codec}_FOUND)
+      target_link_libraries(lsm PRIVATE ObjectLSM::${codec})
+      target_compile_definitions(lsm PRIVATE LSM_WITH_${CODEC})
+      set(LSM_HAVE_${CODEC} ON)
+    endif()
+  endif()
+  message(STATUS "ObjectLSM: ${codec} compression: ${LSM_HAVE_${CODEC}}")
+endforeach()
+list(POP_FRONT CMAKE_MODULE_PATH)
+
 if(LSM_MULL)
   # Mutants are taken from the core sources only (mull.yml excludes tests,
   # fuzz targets, benchmarks and tools). Inline functions and templates of
@@ -178,6 +226,40 @@ endif()
 add_library(lsm_internal INTERFACE)
 target_include_directories(lsm_internal INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(lsm_internal INTERFACE lsm)
+
+# ---------------------------------------------------------------------------
+# Installation: find_package(objectlsm) gives the target objectlsm::lsm
+# ---------------------------------------------------------------------------
+if(LSM_INSTALL)
+  include(CMakePackageConfigHelpers)
+  # A component of its own: "cmake --install" without one also installs what
+  # the projects fetched for the tests install (RapidCheck does).
+  set(LSM_PACKAGE_DIR ${CMAKE_INSTALL_LIBDIR}/cmake/objectlsm)
+
+  install(TARGETS lsm EXPORT objectlsmTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT objectlsm)
+  install(DIRECTORY include/lsm DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    COMPONENT objectlsm)
+  install(FILES LICENSE NOTICE
+    DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/objectlsm COMPONENT objectlsm)
+
+  install(EXPORT objectlsmTargets NAMESPACE objectlsm::
+    DESTINATION ${LSM_PACKAGE_DIR} COMPONENT objectlsm)
+  configure_package_config_file(cmake/objectlsmConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/objectlsmConfig.cmake
+    INSTALL_DESTINATION ${LSM_PACKAGE_DIR}
+    NO_SET_AND_CHECK_MACRO)
+  # Before 1.0 a minor version may change the API.
+  write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/objectlsmConfigVersion.cmake
+    COMPATIBILITY SameMinorVersion)
+  install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/objectlsmConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/objectlsmConfigVersion.cmake
+    cmake/FindObjectLSMLz4.cmake
+    cmake/FindObjectLSMZstd.cmake
+    DESTINATION ${LSM_PACKAGE_DIR} COMPONENT objectlsm)
+endif()
 
 # ---------------------------------------------------------------------------
 # Tests, fuzz targets and benchmarks

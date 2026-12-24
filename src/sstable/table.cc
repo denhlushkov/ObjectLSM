@@ -1,5 +1,9 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 #include "sstable/table.h"
 
+#include <algorithm>
 #include <cassert>
 
 #include "filter/bloom_filter.h"
@@ -7,6 +11,7 @@
 #include "sstable/block.h"
 #include "sstable/buffered_file.h"
 #include "sstable/format.h"
+#include "sstable/prefetching_file.h"
 #include "util/coding.h"
 
 namespace lsm {
@@ -18,16 +23,33 @@ void TableBlockCache::MakeKey(uint64_t block_offset, char* key) const {
 
 Status Table::Open(const TableOptions& options,
                    std::unique_ptr<RandomAccessFile> file, uint64_t file_size,
-                   LRUCache* block_cache, std::shared_ptr<Table>* table) {
+                   LRUCache* block_cache, std::shared_ptr<Table>* table,
+                   size_t tail_read) {
   table->reset();
   if (file_size < Footer::kEncodedLength) {
     return Status::Corruption("file is too short to be an sstable");
   }
 
+  BufferedFile meta(file.get(), /*max_readahead=*/0);
+  Status s;
+  if (tail_read > 0) {
+    const uint64_t tail =
+        std::clamp<uint64_t>(tail_read, Footer::kEncodedLength, file_size);
+    s = meta.Prefetch(file_size - tail, static_cast<size_t>(tail) + 1);
+    if (!s.ok()) {
+      return s;
+    }
+    if (meta.buffer_end() != file_size) {
+      return Status::Corruption(
+          (meta.buffer_end() > file_size ? "is longer than "
+                                         : "is shorter than ") +
+          std::to_string(file_size) + " bytes, its size in the manifest");
+    }
+  }
   char footer_space[Footer::kEncodedLength];
   std::string_view footer_input;
-  Status s = file->Read(file_size - Footer::kEncodedLength,
-                        Footer::kEncodedLength, &footer_input, footer_space);
+  s = meta.Read(file_size - Footer::kEncodedLength, Footer::kEncodedLength,
+                &footer_input, footer_space);
   if (!s.ok()) {
     return s;
   }
@@ -49,8 +71,20 @@ Status Table::Open(const TableOptions& options,
         "sstable was written with another filter mode");
   }
 
+  for (const auto& [flag, codec] :
+       {std::pair(Footer::kFlagLz4Blocks, Compression::kLz4),
+        std::pair(Footer::kFlagZstdBlocks, Compression::kZstd)}) {
+    if ((footer.flags() & flag) != 0 && !CompressionSupported(codec)) {
+      return Status::NotSupported(
+          std::string("sstable has blocks compressed with ") +
+          CompressionName(codec) + ", which is not in this build");
+    }
+  }
+
   // Meta blocks are always verified: they are read once per table.
   const uint64_t data_limit = file_size - Footer::kEncodedLength;
+  const uint32_t version = footer.format_version();
+  const size_t trailer_size = BlockTrailerSize(version);
   // A filter hashes the bytes of a key, so it says nothing about a key that
   // the comparator calls equal and that is spelled differently.
   const BlockHandle& filter_handle = footer.filter_handle();
@@ -59,55 +93,71 @@ Status Table::Open(const TableOptions& options,
       filter_handle.size() > 0 && options.comparator->EqualKeysHaveEqualBytes();
   // TableBuilder writes the filter block right before the index block: one
   // read gets both.
-  BufferedFile meta(file.get(), /*max_readahead=*/0);
-  if (read_filter && BlockInRange(filter_handle, data_limit) &&
-      BlockInRange(index_handle, data_limit) &&
-      filter_handle.offset() + filter_handle.size() + kBlockTrailerSize ==
-          index_handle.offset()) {
+  const bool adjacent =
+      read_filter && BlockInRange(version, filter_handle, data_limit) &&
+      BlockInRange(version, index_handle, data_limit) &&
+      filter_handle.offset() + filter_handle.size() + trailer_size ==
+          index_handle.offset();
+  if (tail_read > 0) {
+    if (BlockInRange(version, index_handle, data_limit)) {
+      s = meta.ExtendBack(adjacent ? filter_handle.offset()
+                                   : index_handle.offset());
+    }
+  } else if (adjacent) {
     s = meta.Prefetch(
         filter_handle.offset(),
         static_cast<size_t>(index_handle.offset() + index_handle.size() +
-                            kBlockTrailerSize - filter_handle.offset()));
-    if (!s.ok()) {
-      return s;
-    }
+                            trailer_size - filter_handle.offset()));
+  }
+  if (!s.ok()) {
+    return s;
   }
   std::string index_contents;
-  s = ReadBlock(&meta, data_limit, index_handle,
+  s = ReadBlock(&meta, version, data_limit, index_handle,
                 /*verify_checksum=*/true, &index_contents);
   if (!s.ok()) {
     return s;
   }
-  std::shared_ptr<const Block> index_block;
-  s = Block::Create(std::move(index_contents), &index_block);
+  TableIndex index;
+  index.format_version = version;
+  s = Block::Create(std::move(index_contents), &index.index_block);
   if (!s.ok()) {
     return Status::Corruption("malformed index block: " + s.message());
   }
 
   std::string filter;
   if (read_filter) {
-    s = ReadBlock(&meta, data_limit, filter_handle,
+    s = ReadBlock(&meta, version, data_limit, filter_handle,
                   /*verify_checksum=*/true, &filter);
     if (!s.ok()) {
       return s;
     }
   }
 
-  table->reset(new Table(options, std::move(file), file_size, block_cache,
-                         std::move(index_block), std::move(filter)));
+  index.filter = std::make_shared<const std::string>(std::move(filter));
+
+  *table = FromIndex(options, std::move(file), file_size, block_cache,
+                     std::move(index));
   return Status::OK();
+}
+
+std::shared_ptr<Table> Table::FromIndex(const TableOptions& options,
+                                        std::unique_ptr<RandomAccessFile> file,
+                                        uint64_t file_size,
+                                        LRUCache* block_cache,
+                                        TableIndex index) {
+  return std::shared_ptr<Table>(new Table(options, std::move(file), file_size,
+                                          block_cache, std::move(index)));
 }
 
 Table::Table(const TableOptions& options,
              std::unique_ptr<RandomAccessFile> file, uint64_t file_size,
-             LRUCache* cache, std::shared_ptr<const Block> index_block,
-             std::string filter)
+             LRUCache* cache, TableIndex index)
     : options_(options),
       file_(std::move(file)),
       file_size_(file_size),
       cache_(cache),
-      index_block_(std::move(index_block)),
-      filter_(std::move(filter)) {}
+      index_(std::move(index)) {}
 
 Table::~Table() = default;
 
@@ -116,10 +166,10 @@ std::string_view Table::FilterKey(std::string_view key) const {
 }
 
 bool Table::KeyMayMatch(std::string_view key) const {
-  if (filter_.empty()) {
+  if (index_.filter->empty()) {
     return true;
   }
-  return BloomFilterPolicy::KeyMayMatch(FilterKey(key), filter_);
+  return BloomFilterPolicy::KeyMayMatch(FilterKey(key), *index_.filter);
 }
 
 Status Table::ReadDataBlock(const RandomAccessFile* file,
@@ -135,7 +185,8 @@ Status Table::ReadDataBlock(const RandomAccessFile* file,
   if (auto cached = cache_.Lookup(handle.offset())) {
     if (options_.paranoid_cache_checks) {
       std::string fresh;
-      s = ReadBlock(file, data_limit, handle, /*verify_checksum=*/true, &fresh);
+      s = ReadBlock(file, index_.format_version, data_limit, handle,
+                    /*verify_checksum=*/true, &fresh);
       if (!s.ok()) {
         return s;
       }
@@ -149,7 +200,12 @@ Status Table::ReadDataBlock(const RandomAccessFile* file,
   }
 
   std::string contents;
-  s = ReadBlock(file, data_limit, handle, options_.verify_checksums, &contents);
+  s = ReadBlock(file, index_.format_version, data_limit, handle,
+                options_.verify_checksums, &contents);
+  if (s.is_not_supported()) {
+    // Open has checked the codecs that the footer names.
+    return Status::Corruption("a block has a codec that the footer lacks");
+  }
   if (!s.ok()) {
     return s;
   }
@@ -182,7 +238,7 @@ Status Table::InternalGet(
     filter_negatives_.fetch_add(1, std::memory_order_relaxed);
     return Status::OK();
   }
-  auto index_iter = NewBlockIterator(index_block_, options_.comparator);
+  auto index_iter = NewBlockIterator(index_.index_block, options_.comparator);
   index_iter->Seek(key);
   if (!index_iter->Valid()) {
     return index_iter->status();  // key is past the last block
@@ -219,10 +275,10 @@ TableReadStats Table::GetStats() const {
 // sticky, see lsm/iterator.h).
 class TableIterator final : public Iterator {
  public:
-  explicit TableIterator(std::shared_ptr<const Table> table)
+  TableIterator(std::shared_ptr<const Table> table, size_t prefetch_window)
       : table_(std::move(table)),
-        file_(table_->file_.get(), table_->options_.readahead_size),
-        index_iter_(NewBlockIterator(table_->index_block_,
+        file_(OpenFile(*table_, prefetch_window)),
+        index_iter_(NewBlockIterator(table_->index_.index_block,
                                      table_->options_.comparator)) {}
 
   bool Valid() const override {
@@ -270,6 +326,16 @@ class TableIterator final : public Iterator {
   Status status() const override { return status_; }
 
  private:
+  static std::unique_ptr<const RandomAccessFile> OpenFile(
+      const Table& table, size_t prefetch_window) {
+    if (prefetch_window > 0) {
+      return std::make_unique<PrefetchingFile>(
+          table.file_.get(), table.file_size_, prefetch_window);
+    }
+    return std::make_unique<BufferedFile>(table.file_.get(),
+                                          table.options_.readahead_size);
+  }
+
   void Fail(const Status& s) {
     status_ = s;
     data_iter_.reset();
@@ -284,7 +350,7 @@ class TableIterator final : public Iterator {
     if (data_iter_ && handle == data_block_handle_) {
       return;  // already positioned in this block
     }
-    data_iter_ = table_->NewDataBlockIterator(&file_, handle);
+    data_iter_ = table_->NewDataBlockIterator(file_.get(), handle);
     data_block_handle_.assign(handle.data(), handle.size());
   }
 
@@ -310,15 +376,16 @@ class TableIterator final : public Iterator {
   }
 
   std::shared_ptr<const Table> table_;
-  BufferedFile file_;  // reads the data blocks, with readahead
+  // Reads the data blocks, with readahead.
+  const std::unique_ptr<const RandomAccessFile> file_;
   std::unique_ptr<Iterator> index_iter_;
   std::unique_ptr<Iterator> data_iter_;
   std::string data_block_handle_;
   Status status_;
 };
 
-std::unique_ptr<Iterator> Table::NewIterator() const {
-  return std::make_unique<TableIterator>(shared_from_this());
+std::unique_ptr<Iterator> Table::NewIterator(size_t prefetch_window) const {
+  return std::make_unique<TableIterator>(shared_from_this(), prefetch_window);
 }
 
 }  // namespace lsm

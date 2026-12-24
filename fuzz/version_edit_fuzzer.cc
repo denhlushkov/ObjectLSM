@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The manifest record decoder on arbitrary bytes.
 //
 // Oracle: DecodeFrom returns OK or Corruption; a decoded edit holds only

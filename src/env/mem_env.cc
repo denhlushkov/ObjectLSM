@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // In-memory Env. File handles share ownership of the file contents, so (as on
 // POSIX) a removed file stays readable through handles that are still open.
 // Error codes follow the contract in lsm/env.h; data is never lost (Sync is a

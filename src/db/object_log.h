@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The logs of a database that lives in an object store, with no directory
 // (a diskless database; docs/OBJECT_STORE.md 6): its manifests and its WAL.
 //

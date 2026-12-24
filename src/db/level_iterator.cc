@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 #include "db/level_iterator.h"
 
 #include <algorithm>
@@ -10,8 +13,10 @@ namespace {
 class LevelIterator final : public Iterator {
  public:
   LevelIterator(const std::vector<std::shared_ptr<TableFile>>* files,
-                const Comparator* comparator)
-      : files_(*files), comparator_(comparator) {}
+                const Comparator* comparator, size_t prefetch_window)
+      : files_(*files),
+        comparator_(comparator),
+        prefetch_window_(prefetch_window) {}
 
   bool Valid() const override {
     return table_iter_ != nullptr && table_iter_->Valid();
@@ -62,7 +67,7 @@ class LevelIterator final : public Iterator {
     index_ = i;
     table_iter_.reset();
     if (status_.ok() && i < files_.size()) {
-      table_iter_ = files_[i]->table().NewIterator();
+      table_iter_ = files_[i]->table().NewIterator(prefetch_window_);
     }
   }
 
@@ -79,6 +84,7 @@ class LevelIterator final : public Iterator {
 
   const std::vector<std::shared_ptr<TableFile>>& files_;
   const Comparator* const comparator_;
+  const size_t prefetch_window_;
   size_t index_ = 0;  // of the table that table_iter_ reads
   std::unique_ptr<Iterator> table_iter_;
   Status status_;
@@ -88,8 +94,8 @@ class LevelIterator final : public Iterator {
 
 std::unique_ptr<Iterator> NewLevelIterator(
     const std::vector<std::shared_ptr<TableFile>>* files,
-    const Comparator* comparator) {
-  return std::make_unique<LevelIterator>(files, comparator);
+    const Comparator* comparator, size_t prefetch_window) {
+  return std::make_unique<LevelIterator>(files, comparator, prefetch_window);
 }
 
 }  // namespace lsm

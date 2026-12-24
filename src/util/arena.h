@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Bump-pointer allocator owning the memory of a MemTable. Memory is freed all
 // at once when the arena is destroyed; BytesUsed() drives the flush policy.
 #pragma once

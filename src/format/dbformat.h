@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Internal key format shared by the MemTable and SSTables.
 //
 //   internal_key := user_key | tag

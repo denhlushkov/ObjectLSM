@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Tests for SSTable building and reading (design doc: 4.3, 9.2, U-04, F-01).
 #include "sstable/table.h"
 
@@ -97,8 +100,8 @@ TEST_F(TableTest, FooterFieldsKnownAnswer) {
   const uint64_t filter_size = DecodeFixed64(f + 8);
   const uint64_t index_offset = DecodeFixed64(f + 16);
   const uint64_t index_size = DecodeFixed64(f + 24);
-  EXPECT_EQ(filter_offset + filter_size + kBlockTrailerSize, index_offset);
-  EXPECT_EQ(index_offset + index_size + kBlockTrailerSize + 56, size);
+  EXPECT_EQ(filter_offset + filter_size + BlockTrailerSize(2), index_offset);
+  EXPECT_EQ(index_offset + index_size + BlockTrailerSize(2) + 56, size);
 }
 
 TEST_F(TableTest, FilterOverUserKeysSetsFlag) {
@@ -622,7 +625,7 @@ TEST_F(TableTest, FooterCrcMismatchIsCorruption) {
 // An older version is as unknown as a newer one.
 TEST_F(TableTest, OtherFormatVersionIsNotSupported) {
   Build(test::NumberedData(50));
-  for (const uint32_t version : {0, 1, 3}) {
+  for (const uint32_t version : {0, 1, 4}) {
     SCOPED_TRACE(version);
     std::string bad = Contents();
     EncodeFixed32(FooterField(&bad, Footer::kVersionOffset), version);
@@ -636,11 +639,17 @@ TEST_F(TableTest, OtherFormatVersionIsNotSupported) {
 TEST_F(TableTest, UnknownFlagIsNotSupported) {
   Build(test::NumberedData(50));
   std::string bad = Contents();
-  EncodeFixed32(FooterField(&bad, Footer::kFlagsOffset), 1u << 7);
-  FixFooterCrc(&bad);
-  Overwrite(bad);
-  std::shared_ptr<Table> table;
-  EXPECT_NOT_SUPPORTED(Open(&table));
+  // The flags of version 3 are unknown in version 2.
+  for (const auto& [version, flags] :
+       {std::pair(2u, 1u << 7), std::pair(2u, 1u << 1), std::pair(2u, 1u << 2),
+        std::pair(3u, 1u << 3)}) {
+    EncodeFixed32(FooterField(&bad, Footer::kVersionOffset), version);
+    EncodeFixed32(FooterField(&bad, Footer::kFlagsOffset), flags);
+    FixFooterCrc(&bad);
+    Overwrite(bad);
+    std::shared_ptr<Table> table;
+    EXPECT_NOT_SUPPORTED(Open(&table)) << version << " " << flags;
+  }
 }
 
 TEST_F(TableTest, OtherFilterModeIsInvalidArgument) {
@@ -761,6 +770,116 @@ TEST_F(TableTest, FilterIsIgnoredWhenEqualKeysDifferInBytes) {
   }
 }
 
+// ---------------------------------------- opening with one read of the end
+
+class TableTailTest : public TableTest {
+ protected:
+  // Opens the file as a table of file_size bytes, first reading tail bytes.
+  Status OpenTail(size_t tail, uint64_t file_size,
+                  std::shared_ptr<Table>* table) {
+    std::unique_ptr<RandomAccessFile> file;
+    Status s = env_.NewRandomAccessFile(kFile, &file);
+    if (!s.ok()) {
+      return s;
+    }
+    env_.ResetCounters();
+    return Table::Open(test::PlainTableOptions(), std::move(file), file_size,
+                       nullptr, table, tail);
+  }
+};
+
+TEST_F(TableTailTest, EveryTailOpensTheSameTable) {
+  const KVMap data = test::NumberedData(300, 20);
+  const uint64_t size = Build(data);
+  const Footer footer = test::ReadFooter(Contents());
+  const uint64_t needed = size - footer.filter_handle().offset();
+  ASSERT_LT(needed, size);
+  for (const uint64_t tail :
+       {uint64_t{1}, uint64_t{Footer::kEncodedLength}, needed - 1, needed,
+        needed + 1, size - 1, size, size + 1, size * 10}) {
+    std::shared_ptr<Table> table;
+    ASSERT_OK(OpenTail(tail, size, &table)) << tail;
+    EXPECT_EQ(env_.random_reads(), tail < needed ? 2u : 1u) << tail;
+    EXPECT_TRUE(table->has_filter());
+    Status s;
+    EXPECT_EQ(test::ScanTable(*table, &s), data);
+    EXPECT_OK(s);
+  }
+}
+
+TEST_F(TableTailTest, OpensATableWithoutAFilter) {
+  TableOptions options = test::PlainTableOptions();
+  options.bloom_bits_per_key = 0;
+  const KVMap data = test::NumberedData(300, 20);
+  const uint64_t size = Build(data, options);
+  for (const size_t tail : {size_t{1}, static_cast<size_t>(size)}) {
+    std::shared_ptr<Table> table;
+    ASSERT_OK(OpenTail(tail, size, &table));
+    EXPECT_EQ(env_.random_reads(), tail == 1 ? 2u : 1u);
+    EXPECT_FALSE(table->has_filter());
+    Status s;
+    EXPECT_EQ(test::ScanTable(*table, &s), data);
+    EXPECT_OK(s);
+  }
+}
+
+TEST_F(TableTailTest, FileOfAnotherSizeIsCorruption) {
+  const uint64_t size = Build(test::NumberedData(300, 20));
+  const std::string contents = Contents();
+  const auto expect_corruption = [&](const std::string& bad,
+                                     const std::string& what) {
+    Overwrite(bad);
+    for (const size_t tail : {size_t{1}, size_t{2000}, size_t{1} << 20}) {
+      std::shared_ptr<Table> table;
+      const Status s = OpenTail(tail, size, &table);
+      EXPECT_CORRUPTION(s);
+      EXPECT_NE(s.message().find(what), std::string::npos) << s;
+      EXPECT_EQ(table, nullptr);
+      EXPECT_EQ(env_.random_reads(), 1u);
+    }
+  };
+  expect_corruption(contents + "x", "is longer than");
+  expect_corruption(contents + contents, "is longer than");
+  expect_corruption(contents.substr(0, size - 1), "is shorter than");
+  expect_corruption(contents.substr(0, 100), "is shorter than");
+  expect_corruption("", "is shorter than");
+}
+
+TEST_F(TableTailTest, EveryFailedReadIsIOError) {
+  const uint64_t size = Build(test::NumberedData(300, 20));
+  for (uint64_t k = 1; k <= 2; ++k) {
+    std::unique_ptr<RandomAccessFile> file;
+    ASSERT_OK(env_.NewRandomAccessFile(kFile, &file));
+    env_.FailNthCall(k);
+    std::shared_ptr<Table> table;
+    EXPECT_IO_ERROR(Table::Open(test::PlainTableOptions(), std::move(file),
+                                size, nullptr, &table, /*tail_read=*/1));
+    EXPECT_EQ(table, nullptr);
+    env_.ClearFaults();
+  }
+}
+
+TEST_F(TableTailTest, IndexOfATableServesItsCopyWithoutARead) {
+  const KVMap data = test::NumberedData(300, 20);
+  const uint64_t size = Build(data);
+  std::shared_ptr<Table> original;
+  ASSERT_OK(Open(&original));
+  const TableIndex index = original->index();
+  original.reset();
+  std::unique_ptr<RandomAccessFile> file;
+  ASSERT_OK(env_.NewRandomAccessFile(kFile, &file));
+  env_.ResetCounters();
+  const std::shared_ptr<Table> copy = Table::FromIndex(
+      test::PlainTableOptions(), std::move(file), size, nullptr, index);
+  EXPECT_EQ(env_.random_reads(), 0u);
+  EXPECT_EQ(copy->file_size(), size);
+  EXPECT_TRUE(copy->has_filter());
+  EXPECT_FALSE(copy->KeyMayMatch("absent"));
+  Status s;
+  EXPECT_EQ(test::ScanTable(*copy, &s), data);
+  EXPECT_OK(s);
+}
+
 TEST_F(TableTest, ShortReadIsCorruption) {
   Build(test::NumberedData(500));
   env_.SetShortReads(true);
@@ -771,13 +890,16 @@ TEST_F(TableTest, ShortReadIsCorruption) {
 
 TEST(BlockInRangeTest, Boundaries) {
   // A block of size s at offset o needs o + s + 4 <= limit.
-  EXPECT_TRUE(BlockInRange(BlockHandle(0, 6), 10));
-  EXPECT_FALSE(BlockInRange(BlockHandle(0, 7), 10));
-  EXPECT_TRUE(BlockInRange(BlockHandle(6, 0), 10));
-  EXPECT_FALSE(BlockInRange(BlockHandle(7, 0), 10));
-  EXPECT_FALSE(BlockInRange(BlockHandle(11, 0), 10));
-  EXPECT_FALSE(BlockInRange(BlockHandle(1, UINT64_MAX), 10));
-  EXPECT_FALSE(BlockInRange(BlockHandle(UINT64_MAX, 1), 10));
+  EXPECT_TRUE(BlockInRange(2, BlockHandle(0, 6), 10));
+  EXPECT_FALSE(BlockInRange(2, BlockHandle(0, 7), 10));
+  EXPECT_TRUE(BlockInRange(2, BlockHandle(6, 0), 10));
+  EXPECT_FALSE(BlockInRange(2, BlockHandle(7, 0), 10));
+  EXPECT_FALSE(BlockInRange(2, BlockHandle(11, 0), 10));
+  EXPECT_FALSE(BlockInRange(2, BlockHandle(1, UINT64_MAX), 10));
+  EXPECT_FALSE(BlockInRange(2, BlockHandle(UINT64_MAX, 1), 10));
+  // The trailer of version 3 is a byte longer.
+  EXPECT_TRUE(BlockInRange(3, BlockHandle(0, 5), 10));
+  EXPECT_FALSE(BlockInRange(3, BlockHandle(0, 6), 10));
 }
 
 // A file in memory that returns views of its own memory, as an mmap-based
@@ -813,7 +935,7 @@ TEST(BlockReadTest, ViewOfTheFilesMemoryIsCopied) {
   const std::string contents(100, 'b');
   const ViewFile file(StoredBlock(contents));
   std::string read;
-  ASSERT_OK(ReadBlock(&file, 104, BlockHandle(0, 100), true, &read));
+  ASSERT_OK(ReadBlock(&file, 2, 104, BlockHandle(0, 100), true, &read));
   EXPECT_EQ(read, contents);
 }
 
@@ -824,7 +946,8 @@ TEST(BlockReadTest, ContentsAreEmptyAfterEveryError) {
   std::string contents;
   auto read = [&](const RandomAccessFile& file, uint64_t data_limit) {
     contents = "left over";
-    return ReadBlock(&file, data_limit, BlockHandle(0, 100), true, &contents);
+    return ReadBlock(&file, 2, data_limit, BlockHandle(0, 100), true,
+                     &contents);
   };
   EXPECT_CORRUPTION(read(ViewFile(stored), 50));  // out of range
   EXPECT_EQ(contents, "");
@@ -842,8 +965,8 @@ TEST(BlockReadTest, ReadThatIsShortByOneByteIsCorruption) {
   const ViewFile file(stored.substr(0, 103));
   for (const bool verify_checksum : {true, false}) {
     std::string contents;
-    EXPECT_CORRUPTION(
-        ReadBlock(&file, 104, BlockHandle(0, 100), verify_checksum, &contents));
+    EXPECT_CORRUPTION(ReadBlock(&file, 2, 104, BlockHandle(0, 100),
+                                verify_checksum, &contents));
   }
 }
 
