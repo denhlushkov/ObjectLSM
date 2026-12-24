@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // F-01 (data and index blocks): Block::Create and the block iterator on
 // arbitrary bytes.
 //

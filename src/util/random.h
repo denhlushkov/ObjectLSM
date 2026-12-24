@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Small, fast, deterministic PRNG (xorshift64*). Not cryptographic.
 #pragma once
 

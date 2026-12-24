@@ -1747,7 +1747,7 @@ decisions in 9.2 (items 30–37) and in [OBJECT_STORE.md](OBJECT_STORE.md),
 ### 9.9. Surviving mutants (G-02)
 
 Here is every mutant that survived the last run of Mull 0.34.2 (9.5): 97 of
-them. Positions are line:column in the current code. Where the conclusion
+them. Positions are line:column in the code of that run. Where the conclusion
 does not follow from the line itself, the same change was made by hand in a
 copy of the code, and the whole suite was run on it. None of them is a gap
 in the tests: the behavior either does not change, or changes only on an
@@ -1908,13 +1908,13 @@ local run of Mull 0.34.2 on the module `util`: 317 mutants, 17 survived,
 `key.size() > kBlockSize` → `>=` was killed by the new test
 `HmacSha256Test.KeysAtTheBlockSize` (keys of 64 and 65 bytes); the rest:
 
-- *equivalent:* 53:33 and 57:44, `^` → `|` in the functions Ch and Maj (the
-  terms of Ch do not overlap, and Maj with `|` is bitwise the same); 82:17,
-  94:12, 97:9: a full block is compressed later, or 0 bytes are copied;
-- *only the capacity of a string changes:* 164:21, 164:28;
+- *equivalent:* 56:33 and 60:44, `^` → `|` in the functions Ch and Maj (the
+  terms of Ch do not overlap, and Maj with `|` is bitwise the same); 85:17,
+  97:12, 100:9: a full block is compressed later, or 0 bytes are copied;
+- *only the capacity of a string changes:* 167:21, 167:28;
 - *the mutant writes or reads beyond an array (undefined behavior), and the
-  result happens to be right:* 37:21, 41:22, 113:21, 143:24, 151:24 (`<` →
-  `<=` in loops over a `std::array`), 138:53 (42 bytes of a 32-byte hash are
+  result happens to be right:* 40:21, 44:22, 116:21, 146:24, 154:24 (`<` →
+  `<=` in loops over a `std::array`), 141:53 (42 bytes of a 32-byte hash are
   copied).
 
 **`src/db/` (phases 2–7).** The filter of the job `mutation-db` at first
@@ -1927,94 +1927,94 @@ phase 7, with Mull 0.39.1 (clang 18, Ubuntu 24.04), which makes more kinds
 of mutants: before the review 1,479 mutants, 268 survived, 81%; with its
 tests 1,475 mutants, **168 survived, 88.6%**. Four of the 168 showed gaps
 that were closed after this run
-(`db_impl.cc` 72:8, 643:49, `version_set.h` 273:34, two mutants; each change,
+(`db_impl.cc` 75:8, 646:49, `version_set.h` 276:34, two mutants; each change,
 made by hand, now fails a test). The other 164:
 
 *The tests catch the change (48).* Mull reports a removed call here, but when
 the statement is taken out by hand, tests of the same filter fail; in many of
 these mutants only `IgnoreError()` of the returned status, or the destructor
 of a temporary, is gone.
-`builder.cc` 38:5, 47:5, 48:5;
-`clone.cc` 60:3, 145:3, 149:3, 185:9, 187:9, 192:5, 258:7;
-`db_checkpoint.cc` 100:3, 124:5, 159:5, 206:5, 218:5, 269:5;
-`db_impl.cc` 186:21, 327:7, 337:5, 346:3, 396:5, 560:3, 670:9, 673:9,
-688:13, 759:7, 927:5, 989:3, 1027:3, 1119:3, 1168:3, 1170:5, 1177:7, 1184:7,
-1307:7, 1422:7, 1426:7;
-`db_iter.cc` 46:5; `db_replica.cc` 151:5; `recovery.cc` 193:5;
-`table_store.cc` 184:7;
-`version_set.cc` 117:3, 124:5, 276:5, 309:5, 452:5, 869:5, 945:7.
+`builder.cc` 41:5, 50:5, 51:5;
+`clone.cc` 63:3, 148:3, 152:3, 188:9, 190:9, 195:5, 261:7;
+`db_checkpoint.cc` 103:3, 127:5, 162:5, 209:5, 221:5, 272:5;
+`db_impl.cc` 189:21, 330:7, 340:5, 349:3, 399:5, 563:3, 673:9, 676:9,
+691:13, 762:7, 930:5, 992:3, 1030:3, 1122:3, 1171:3, 1173:5, 1180:7, 1187:7,
+1310:7, 1425:7, 1429:7;
+`db_iter.cc` 49:5; `db_replica.cc` 154:5; `recovery.cc` 196:5;
+`table_store.cc` 187:7;
+`version_set.cc` 120:3, 127:5, 279:5, 312:5, 455:5, 872:5, 948:7.
 
-*A redundant reset or call (13).* `checkpoint.cc` 42:3, `db_replica.cc`
-55:3, `version_set.cc` 610:5: the callers pass an empty list, and a session
-takes a database over once. `table_store.cc` 76:7, 96:7, 105:7: the caller's
-pointer is empty before a call that is refused. `db_impl.cc` 1029:3, 1031:3:
-the buffer was moved from, and the next group replaces the file; 1612:5,
-1617:5, `version_set.cc` 867:5, 925:5: a closed file is freed later.
-`db_impl.cc` 950:3: `MarkImmutable` guards only against an error in the
+*A redundant reset or call (13).* `checkpoint.cc` 45:3, `db_replica.cc`
+58:3, `version_set.cc` 613:5: the callers pass an empty list, and a session
+takes a database over once. `table_store.cc` 79:7, 99:7, 108:7: the caller's
+pointer is empty before a call that is refused. `db_impl.cc` 1032:3, 1034:3:
+the buffer was moved from, and the next group replaces the file; 1615:5,
+1620:5, `version_set.cc` 870:5, 928:5: a closed file is freed later.
+`db_impl.cc` 953:3: `MarkImmutable` guards only against an error in the
 engine itself.
 
-*Another check decides the same (25).* `builder.cc` 122:12, `clone.cc` 72:10,
-`recovery.cc` 106:9, `table_store.cc` 243:12, 260:11, 263:11: the status is
-checked again, or the output of a failed call is empty. `clone.cc` 207:18:
+*Another check decides the same (25).* `builder.cc` 125:12, `clone.cc` 75:10,
+`recovery.cc` 109:9, `table_store.cc` 246:12, 263:11, 266:11: the status is
+checked again, or the output of a failed call is empty. `clone.cc` 210:18:
 the `kIfAbsent` write of the manifest refuses the prefix too, after copies
-that are then deleted. `db_checkpoint.cc` 96:3, 279:18: a checkpoint protects
-its tables, and an origin with a table in use is kept (`OriginUsed`); 109:7:
+that are then deleted. `db_checkpoint.cc` 99:3, 282:18: a checkpoint protects
+its tables, and an origin with a table in use is kept (`OriginUsed`); 112:7:
 the next listing reads that checkpoint before the delay of its tables is
-over; 126:5, 262:31: a fenced writer deletes nothing.
-`db_impl.cc` 440:29: `GarbageEntryValid` drops a table in use; 653:7, 695:8,
-1183:10, 1382:8, `db_checkpoint.cc` 245:8: the work on an empty list does
-nothing; `db_impl.cc` 681:53: only older garbage is listed as well;
-1281:10: the status is checked again before the state changes, and the next
-`Open` collects the table. `db_replica.cc` 89:10, 103:7, 106:10,
-`db_impl.cc` 838:8: the reader of the log has checked each record, so adding
-it to a MemTable cannot fail. `object_log.cc` 227:63: a listing holds only
+over; 129:5, 265:31: a fenced writer deletes nothing.
+`db_impl.cc` 443:29: `GarbageEntryValid` drops a table in use; 656:7, 698:8,
+1186:10, 1385:8, `db_checkpoint.cc` 248:8: the work on an empty list does
+nothing; `db_impl.cc` 684:53: only older garbage is listed as well;
+1284:10: the status is checked again before the state changes, and the next
+`Open` collects the table. `db_replica.cc` 92:10, 106:7, 109:10,
+`db_impl.cc` 841:8: the reader of the log has checked each record, so adding
+it to a MemTable cannot fail. `object_log.cc` 230:63: a listing holds only
 keys after the given one.
 
-*The same error code, another message (2).* `checkpoint.cc` 20:7: an empty
-name has no first letter. `version_set.cc` 428:52: an external table without
+*The same error code, another message (2).* `checkpoint.cc` 23:7: an empty
+name has no first letter. `version_set.cc` 431:52: an external table without
 its origin is refused by the next check.
 
-*Cannot occur (17).* `builder.cc` 89:13: a table has at least one entry.
-`clone.cc` 132:7: every checkpoint names its comparator; 137:7 (two mutants),
-137:31: 2³² tables. `db_impl.cc` 1298:26, 1306:9, `recovery.cc` 106:19:
-an empty MemTable is never flushed. `db_replica.cc` 82:15, 82:36: 2⁵⁶ writes;
-182:44: only these leave a MemTable that failed halfway. `object_log.cc`
-134:10, 134:21: a clock before 1970. `version_set.cc` 565:17, 565:21: 2²⁸
-writers one after another; 628:7: there is always a current version; 805:78:
+*Cannot occur (17).* `builder.cc` 92:13: a table has at least one entry.
+`clone.cc` 135:7: every checkpoint names its comparator; 140:7 (two mutants),
+140:31: 2³² tables. `db_impl.cc` 1301:26, 1309:9, `recovery.cc` 109:19:
+an empty MemTable is never flushed. `db_replica.cc` 85:15, 85:36: 2⁵⁶ writes;
+185:44: only these leave a MemTable that failed halfway. `object_log.cc`
+137:10, 137:21: a clock before 1970. `version_set.cc` 568:17, 568:21: 2²⁸
+writers one after another; 631:7: there is always a current version; 808:78:
 the smallest keys of tables of one level differ.
 
-*The boundary makes no difference (7).* `db_iter.cc` 43:51: the target equals
-the bound. `version_set.cc` 48:48: a cache of capacity 0 keeps nothing. One
-attempt or request more before giving up or listing: `clone.cc` 69:33,
-`db_replica.cc` 162:33, 301:23, `recovery.cc` 271:35, `version_set.cc`
-489:33.
+*The boundary makes no difference (7).* `db_iter.cc` 46:51: the target equals
+the bound. `version_set.cc` 51:48: a cache of capacity 0 keeps nothing. One
+attempt or request more before giving up or listing: `clone.cc` 72:33,
+`db_replica.cc` 165:33, 304:23, `recovery.cc` 274:35, `version_set.cc`
+492:33.
 
 *Only capacity, speed, or the moment of something (25).*
-`db_checkpoint.cc` 40:18 (two mutants), `object_log.cc` 146:39 (two):
-`reserve`. `version_set.cc` 753:13, 763:12, 764:9, 777:29: how many tables
+`db_checkpoint.cc` 43:18 (two mutants), `object_log.cc` 149:39 (two):
+`reserve`. `version_set.cc` 756:13, 766:12, 767:9, 780:29: how many tables
 are opened, and by how many threads, before the first error is returned.
-`db_impl.cc` 521:10, 528:15 (two), 530:9, 583:20, 586:44, 588:16, 595:13
-(two), 597:18: when the garbage thread wakes; it wakes in vain, or at most
-one sleep later. `db_checkpoint.cc` 247:5, `db_impl.cc` 717:5: the garbage
+`db_impl.cc` 524:10, 531:15 (two), 533:9, 586:20, 589:44, 591:16, 598:13
+(two), 600:18: when the garbage thread wakes; it wakes in vain, or at most
+one sleep later. `db_checkpoint.cc` 250:5, `db_impl.cc` 720:5: the garbage
 thread is woken at once, and without the call a little later;
-1387:7: the other compaction threads start only after this compaction;
-871:26, 873:21, 1103:21: the WAL thread is woken more often; 1065:9: a group
+1390:7: the other compaction threads start only after this compaction;
+874:26, 876:21, 1106:21: the WAL thread is woken more often; 1068:9: a group
 is sealed earlier than needed.
 
-*Only a race of two threads shows it (5).* `db_checkpoint.cc` 77:7 (`Close`
-between the flush and the lock of `CreateCheckpoint`), 268:7 (a listing
-during `CreateCheckpoint`); `db_impl.cc` 1109:23 (an error of a compaction
-between an upload and the wake-up of the writer that waits for it), 1351:35,
-1353:10 (an error or `Close` between two levels of `CompactAll`).
+*Only a race of two threads shows it (5).* `db_checkpoint.cc` 80:7 (`Close`
+between the flush and the lock of `CreateCheckpoint`), 271:7 (a listing
+during `CreateCheckpoint`); `db_impl.cc` 1112:23 (an error of a compaction
+between an upload and the wake-up of the writer that waits for it), 1354:35,
+1356:10 (an error or `Close` between two levels of `CompactAll`).
 
 *Undefined behavior that happens to work (9).* A loop goes one element or a
 fixed 42 elements too far, or an empty `optional` is read: `db_impl.cc`
-661:26, 685:40, 685:42, 706:24, 706:26; `db_replica.cc` 207:19, 207:42 (the
-manifest is refused by the next check); `version_set.cc` 242:7, 637:29.
+664:26, 688:40, 688:42, 709:24, 709:26; `db_replica.cc` 210:19, 210:42 (the
+manifest is refused by the next check); `version_set.cc` 245:7, 640:29.
 
-*Random numbers (13).* `table_store.cc` 333:32, 333:39, 336:7 (two mutants),
-338:7 (two), 340:7 (two), 341:19, 342:22, 342:32, 342:39: another way to mix
-the id of a database, which `random_device` alone makes unique; 242:22: the
+*Random numbers (13).* `table_store.cc` 336:32, 336:39, 339:7 (two mutants),
+341:7 (two), 343:7 (two), 344:19, 345:22, 345:32, 345:39: another way to mix
+the id of a database, which `random_device` alone makes unique; 245:22: the
 size of the parts of an upload.
 
 What this review found, besides a field of `recovery.h` that nothing read:

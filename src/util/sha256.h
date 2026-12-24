@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // SHA-256 (FIPS 180-4) and HMAC-SHA256 (RFC 2104), which signing requests
 // to S3 needs (AWS Signature Version 4). Portable code without a dependency;
 // tests/sha256_test.cc checks it against the published test vectors.

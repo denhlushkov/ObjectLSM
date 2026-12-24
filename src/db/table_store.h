@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Tables in an object store (Options::object_store; docs/OBJECT_STORE.md,
 // phase 3).
 //

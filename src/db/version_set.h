@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Versions: the set of live SSTables, and the manifest that persists it.
 //
 //  * A TableFile is one open SSTable with its metadata. It is shared by

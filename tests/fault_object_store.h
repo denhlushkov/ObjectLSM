@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // An object store for fault injection and request accounting.
 //
 // FaultInjectionObjectStore wraps another store. Every request can fail:

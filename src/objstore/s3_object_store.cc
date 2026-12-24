@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The object store in an S3 bucket (lsm/s3_object_store.h). Each call of
 // the store is one S3 request, or a few: a listing takes one per page of
 // keys, a deletion of many objects one per 1000 keys, a large object one per

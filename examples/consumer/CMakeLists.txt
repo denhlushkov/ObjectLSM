@@ -1,3 +1,6 @@
+# Copyright 2026 Denys Hlushkov
+# SPDX-License-Identifier: Apache-2.0
+
 # A project that uses ObjectLSM. It takes the library in one of two ways:
 #
 #   cmake -S . -B build                          downloads and builds it

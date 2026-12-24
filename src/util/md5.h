@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // MD5 (RFC 1321), which S3 demands of a request that deletes several objects
 // (its Content-MD5 header): a checksum against damage on the way, not a
 // protection against an attacker. Portable code without a dependency;

@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Tests for SSTable building and reading (design doc: 4.3, 9.2, U-04, F-01).
 #include "sstable/table.h"
 

@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Benchmarks of design doc 6.2, L8:
 //   B-01  sequential write throughput (ops/s; target >= 150,000 ops/s)
 //   B-02  random read latency, cold and hot block cache (p50, p99, p99.9)

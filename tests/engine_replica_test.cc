@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // A read-only replica of a diskless database (Options::read_only;
 // docs/OBJECT_STORE.md 8.2): it follows the writer's manifests and WAL
 // objects, writes nothing, and catches up on Refresh and in the background.

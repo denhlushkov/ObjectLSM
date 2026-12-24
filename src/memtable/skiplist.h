@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Concurrent SkipList (design doc, sections 2.1.2 and 4.2.2).
 //
 //   * Node heights are geometric with p = 1/4: P(h) = (1 - p) * p^(h - 1),

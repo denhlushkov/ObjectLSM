@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // File system abstraction (VFS). Allows fault injection in tests
 // (design doc, section 6.1, level L5).
 //

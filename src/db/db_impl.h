@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // DBImpl: the StorageEngine implementation (design doc, sections 2.3, 3).
 //
 // Write path (3.1): under mutex_, assign the next sequence numbers (one for

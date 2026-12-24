@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Object storage: the interface through which the engine keeps its files in
 // an object store such as Amazon S3 or an S3-compatible service. The design
 // is in docs/OBJECT_STORE.md.

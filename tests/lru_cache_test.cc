@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Tests for the LRU block cache (design doc, U-03) and a table's view of it.
 #include "cache/lru_cache.h"
 

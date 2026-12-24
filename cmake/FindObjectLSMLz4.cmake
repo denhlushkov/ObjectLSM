@@ -1,3 +1,6 @@
+# Copyright 2026 Denys Hlushkov
+# SPDX-License-Identifier: Apache-2.0
+
 # LZ4, for lsm/compression.h. Its own build with make installs no CMake package,
 # so this looks for the header and the library: ObjectLSM::Lz4.
 find_path(LZ4_INCLUDE_DIR lz4.h)

@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Reading a table from start to end while the next part is on its way: for a
 // compaction, which would otherwise wait for a request to the object store
 // for every part it reads (docs/OBJECT_STORE.md 9.5).

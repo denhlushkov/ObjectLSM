@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // VersionEdit: one change to the state that the manifest records: the live
 // tables, the live logs and the counters (design doc, sections 9.2 and 9.3).
 //

@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The levels of the engine and its compactions (docs/OBJECT_STORE.md 9):
 // databases that reach the deeper levels, tombstones over older versions
 // there, compactions that run at once, reading ahead, and a database written

@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Shared parts of the fuzz targets (design doc 6.2, L4: F-01 and F-02).
 //
 // Every target checks an oracle, not only "no crash": the status codes a

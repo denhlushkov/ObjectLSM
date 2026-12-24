@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // What every object store shares: the key rules of lsm/object_store.h and
 // the helpers built on the virtual calls.
 #include "lsm/object_store.h"

@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Fewer, larger reads of a table: what makes a table in an object store
 // cheap to read, where every read is a request (docs/OBJECT_STORE.md 3.3).
 //

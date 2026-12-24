@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // StorageEngine end to end (design doc sections 5, 6.2 and 9.3): the API and
 // its errors, recovery, scans, options, and D-01 against std::map after every
 // operation. The files of the database are in engine_files_test.cc, crashes

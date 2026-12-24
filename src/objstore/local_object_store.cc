@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Object store in a directory of the local file system (lsm/object_store.h,
 // NewLocalObjectStore).
 //

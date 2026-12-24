@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // A database without a directory in an S3 bucket (phase 5): the engine on
 // the S3 store, on the fake service in process, over TCP with libcurl, and
 // on a real service if one is configured (tests/s3_test_stores.h). Then each

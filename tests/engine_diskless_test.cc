@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // A diskless database (an empty path with Options::object_store;
 // docs/OBJECT_STORE.md, phase 4): everything is an object, the WAL is
 // uploaded in groups, and Open takes the database over from the writer

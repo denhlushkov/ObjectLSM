@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Checkpoints of a diskless database (docs/OBJECT_STORE.md 8.3): the part
 // of DBImpl that makes them, keeps their tables, and opens one.
 //

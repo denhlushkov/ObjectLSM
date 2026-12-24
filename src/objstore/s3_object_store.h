@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // What tests change in the S3 store: the clock, the waits between attempts,
 // the size of a listing page and of a deletion, and the smallest part.
 #pragma once

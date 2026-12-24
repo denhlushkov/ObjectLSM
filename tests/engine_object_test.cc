@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The engine with its tables in an object store (Options::object_store;
 // docs/OBJECT_STORE.md, phase 3): where the files go, which prefix a
 // database may use, how many requests reads cost, and what survives a

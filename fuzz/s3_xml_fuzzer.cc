@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // What the S3 store reads from the network, on arbitrary bytes: the XML of
 // its answers, the Date header and URL-encoded keys.
 //

@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Iterator over a whole sorted level as one sequence.
 //
 // The tables of a level below 0 are sorted and do not overlap, so at most one

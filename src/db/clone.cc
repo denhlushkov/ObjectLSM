@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // StorageEngine::CloneCheckpoint (docs/OBJECT_STORE.md 8.4): a new diskless
 // database that starts with the state of a checkpoint of another one, and
 // reads its tables where they are.

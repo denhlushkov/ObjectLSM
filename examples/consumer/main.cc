@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Writes a key to a database in memory and reads it back.
 #include <cstdio>
 #include <memory>

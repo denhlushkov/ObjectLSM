@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // WriteBatch: writes that StorageEngine::Write applies atomically.
 //
 // A read sees all writes of a batch or none of them, and Open after a crash

@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Compression of the data blocks of tables (Options::compression).
 //
 // The codecs are optional dependencies: a build has those whose library CMake

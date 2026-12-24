@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Shared test helpers: status assertions, random data, and key generators
 // named after the shape of data they produce (so a test shows what it
 // covers). The fault-injecting file systems are in fault_env.h.

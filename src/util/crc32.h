@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // CRC-32 (IEEE 802.3, reflected polynomial 0xEDB88320), used by WAL records
 // and SSTable block trailers (design doc, section 4.1).
 #pragma once

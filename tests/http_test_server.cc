@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 #include "http_test_server.h"
 
 #if defined(_WIN32)

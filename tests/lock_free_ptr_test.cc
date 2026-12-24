@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // LockFreeSharedPtr (util/lock_free_ptr.h): the pin of the engine's state.
 #include "util/lock_free_ptr.h"
 

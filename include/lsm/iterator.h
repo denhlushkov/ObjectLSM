@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Iterator interface (design doc, section 5).
 //
 // Contract of every implementation (block, table, level, MemTable, merging,

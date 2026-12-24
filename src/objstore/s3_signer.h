@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // AWS Signature Version 4 for S3, and the encodings and dates around it.
 // The S3 store signs each request with SignRequest; the fake S3 service of
 // the tests checks signatures with the same building blocks.

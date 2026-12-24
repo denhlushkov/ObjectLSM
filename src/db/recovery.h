@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Recovery of the MemTables that were not flushed when the engine stopped:
 // which WAL files Open replays, and the replay itself (design doc 9.2).
 //

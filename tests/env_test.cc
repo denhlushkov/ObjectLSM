@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The Env contract (lsm/env.h), checked with exact status codes against both
 // implementations: the real file system and the in-memory one; then what
 // only the real file system shows.

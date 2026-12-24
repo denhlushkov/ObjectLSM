@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Endian-neutral binary encoding.
 //  * Fixed-width integers are little-endian (design doc, section 4.1).
 //  * Varints use 7 bits per byte, low groups first, high bit = "more".

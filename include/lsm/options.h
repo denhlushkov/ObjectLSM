@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Engine options (design doc, section 5).
 //
 // The options are validated once, by StorageEngine::Open, which returns

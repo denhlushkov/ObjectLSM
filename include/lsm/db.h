@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // StorageEngine: the public engine API (design doc, sections 2.1.5 and 5).
 //
 // Thread safety (design doc 2.3): every method may be called from any

@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The XML of S3: a small parser for the documents S3 answers with (a
 // listing, an error, the start of a multipart upload, the errors of a
 // deletion), and the documents the store sends (the parts of a multipart

@@ -1,3 +1,6 @@
+# Copyright 2026 Denys Hlushkov
+# SPDX-License-Identifier: Apache-2.0
+
 # zstd, for lsm/compression.h. Its own build with make installs no CMake
 # package, so this looks for the header and the library: ObjectLSM::Zstd.
 find_path(ZSTD_INCLUDE_DIR zstd.h)

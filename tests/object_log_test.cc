@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The logs of a diskless database (db/object_log.h): the keys of manifest
 // and WAL objects, their formats, and the conditional write that tells a
 // writer whether it won.

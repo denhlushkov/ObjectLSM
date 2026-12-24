@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // LRU block cache (design doc, section 2.1.3): a hash table for O(1)
 // lookup combined with an intrusive doubly linked list ordered by recency.
 //

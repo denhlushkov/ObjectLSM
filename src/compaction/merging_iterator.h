@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // K-way merge of sorted iterators (design doc, section 2.1.4) with a
 // std::priority_queue holding the current entry of every child.
 //

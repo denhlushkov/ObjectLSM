@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Env backed by the real file system: C stdio for file contents and
 // std::filesystem for directory operations. Portable across POSIX and Windows.
 // Error codes follow the contract in lsm/env.h.

@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Options for building and reading a single SSTable.
 //
 // There is no default constructor: the comparator and the filter mode decide

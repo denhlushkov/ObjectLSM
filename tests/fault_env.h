@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // File systems for fault injection (design doc 6.1, level L5).
 //
 //  * FaultInjectionEnv wraps another Env and can fail every kind of call:

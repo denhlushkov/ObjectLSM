@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Compaction Engine (design doc, sections 2.1.4 and 9.2;
 // docs/OBJECT_STORE.md 9): merges tables of one level and the tables of the
 // next level that they overlap into new tables of the next level, with a

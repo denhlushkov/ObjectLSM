@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Property-based tests with RapidCheck (design doc, level L2).
 //
 // The generators are in generators.h; the properties of the whole engine are

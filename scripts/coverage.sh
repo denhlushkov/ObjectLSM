@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 Denys Hlushkov
+# SPDX-License-Identifier: Apache-2.0
+#
 # Coverage gate G-01 (docs/DESIGN.md 7): runs the whole ctest suite of a
 # build configured with clang and -DLSM_COVERAGE=ON, reports source-based
 # line and branch coverage of the core library (src/) with llvm-cov, writes

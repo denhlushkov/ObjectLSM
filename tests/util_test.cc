@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Tests for util/ and format/: binary coding, CRC32, MurmurHash3, Status,
 // comparators, the PRNG and internal keys; and the file names of db/.
 #include <gtest/gtest.h>

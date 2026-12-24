@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // A disk cache in front of an object store (lsm/cached_object_store.h).
 //
 // Index. In memory, under one mutex: for each cached key its chunks (index

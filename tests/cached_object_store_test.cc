@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The disk cache in front of an object store (lsm/cached_object_store.h):
 // which requests it saves, what it keeps and drops, a damaged or full disk,
 // its directory, reads while an object is replaced, and the engine on it.

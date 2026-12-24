@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Compressed blocks: the codecs and format version 3 of a table (design doc
 // 4.3, 9.2 item 43). A build may lack a codec; then its tests check that it is
 // refused, or are skipped.

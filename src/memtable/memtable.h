@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // MemTable: in-memory sorted buffer of recent writes (design doc, 2.1.2).
 //
 // Each entry is stored in the arena as

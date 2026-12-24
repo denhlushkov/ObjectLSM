@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Writes an immutable SSTable file from keys added in increasing order.
 #pragma once
 

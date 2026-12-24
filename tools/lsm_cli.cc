@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // lsm_cli: look at and change a database by hand.
 //
 //   lsm_cli [--sync] DB_PATH                    interactive: commands from stdin

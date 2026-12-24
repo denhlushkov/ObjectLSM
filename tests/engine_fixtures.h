@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // What the engine tests share: the fixture, comparison with a std::map model,
 // and the files of a database as plain data.
 #pragma once

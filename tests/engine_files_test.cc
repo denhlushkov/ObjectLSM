@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The directory of a database as an input of Open: files that are missing,
 // cut or damaged, and files that belong to someone else.
 //

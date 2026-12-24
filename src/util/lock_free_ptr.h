@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // LockFreeSharedPtr<T>: a shared_ptr that any number of threads copy while
 // one thread replaces it. Load() takes no lock and never waits: a reader is
 // not blocked by a writer, by another reader, or by a thread that the system

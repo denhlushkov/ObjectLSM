@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // K-way merge, the compaction filter (newest version only, tombstones
 // dropped where nothing older is below), picking the inputs, also next to
 // other compactions, and running a compaction with every file-system call

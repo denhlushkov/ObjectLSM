@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // VersionEdit (the manifest record), VersionSet (the manifest and CURRENT)
 // and Version (lookups and invariants of the live file set).
 #include <gtest/gtest.h>

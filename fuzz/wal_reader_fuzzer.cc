@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // F-02: the WAL reader on arbitrary bytes.
 //
 // Oracle: the decoder of wal_model.h, which shares no code with the reader.

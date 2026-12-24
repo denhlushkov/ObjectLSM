@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // A fake S3 service for the tests of the S3 store: an HttpClient that
 // answers requests as S3 does, from memory. It checks the signature of every
 // request (AWS Signature Version 4) and the hash of its body, unless the

@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // lsm_crashtest: kills a writing process at random moments, on the real
 // file system, and checks that recovery keeps every acknowledged write.
 //

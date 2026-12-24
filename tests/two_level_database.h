@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // A database written by the library as it was before it had more than two
 // levels (docs/OBJECT_STORE.md 9.6): name and contents, in hexadecimal, of each
 // file of its directory. It was made with target_file_size 400, block_size

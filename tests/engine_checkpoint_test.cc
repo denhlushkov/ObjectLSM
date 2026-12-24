@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Checkpoints of a diskless database (StorageEngine::CreateCheckpoint;
 // docs/OBJECT_STORE.md 8.3): a state that stays, whose tables the writer
 // keeps until the checkpoint is deleted, and that a replica opens.

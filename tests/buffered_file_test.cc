@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Reads of a table through a buffer (sstable/buffered_file.h): a prefetched
 // range, and readahead that grows while the reads go on in sequence.
 #include "sstable/buffered_file.h"

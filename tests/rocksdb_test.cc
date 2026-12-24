@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // D-02 (design doc 6.1, L3): range scans give what RocksDB gives, at the
 // edges of the range and for a random history. RocksDB is written by others:
 // an agreement with it also checks how the test model reads the contract.

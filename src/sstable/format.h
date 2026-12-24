@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // SSTable file layout (design doc, sections 4.3 and 9.2):
 //
 //   [data block 0][trailer] ... [data block N][trailer]

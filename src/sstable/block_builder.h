@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Builds a block of sorted key/value pairs with prefix (delta) compression.
 //
 // Entry encoding:

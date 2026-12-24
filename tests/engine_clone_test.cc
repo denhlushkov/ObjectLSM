@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Clones (StorageEngine::CloneCheckpoint; docs/OBJECT_STORE.md 8.4): a new
 // database that starts with a checkpoint of another one, reads its tables
 // where they are, and keeps them there through a checkpoint of its own,

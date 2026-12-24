@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The parts of phase 3 below the engine (docs/OBJECT_STORE.md): the Env that
 // keeps the tables of a database in an object store, and the prefix that a
 // database claims.

@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // An HTTP/1.1 server on 127.0.0.1 for the tests of the libcurl client: it
 // reads each request (with a Content-Length body), passes it to a handler,
 // such as FakeS3::Handle, and writes the answer, keeping connections open.

@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // A random workload whose result is known after every operation: what the
 // tests run while the power, a file-system call or the process fails.
 #pragma once

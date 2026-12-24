@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // S3 stores for the tests that run on any store (the contract of
 // lsm/object_store.h, the engine):
 //

@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // F-01: Table::Open, scans and point lookups on arbitrary bytes. The first
 // input byte picks the reader's options: plain keys with a filter over the
 // whole key, or the engine's internal keys with a filter over user keys. The

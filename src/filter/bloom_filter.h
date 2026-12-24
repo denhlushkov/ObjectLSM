@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Bloom filter (design doc, sections 2.1.3 and 4.2.1).
 //
 //   bits per key  m/n = -ln(p) / ln(2)^2      (p = 1% -> 9.59 -> 10)

@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // lsm_soak: a long random workload on the real file system, checked against
 // std::map after every operation (D-01 on disk, for as long as you like).
 //

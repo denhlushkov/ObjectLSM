@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // An object store in an S3 bucket: Amazon S3 or an S3-compatible service.
 // It keeps the contract of lsm/object_store.h, with these mappings
 // (docs/OBJECT_STORE.md, section 7):

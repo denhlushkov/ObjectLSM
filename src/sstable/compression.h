@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Compressed blocks of a table (docs/DESIGN.md 4.3, 9.3):
 //
 //   stored := size of the contents, fixed32 | the output of the codec

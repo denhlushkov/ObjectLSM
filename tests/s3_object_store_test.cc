@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The S3 store (lsm/s3_object_store.h) against the fake S3 service of
 // tests/fake_s3.h: the requests each call makes, multipart uploads,
 // retries and the waits between them, lost answers, a clock that is off,

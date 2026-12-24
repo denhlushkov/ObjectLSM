@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // What survives a crash, a power cut or a failing disk (design doc 6.2, FI-01
 // and FI-02): a cut at every point of a workload, on a file system that keeps
 // only synced data, and every failed file-system call in turn.

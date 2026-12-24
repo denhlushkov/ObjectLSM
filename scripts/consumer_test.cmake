@@ -1,3 +1,6 @@
+# Copyright 2026 Denys Hlushkov
+# SPDX-License-Identifier: Apache-2.0
+
 # Uses the library as other projects do: builds and runs examples/consumer
 # with this source tree through FetchContent, then with an installed copy
 # through find_package. Fails if the library brings its tests, tools or

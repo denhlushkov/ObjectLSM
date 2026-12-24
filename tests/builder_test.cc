@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Tests for writing SSTables: the flush of a MemTable (design doc: 3.1,
 // FI-02) and the publication of a file (WriteFileAtomically).
 #include "db/builder.h"

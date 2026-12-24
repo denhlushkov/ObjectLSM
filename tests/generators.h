@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // RapidCheck generators shared by the property tests (design doc, level L2).
 //
 // RapidCheck grows a size parameter from 0 to 100 during a run, and

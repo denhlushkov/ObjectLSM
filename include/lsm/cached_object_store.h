@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // A disk cache in front of an object store (docs/OBJECT_STORE.md, section
 // 8.6): a store that answers reads of another store from chunks of its
 // objects kept as files in a local directory, so that a range read once is

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 Denys Hlushkov
+# SPDX-License-Identifier: Apache-2.0
+#
 # The Valgrind part of gate G-03 (docs/DESIGN.md 7): runs every test program
 # of a Debug build under memcheck, each in JOBS shards at once, and fails when
 # a test fails or memcheck reports an error or a leak.

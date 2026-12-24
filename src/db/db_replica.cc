@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // A read-only replica of a diskless database (Options::read_only;
 // docs/OBJECT_STORE.md 8.2): the part of DBImpl that follows a writer.
 //

@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Reading in windows, the next one in a thread (sstable/prefetching_file.h).
 #include "sstable/prefetching_file.h"
 

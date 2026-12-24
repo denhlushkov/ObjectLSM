@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Limits how many table files are open at once (Options::max_open_files).
 //
 // Every live table is read through a file that this cache opened. The cache

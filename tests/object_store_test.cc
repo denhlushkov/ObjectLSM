@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The object store contract (lsm/object_store.h), checked against each
 // implementation: in memory, in a local directory, a disk cache in front of
 // a store, and S3 when configured. Then what only the local store shows (its

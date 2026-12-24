@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Read side of an SSTable (design doc, section 3.2, step 3):
 //   1. probe the Bloom filter (skip the file on a negative answer);
 //   2. binary search the in-memory index block for the data block;

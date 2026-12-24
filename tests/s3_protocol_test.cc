@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // The protocol pieces of the S3 store, against published answers: SHA-256
 // (FIPS 180-4 examples), HMAC-SHA256 (RFC 4231), MD5 (RFC 1321), Signature Version 4 (the
 // examples of the S3 documentation), the URI encoding and dates around it,

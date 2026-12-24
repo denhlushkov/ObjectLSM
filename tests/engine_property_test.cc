@@ -1,3 +1,6 @@
+// Copyright 2026 Denys Hlushkov
+// SPDX-License-Identifier: Apache-2.0
+
 // Properties of the whole engine, through its public API (design doc, level
 // L2). The generators are in generators.h; replay a failure with
 // RC_PARAMS="seed=<seed>".
